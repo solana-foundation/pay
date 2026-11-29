@@ -286,7 +286,7 @@ pub fn validate_provider(spec: &ProviderFrontmatter, fqn: &str) -> Vec<String> {
         errs.push(format!(
             "{fqn}: description too long ({} chars, max 255)\n  got: \"{}...\"\n",
             m.description.len(),
-            &m.description[..80]
+            preview(&m.description)
         ));
     }
 
@@ -313,7 +313,7 @@ pub fn validate_provider(spec: &ProviderFrontmatter, fqn: &str) -> Vec<String> {
             errs.push(format!(
                 "{fqn}: use_case too long ({} chars, max 255)\n  got: \"{}...\"\n",
                 uc.len(),
-                &uc[..80]
+                preview(uc)
             ));
         }
         _ => {}
@@ -376,7 +376,7 @@ pub fn validate_provider(spec: &ProviderFrontmatter, fqn: &str) -> Vec<String> {
             errs.push(format!(
                 "{fqn}: {label} — description too long ({} chars, max 255)\n  got: \"{}...\"\n",
                 ep.description.len(),
-                &ep.description[..80]
+                preview(&ep.description)
             ));
         }
 
@@ -502,6 +502,12 @@ fn is_url_safe_segment(segment: &str) -> bool {
             .iter()
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
         && !segment.contains("--")
+}
+
+/// The first 80 bytes of `text`, cut back to a char boundary, for quoting a
+/// too-long field back.
+fn preview(text: &str) -> &str {
+    &text[..text.floor_char_boundary(80)]
 }
 
 fn contains_placeholder(value: &str) -> bool {
@@ -640,6 +646,32 @@ mod tests {
     fn valid_spec_passes() {
         let errs = validate_provider(&valid_spec(), "test/test-api");
         assert!(errs.is_empty(), "expected no errors, got: {errs:?}");
+    }
+
+    #[test]
+    fn too_long_text_with_multibyte_chars_is_reported() {
+        // 79 ASCII bytes, then an em dash (bytes 79..82), so byte 80 is
+        // inside a character.
+        let long = format!("{}—{}", "a".repeat(79), "b".repeat(200));
+        let mut spec = valid_spec();
+        spec.meta.description = long.clone();
+        spec.meta.use_case = Some(long.clone());
+        spec.endpoints[0].description = long;
+
+        let errs = validate_provider(&spec, "test/test-api");
+        assert!(
+            errs.iter().any(|e| e.contains("description too long")),
+            "expected description error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("use_case too long")),
+            "expected use_case error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("endpoint[0] POST v1/search — description too long")),
+            "expected endpoint description error, got: {errs:?}"
+        );
     }
 
     #[test]
