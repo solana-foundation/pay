@@ -1920,7 +1920,7 @@ fn update_steps(flow: &mut PaymentFlow) {
 }
 
 fn truncate(s: &str, max: usize) -> &str {
-    if s.len() > max { &s[..max] } else { s }
+    &s[..s.floor_char_boundary(max)]
 }
 
 fn elapsed_ms(start: &str, end: &str) -> Option<u64> {
@@ -2559,6 +2559,32 @@ mod tests {
         let flows = engine.snapshot();
         assert_eq!(flows.len(), 1);
         assert_eq!(flows[0].status, FlowStatus::ResourceDelivered);
+    }
+
+    #[test]
+    fn retry_body_detail_is_cut_on_a_char_boundary() {
+        let (tx, _rx) = broadcast::channel(16);
+        let mut engine = FlowCorrelation::new(tx);
+
+        let mut challenge = make_entry("GET", "/mpp/quote/GOOG", 402);
+        challenge
+            .res_headers
+            .insert("www-authenticate".into(), "Payment realm=\"test\"".into());
+        engine.ingest(challenge);
+
+        // The event detail keeps 2000 bytes; the `é` spans bytes 1999..2001.
+        let mut retry = make_entry("GET", "/mpp/quote/GOOG", 200);
+        retry
+            .res_headers
+            .insert("payment-receipt".into(), "receipt-data".into());
+        retry.res_body = Some(format!("{}é{}", "a".repeat(1999), "b".repeat(100)));
+        engine.ingest(retry);
+
+        let flows = engine.snapshot();
+        let detail = flows[0].events.last().unwrap().detail.as_deref();
+        assert_eq!(detail, Some("a".repeat(1999).as_str()));
+        assert_eq!(truncate(&"a".repeat(3000), 2000).len(), 2000);
+        assert_eq!(truncate("short", 2000), "short");
     }
 
     #[test]
