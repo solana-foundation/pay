@@ -6,6 +6,7 @@ on:
     types: [completed]
 
 permissions:
+  contents: write
   pull-requests: write
   actions: read
 
@@ -15,71 +16,67 @@ jobs:
     if: github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      # Fork runs can have an empty pull_requests array. Match the head against
-      # the upstream PR and skip superseded commits or ambiguous matches.
+      - uses: actions/checkout@v4
+
+      # Download all artifacts from the CI run
+      - uses: actions/download-artifact@v4
+        with:
+          name: ts-coverage
+          path: ts-cov
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+        continue-on-error: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-coverage
+          path: rust-cov
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+        continue-on-error: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: surfpool-reports-rust
+          path: surfpool-reports
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+        continue-on-error: true
+
+      # Fetch the reusable test-report action from surfpool
+      - uses: actions/checkout@v4
+        with:
+          repository: solana-foundation/surfpool
+          ref: e0204c21c59e225fab81075a91ffc8d9c0b20d02
+          sparse-checkout: .github/actions
+          path: _surfpool
+
+      # Resolve PR number
       - name: Get PR number
         id: pr
-        shell: bash
+        run: |
+          PR=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}" --jq '.pull_requests[0].number // empty' 2>/dev/null || true)
+          echo "PR number: ${PR:-<empty>}"
+          echo "number=$PR" >> "$GITHUB_OUTPUT"
         env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
-          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
-          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          EVENT_PR: ${{ github.event.workflow_run.pull_requests[0].number }}
-        run: |
-          number=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
-            -f state=open -f head="$HEAD_OWNER:$HEAD_BRANCH" -F per_page=100 |
-            jq -r --arg repo "$HEAD_REPO" --arg sha "$HEAD_SHA" --arg pr "$EVENT_PR" '
-              map(select(.head.repo.full_name == $repo and .head.sha == $sha and
-                  ($pr == "" or (.number | tostring) == $pr))) |
-              if length == 1 then .[0].number else empty end')
-          echo "number=$number" >> "$GITHUB_OUTPUT"
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: actions/download-artifact@v4
+      # Build coverage comment (reuse surfpool action for the body)
+      - name: Build coverage body
         if: steps.pr.outputs.number != ''
+        id: cov
+        uses: ./_surfpool/.github/actions/test-report
         with:
-          pattern: '{ts,rust}-coverage'
-          path: coverage
-          run-id: ${{ github.event.workflow_run.id }}
-          github-token: ${{ github.token }}
+          ts-coverage-json: ts-cov/coverage-summary.json
+          rust-coverage-json: rust-cov/coverage.json
+          comment-header: coverage
+          pages-path: pr/${{ steps.pr.outputs.number }}
 
-      - name: Build coverage comment
-        if: steps.pr.outputs.number != ''
-        run: |
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-
-          def percent(value):
-              if type(value) not in (int, float) or not 0 <= value <= 100:
-                  raise ValueError("Invalid coverage percentage")
-              return f"{round(value, 2):g}%"
-
-          def row(label, values):
-              lines = values[-1]
-              cells = ["N/A" if value is None else percent(value) for value in values]
-              badge = "🟢" if lines >= 90 else "🟡" if lines >= 80 else "🔴"
-              return f"| {badge} **{label}** | " + " | ".join(cells) + " |"
-
-          rows = []
-          ts = Path("coverage/ts-coverage/coverage-summary.json")
-          if ts.is_file():
-              totals = json.loads(ts.read_text())["total"]
-              rows.append(row("TypeScript", [totals[k]["pct"] for k in ("statements", "branches", "functions", "lines")]))
-          rust = Path("coverage/rust-coverage/coverage.json")
-          if rust.is_file():
-              totals = json.loads(rust.read_text())["data"][0]["totals"]
-              rows.append(row("Rust", [totals["regions"]["percent"], None, totals["functions"]["percent"], totals["lines"]["percent"]]))
-          if rows:
-              header = "## Test Coverage\n\n| | Statements / regions | Branches | Functions | Lines |\n|---|---|---|---|---|\n"
-              Path("coverage-comment.md").write_text(header + "\n".join(rows) + "\n")
-          PY
-
+      # The surfpool action skips posting because event_name != 'pull_request'.
+      # Post it ourselves with the explicit PR number.
       - name: Post comment
-        if: steps.pr.outputs.number != '' && hashFiles('coverage-comment.md') != ''
+        if: steps.pr.outputs.number != '' && steps.cov.outputs.body != ''
         uses: marocchino/sticky-pull-request-comment@v2
         with:
           header: coverage
           number: ${{ steps.pr.outputs.number }}
-          path: coverage-comment.md
+          message: ${{ steps.cov.outputs.body }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
