@@ -2912,9 +2912,21 @@ data: {"type":"message_delta","usage":{"output_tokens":5}}
     ) -> (Arc<SessionMpp>, String, Vec<u8>, Result<(), BoxError>) {
         let store: Arc<dyn ChannelStore> = Arc::new(MemoryChannelStore::new());
         let channel = delegated_channel(label, &store).await;
+        let (served, outcome) =
+            serve_capacity_bound_chunks(&channel.session, &channel.channel_id, capacity, chunks)
+                .await;
+        (channel.session, channel.channel_id, served, outcome)
+    }
+
+    async fn serve_capacity_bound_chunks(
+        session: &Arc<SessionMpp>,
+        channel_id: &str,
+        capacity: u64,
+        chunks: Vec<Vec<u8>>,
+    ) -> (Vec<u8>, Result<(), BoxError>) {
         let meter = delegated_meter_with_capacity(
-            &channel.session,
-            &channel.channel_id,
+            session,
+            channel_id,
             vec![token_dimension(
                 MeterDirection::Output,
                 "/usage/completion_tokens",
@@ -2940,7 +2952,7 @@ data: {"type":"message_delta","usage":{"output_tokens":5}}
                 }
             }
         }
-        (channel.session, channel.channel_id, served, outcome)
+        (served, outcome)
     }
 
     #[tokio::test]
@@ -3059,12 +3071,13 @@ data: {"type":"message_delta","usage":{"output_tokens":5}}
         assert_eq!(session.committed_watermark(&channel_id).unwrap_or(0), 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_delegated_stream_holds_a_large_sse_record_within_the_bound() {
         let chunks = event_in_pieces(MAX_SSE_EVENT_BYTES - 1024);
         let expected = chunks.concat();
-        let (_, _, served, outcome) =
-            capacity_bound_chunks("record-within-bound", 100_000, chunks).await;
+        let (session, channel_id) = crate::server::session::funded_channel_with_rpc().await;
+        let (served, outcome) =
+            serve_capacity_bound_chunks(&session, &channel_id, 100_000, chunks).await;
 
         outcome.expect("a record within the bound is metered and released");
         assert!(served == expected, "the whole record is released");

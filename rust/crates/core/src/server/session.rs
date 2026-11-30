@@ -3922,6 +3922,9 @@ pub fn delegated_session_channel_payout(
 }
 
 #[cfg(test)]
+pub(super) use tests::funded_channel_with_rpc;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::client::session::SessionHandle;
@@ -7030,26 +7033,27 @@ mod tests {
                     async move {
                         let slot = slot.load(Ordering::SeqCst);
                         let result = match call["method"].as_str().unwrap_or_default() {
-                            "getMultipleAccounts" => {
+                            method @ ("getAccountInfo" | "getMultipleAccounts") => {
                                 let accounts = accounts.lock().unwrap();
-                                let value = call["params"][0]
-                                    .as_array()
-                                    .unwrap()
-                                    .iter()
-                                    .map(|address| match accounts.get(address.as_str().unwrap()) {
-                                        Some((owner, data)) => serde_json::json!({
+                                let account = |address: &serde_json::Value| {
+                                    accounts.get(address.as_str().unwrap()).map(|(owner, data)| {
+                                        serde_json::json!({
                                             "data": [
-                                                base64::engine::general_purpose::STANDARD
-                                                    .encode(data),
+                                                base64::engine::general_purpose::STANDARD.encode(data),
                                                 "base64"
                                             ],
                                             "executable": false, "lamports": 1_000_000u64,
                                             "owner": owner.to_string(), "rentEpoch": 0,
                                             "space": data.len()
-                                        }),
-                                        None => serde_json::Value::Null,
+                                        })
                                     })
-                                    .collect::<Vec<_>>();
+                                };
+                                let addresses = &call["params"][0];
+                                let value = if method == "getAccountInfo" {
+                                    serde_json::json!(account(addresses))
+                                } else {
+                                    serde_json::json!(addresses.as_array().unwrap().iter().map(account).collect::<Vec<_>>())
+                                };
                                 Some(serde_json::json!({"context": {"slot": slot}, "value": value}))
                             }
                             "getLatestBlockhash" => Some(serde_json::json!({
@@ -7193,6 +7197,53 @@ mod tests {
                 .with_blockhash_cache(test_blockhash_cache())
                 .with_payment_channel_signer(Arc::clone(signer)),
         )
+    }
+
+    /// Fund a delegated test channel whose confirmed state can be read again
+    /// when a long-running stream outlives its initial chain observation.
+    pub(in crate::server) async fn funded_channel_with_rpc() -> (Arc<SessionMpp>, String) {
+        let signer: Arc<dyn TransactionSigner> = Arc::from(test_session_signer());
+        let payer = solana_pubkey::Pubkey::new_unique();
+        let fixture = ChannelFixture {
+            operator: signer.pubkey(),
+            payer,
+            rent_payer: payer,
+            mint: solana_pubkey::Pubkey::new_unique(),
+        };
+        let channel = solana_pubkey::Pubkey::new_unique();
+        let rpc = ChannelRpc::start().await;
+        rpc.put(
+            &channel,
+            &pay_kit::core::payment_channels::default_program_id(),
+            fixture.account(ChannelStatus::Open),
+        );
+        let session = channel_rpc_session(&rpc, &signer, &fixture.mint);
+        let channel_id = channel.to_string();
+        let challenge = session.challenge(None).unwrap();
+        let mut state = test_channel_state(
+            &channel_id,
+            CAP,
+            signer.pubkey().to_string(),
+            "operator",
+            challenge.id,
+            payer.to_string(),
+            None,
+        );
+        // Exercise the refresh even when the stream finishes quickly.
+        state.record_onchain_observation(
+            pay_kit::core::store::OnchainObservation {
+                slot: Some(42),
+                lifecycle: pay_kit::core::store::ObservedLifecycle::Open,
+            },
+            0,
+        );
+        session
+            .operator_runtime
+            .channel_store
+            .put_channel(&channel_id, state)
+            .await
+            .unwrap();
+        (session, channel_id)
     }
 
     /// A close within the open-slot window would distribute while the program
