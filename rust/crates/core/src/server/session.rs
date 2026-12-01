@@ -7199,8 +7199,6 @@ mod tests {
         )
     }
 
-    /// Fund a delegated test channel whose confirmed state can be read again
-    /// when a long-running stream outlives its initial chain observation.
     pub(in crate::server) async fn funded_channel_with_rpc() -> (Arc<SessionMpp>, String) {
         let signer: Arc<dyn TransactionSigner> = Arc::from(test_session_signer());
         let payer = solana_pubkey::Pubkey::new_unique();
@@ -7229,7 +7227,6 @@ mod tests {
             payer.to_string(),
             None,
         );
-        // Exercise the refresh even when the stream finishes quickly.
         state.record_onchain_observation(
             pay_kit::core::store::OnchainObservation {
                 slot: Some(42),
