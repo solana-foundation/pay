@@ -2164,7 +2164,7 @@ mod tests {
                 "scheme": "exact",
                 "network": pay_kit::x402::exact::SOLANA_DEVNET,
                 "amount": amount,
-                "asset": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
                 "payTo": payee,
                 "maxTimeoutSeconds": 300,
                 "extra": {
