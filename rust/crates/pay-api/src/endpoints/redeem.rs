@@ -2113,6 +2113,94 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
+        async fn handler_rejects_overload_and_invalid_input_before_signer_initialization() {
+            let Some(mut h) = Harness::new().await else {
+                return;
+            };
+            let work = h.cfg.work.clone();
+            h.state.redemption = Some(h.cfg.clone());
+            // The signer is deliberately unconfigured: reaching it returns 500.
+            let state = Arc::new(h.state);
+            let mut permits: Vec<_> = (0..4)
+                .map(|_| work.requests.try_acquire().unwrap())
+                .collect();
+            let request = |code: &str, destination: String| RedeemRequest {
+                code: code.into(),
+                destination,
+            };
+            let call = |request| super::super::handler(State(state.clone()), Json(request));
+            let response = call(request(CODE, Pubkey::new_unique().to_string())).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["retry-after"], "30");
+            assert_eq!(
+                call(request("UNKNOWN1", Pubkey::new_unique().to_string()))
+                    .await
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                call(request(CODE, "invalid".into())).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                call(request("", Pubkey::new_unique().to_string()))
+                    .await
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+            drop(permits.pop().unwrap());
+            assert_eq!(work.requests.available_permits(), 1);
+            let response = call(request(CODE, Pubkey::new_unique().to_string())).await;
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(work.requests.available_permits(), 1);
+            drop(permits);
+            assert_eq!(work.requests.available_permits(), 4);
+        }
+
+        #[tokio::test]
+        async fn interrupted_page_resumes_after_the_last_verified_transaction() {
+            let Some(h) = Harness::new().await else {
+                return;
+            };
+            let hot = h.hot_wallet();
+            h.index_candidate("VerifiedFirst", h.payout_tx(&hot, &hot, Value::Null));
+            h.index_candidate("UnavailableSecond", Value::Null);
+            assert!(h.initialize_index().await.is_err());
+            let key = super::super::legacy_index::index_key(&h.cfg, &hot);
+            let mut connection = h
+                .cfg
+                .claim_store
+                .get_multiplexed_async_connection()
+                .await
+                .unwrap();
+            let (cursor, complete): (String, Option<String>) = redis::cmd("HMGET")
+                .arg(&key)
+                .arg("cursor")
+                .arg("complete")
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+            assert_eq!(cursor, "VerifiedFirst");
+            assert_eq!(complete, None);
+            // Simulate lease expiry and provider recovery, without a timing race.
+            let _: u32 = redis::cmd("DEL")
+                .arg(format!("{key}:lease"))
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+            h.rpc.lock().unwrap().transactions.insert(
+                "UnavailableSecond".into(),
+                h.payout_tx(&hot, &hot, Value::Null),
+            );
+            h.initialize_index().await.unwrap();
+            let result = super::super::legacy_index::lookup(&h.cfg, &hot, CODE)
+                .await
+                .unwrap();
+            assert_eq!(result.as_deref(), Some("UnavailableSecond"));
+            assert!(h.sent().is_empty());
+        }
+
+        #[tokio::test]
         async fn requests_fail_closed_without_a_complete_index() {
             let Some(h) = Harness::new().await else {
                 return;

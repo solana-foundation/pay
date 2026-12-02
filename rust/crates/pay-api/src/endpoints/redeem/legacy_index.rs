@@ -149,9 +149,22 @@ async fn advance(
         .await?;
     let cursor = cursor.unwrap_or_else(|| cfg.legacy_scan_before.to_string());
     let transactions = fetch_page(cfg, wallet, &cursor).await?;
-    let mut payouts = Vec::new();
     for transaction in &transactions {
+        let mut payouts = Vec::new();
         verify_candidates(state, cfg, rpc_url, wallet, transaction, &mut payouts).await?;
+        if !commit_page(
+            &mut connection,
+            &key,
+            &lease_key,
+            &token,
+            &transaction.signature,
+            Checkpoint::Transaction,
+            &payouts,
+        )
+        .await?
+        {
+            return Ok(Progress::Leased);
+        }
     }
     let complete = transactions.len() < HELIUS_PAGE_LIMIT;
     let next = transactions
@@ -170,7 +183,7 @@ async fn advance(
         &token,
         next,
         complete,
-        &payouts,
+        &[],
     )
     .await
 }
@@ -184,7 +197,16 @@ async fn publish_page(
     complete: bool,
     payouts: &[(String, String)],
 ) -> Result<Progress, DedupScanError> {
-    let committed = commit_page(connection, key, lease_key, token, next, complete, payouts).await?;
+    let committed = commit_page(
+        connection,
+        key,
+        lease_key,
+        token,
+        next,
+        Checkpoint::Page { complete },
+        payouts,
+    )
+    .await?;
     if !committed {
         return Ok(Progress::Leased);
     }
@@ -261,35 +283,49 @@ async fn verify_candidates(
     Ok(())
 }
 
+enum Checkpoint {
+    Transaction,
+    Page { complete: bool },
+}
+
 async fn commit_page(
     connection: &mut redis::aio::MultiplexedConnection,
     key: &str,
     lease_key: &str,
     token: &str,
     cursor: &str,
-    complete: bool,
+    checkpoint: Checkpoint,
     payouts: &[(String, String)],
 ) -> Result<bool, DedupScanError> {
     // Verified payouts and cursor are atomic. Expired writers cannot commit.
     let script = redis::Script::new(
         r#"
         if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
-        for i = 4, #ARGV, 2 do
+        for i = 5, #ARGV, 2 do
             redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1])
         end
         redis.call('HSET', KEYS[1], 'cursor', ARGV[2])
         if ARGV[3] == '1' then redis.call('HSET', KEYS[1], 'complete', '1') end
-        redis.call('DEL', KEYS[2])
+        if ARGV[4] == '0' then
+            redis.call('DEL', KEYS[2])
+        else
+            redis.call('EXPIRE', KEYS[2], ARGV[4])
+        end
         return 1
     "#,
     );
+    let (complete, lease_seconds) = match checkpoint {
+        Checkpoint::Transaction => (false, LEASE_SECONDS),
+        Checkpoint::Page { complete } => (complete, 0),
+    };
     let mut invocation = script.prepare_invoke();
     invocation
         .key(key)
         .key(lease_key)
         .arg(token)
         .arg(cursor)
-        .arg(if complete { "1" } else { "0" });
+        .arg(if complete { "1" } else { "0" })
+        .arg(lease_seconds);
     for (field, signature) in payouts {
         invocation.arg(field).arg(signature);
     }
@@ -323,7 +359,7 @@ mod tests {
                 "index:lease",
                 "old-writer",
                 "cursor",
-                true,
+                Checkpoint::Page { complete: true },
                 &[("code:hash".into(), "signature".into())]
             )
             .await
@@ -342,7 +378,7 @@ mod tests {
                 "index:lease",
                 "new-writer",
                 "page-one",
-                false,
+                Checkpoint::Page { complete: false },
                 &[("code:hash".into(), "signature".into())]
             )
             .await
@@ -359,6 +395,45 @@ mod tests {
         assert_eq!(cursor, "page-one");
         assert_eq!(complete, None);
         assert_eq!(signature, "signature");
+        let _: () = redis::cmd("SET")
+            .arg("index:lease")
+            .arg("transaction-writer")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert!(
+            commit_page(
+                &mut connection,
+                "index",
+                "index:lease",
+                "transaction-writer",
+                "transaction-two",
+                Checkpoint::Transaction,
+                &[]
+            )
+            .await
+            .unwrap()
+        );
+        let cursor: String = redis::cmd("HGET")
+            .arg("index")
+            .arg("cursor")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(cursor, "transaction-two");
+        let complete: Option<String> = redis::cmd("HGET")
+            .arg("index")
+            .arg("complete")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(complete, None);
+        let lease: String = redis::cmd("GET")
+            .arg("index:lease")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(lease, "transaction-writer");
         // A fresh connection resumes the durable checkpoint.
         let mut connection = client.get_multiplexed_async_connection().await.unwrap();
         let _: () = redis::cmd("SET")
@@ -374,7 +449,7 @@ mod tests {
                 "index:lease",
                 "resumed",
                 "page-two",
-                true,
+                Checkpoint::Page { complete: true },
                 &[]
             )
             .await

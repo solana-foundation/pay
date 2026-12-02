@@ -16,9 +16,10 @@ signature and sorted active code set. Codes appear only as hashes in Redis.
 Changing those inputs builds a new index. A completed index has no expiry.
 
 A thirty-second Redis lease admits one page writer across replicas. Each page
-has a twenty-second deadline and a four-MiB response limit. Verified payouts,
-the cursor and the completion marker commit atomically, only while the writer
-still owns the lease. Failed pages leave the previous checkpoint intact.
+has a twenty-second deadline and a four-MiB response limit. Each verified transaction and its cursor commit atomically while the writer
+still owns the lease. Only the end of a fully checked final page publishes the
+completion marker. A page deadline retains its verified transaction checkpoints,
+so dense pages resume rather than restart after interruption.
 Initialization is bounded to 180 seconds and 4096 iterations, including lease
 waits. A failed startup resumes its checkpoint on the next attempt.
 
