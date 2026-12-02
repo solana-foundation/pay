@@ -149,3 +149,14 @@ rust/crates/
 ├── pay-api-core/    # ATA derivation, RPC client, stablecoin registry, balance fetch
 └── pay-api/         # Axum bin: routing, YAML config (Figment), handlers, error mapping
 ```
+
+## Redemption overload protection
+
+`POST /v1/redeem` returns HTTP 503 with `Retry-After: 30` when its
+per-replica request or history-scan budget is busy. Clients should honor that
+delay. Complete legacy-history checks are cached, while incomplete scans still
+fail closed. Redis claims continue to prevent duplicate payouts.
+
+See [redemption work limits](../../../docs/DESIGN.md#redemption-work-limits)
+for bounds, cancellation behavior and deployment requirements. This does not
+repair a legacy history larger than the configured scan page cap.

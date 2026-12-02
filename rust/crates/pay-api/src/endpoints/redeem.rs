@@ -42,6 +42,9 @@ use tracing::{info, warn};
 use crate::config::validate_redemption_code;
 use crate::state::AppState;
 
+mod work_budget;
+use work_budget::RedemptionWork;
+
 // ── Constants ─────────────────────────────────────────────────────────────
 
 /// SPL Memo v2 program ID, typed. String form lives in
@@ -100,6 +103,16 @@ pub async fn handler(
     if let Err(msg) = validate_redemption_code(&req.code) {
         return err_resp(StatusCode::BAD_REQUEST, &msg);
     }
+    // Reject invalid credentials and destinations before initializing a remote signer.
+    if !cfg.grants.contains_key(&req.code) {
+        return err_resp(StatusCode::BAD_REQUEST, "unknown code");
+    }
+    if Pubkey::from_str(req.destination.trim()).is_err() {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid destination pubkey");
+    }
+    let Ok(_permit) = cfg.work.requests.try_acquire() else {
+        return busy_response();
+    };
     let signer = match fee_payer_signer(&state).await {
         Ok(s) => s,
         Err(_) => {
@@ -142,6 +155,7 @@ async fn redeem(
             );
         }
         Ok(None) => {}
+        Err(DedupScanError::Busy) => return busy_response(),
         Err(DedupScanError::Request(e)) => {
             // Strip the request URL before logging — it carries the provider
             // `api-key=` query param and `reqwest::Error`'s
@@ -605,6 +619,10 @@ struct HeliusIx {
 
 #[derive(Debug, thiserror::Error)]
 enum DedupScanError {
+    #[error("redemption history scan temporarily unavailable")]
+    Busy,
+    #[error("redemption history scan timed out")]
+    Timeout,
     #[error("Helius request failed")]
     Request(#[from] reqwest::Error),
     #[error("Helius history scan exhausted its page cap")]
@@ -613,6 +631,35 @@ enum DedupScanError {
     NotConfigured,
     #[error("prior redemption candidate could not be verified: {0}")]
     Unverifiable(String),
+}
+
+fn busy_response() -> Response {
+    let mut response = err_resp(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "redemption busy; retry later",
+    );
+    response.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        axum::http::HeaderValue::from_static("30"),
+    );
+    response
+}
+
+async fn find_prior_burn(
+    state: &AppState,
+    rpc_url: &str,
+    hot_wallet: &Pubkey,
+    code: &str,
+    cfg: &RedemptionState,
+) -> Result<Option<String>, DedupScanError> {
+    assert!(cfg.grants.contains_key(code));
+    cfg.work
+        .legacy_result(
+            code,
+            cfg.grants.len(),
+            scan_prior_burn(state, rpc_url, hot_wallet, code, cfg),
+        )
+        .await
 }
 
 /// Walk the hot wallet's transaction-history provider "transactions for address" history
@@ -626,7 +673,7 @@ enum DedupScanError {
 /// [`RedemptionState::legacy_scan_before`] and runs to the end of the frozen
 /// pre-rollout history. Its cost is fixed by that history, not by how much
 /// the wallet has done since.
-async fn find_prior_burn(
+async fn scan_prior_burn(
     state: &AppState,
     rpc_url: &str,
     hot_wallet: &Pubkey,
@@ -1033,6 +1080,7 @@ async fn fee_payer_signer(state: &AppState) -> Result<Arc<dyn TransactionSigner>
 /// the handler is a pure dispatch.
 #[derive(Clone, Debug)]
 pub struct RedemptionState {
+    work: Arc<RedemptionWork>,
     pub enabled: bool,
     pub mint: Pubkey,
     pub token_program: Pubkey,
@@ -1130,6 +1178,7 @@ impl RedemptionState {
         })?;
 
         Ok(Self {
+            work: Arc::new(RedemptionWork::default()),
             enabled: cfg.enabled,
             mint,
             token_program,
@@ -1589,6 +1638,7 @@ pub(crate) mod tests {
                     },
                 );
                 let cfg = RedemptionState {
+                    work: Arc::new(super::super::RedemptionWork::default()),
                     enabled: true,
                     mint: Pubkey::new_unique(),
                     token_program: pay_api_core::ata::SPL_TOKEN_PROGRAM_ID,
@@ -2165,6 +2215,10 @@ pub(crate) mod tests {
             let (status, body) = h.redeem(&Pubkey::new_unique()).await;
             assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
             assert!(h.sent().is_empty());
+
+            let (status, _) = h.redeem(&Pubkey::new_unique()).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            h.cfg.work.reset_cooldown().await;
 
             // Positive control: history that ends within the cap proves the
             // code unused and pays it.
