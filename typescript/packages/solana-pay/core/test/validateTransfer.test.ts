@@ -199,7 +199,6 @@ describe('validateTransfer', () => {
             ).rejects.toThrow('{"InstructionError":[0,{"Custom":6004}]}');
         });
 
-        // @solana/kit decodes the numbers inside `meta.err` as bigints, which JSON.stringify can't serialize.
         it('should throw ValidateTransferError when the transaction error contains a bigint', async () => {
             const response = makeSOLResponse({ err: { InstructionError: [3, { Custom: 6004n }] } });
             const rpc = createMockRpc(response);

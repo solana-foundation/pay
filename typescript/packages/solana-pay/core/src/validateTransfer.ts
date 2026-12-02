@@ -98,7 +98,6 @@ function parseTransaction(response: { transaction: Base64EncodedDataResponse; me
     return { instructions, accountKeys };
 }
 
-/** `@solana/kit` decodes the numbers inside `meta.err` as bigints, which `JSON.stringify` can't serialize. */
 function stringifyTransactionError(err: unknown): string {
     return JSON.stringify(err, (_key: string, value: unknown): unknown =>
         typeof value === 'bigint' ? value.toString() : value,
