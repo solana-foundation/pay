@@ -152,12 +152,11 @@ rust/crates/
 
 ## Redemption overload protection
 
-`POST /v1/redeem` returns HTTP 503 with `Retry-After: 30` when its
-per-replica request or history-scan budget is busy. Clients should honor that
-delay. Complete legacy-history checks are cached, while incomplete scans still
-fail closed. Redis claims continue to prevent duplicate payouts.
+The service builds or loads a shared Redis legacy index before becoming ready.
+Requests do not scan Helius history. Incomplete or missing index state fails
+closed; existing Redis claims still prevent duplicate payouts.
 
+Each replica admits four concurrent redemption requests. Overload returns HTTP
+503 with Retry-After: 30. The previous max_scan_pages setting is obsolete.
 See [redemption work limits](../../../docs/DESIGN.md#redemption-work-limits)
-for bounds, cancellation behavior and deployment requirements. Large legacy histories are scanned across successive attempts, retaining only
-fully verified page progress per code. Until the scan completes, redemption
-still fails closed.
+for startup deadlines, checkpoints and recovery.

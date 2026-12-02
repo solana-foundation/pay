@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 
 use axum::Json;
 use axum::extract::State;
@@ -42,6 +42,7 @@ use tracing::{info, warn};
 use crate::config::validate_redemption_code;
 use crate::state::AppState;
 
+pub(crate) mod legacy_index;
 mod work_budget;
 use work_budget::RedemptionWork;
 
@@ -57,11 +58,6 @@ static MEMO_PROGRAM_ID: LazyLock<Pubkey> =
 /// the full string `"Redeem code <CODE>"` so a hand-written memo would
 /// have to use this exact phrasing + a real code to collide.
 const REDEEM_MEMO_PREFIX: &str = "Redeem code ";
-
-/// Cap on Helius pages walked per request. The scan only walks the frozen
-/// pre-rollout history, so the cap has to cover that history once; eight
-/// pages covers it with slack.
-const DEFAULT_MAX_SCAN_PAGES: usize = 8;
 
 /// Helius enhanced-transactions page limit.
 const HELIUS_PAGE_LIMIT: usize = 100;
@@ -145,8 +141,8 @@ async fn redeem(
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
 
-    // 1. Dedup scan.
-    match find_prior_burn(state, &rpc_url, &hot_wallet, &req.code, cfg).await {
+    // 1. Read the complete shared legacy index.
+    match legacy_index::lookup(cfg, &hot_wallet, &req.code).await {
         Ok(Some(sig)) => {
             return err_resp_with_extra(
                 StatusCode::CONFLICT,
@@ -618,14 +614,16 @@ struct HeliusIx {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum DedupScanError {
+pub(crate) enum DedupScanError {
+    #[error("legacy index store unavailable")]
+    Store(#[from] redis::RedisError),
     #[error("redemption history scan temporarily unavailable")]
     Busy,
     #[error("redemption history scan timed out")]
     Timeout,
     #[error("Helius request failed")]
     Request(#[from] reqwest::Error),
-    #[error("Helius history scan exhausted its page cap")]
+    #[error("legacy index initialization exhausted its iteration limit")]
     PageCap,
     #[error("redemption dedup is not configured")]
     NotConfigured,
@@ -645,124 +643,6 @@ fn busy_response() -> Response {
     response
 }
 
-async fn find_prior_burn(
-    state: &AppState,
-    rpc_url: &str,
-    hot_wallet: &Pubkey,
-    code: &str,
-    cfg: &RedemptionState,
-) -> Result<Option<String>, DedupScanError> {
-    assert!(cfg.grants.contains_key(code));
-    cfg.work
-        .legacy_result(
-            code,
-            cfg.grants.len(),
-            scan_prior_burn(state, rpc_url, hot_wallet, code, cfg),
-        )
-        .await
-}
-
-/// Walk the hot wallet's transaction-history provider "transactions for address" history
-/// looking for any prior tx whose memo program ix decodes to
-/// `Redeem code <code>`. History matches are only candidates: each is fetched
-/// from the trusted RPC and must be a successful hot-wallet payout carrying
-/// the memo. Returns the verified signature when found.
-///
-/// Only legacy history is walked: every payout since the Redis rollout holds
-/// a durable claim, so the scan starts strictly before
-/// [`RedemptionState::legacy_scan_before`] and runs to the end of the frozen
-/// pre-rollout history. Its cost is fixed by that history, not by how much
-/// the wallet has done since.
-async fn scan_prior_burn(
-    state: &AppState,
-    rpc_url: &str,
-    hot_wallet: &Pubkey,
-    code: &str,
-    cfg: &RedemptionState,
-) -> Result<Option<String>, DedupScanError> {
-    if cfg.solana_rpc_api_key.is_empty() {
-        return Err(DedupScanError::NotConfigured);
-    }
-
-    let http = &cfg.http_client;
-    let needle = redeem_memo(code);
-    let hot_wallet_str = hot_wallet.to_string();
-    let mut cursor = cfg
-        .legacy_cursors
-        .lock()
-        .expect("legacy cursor lock poisoned")
-        .get(code)
-        .cloned()
-        .unwrap_or_else(|| cfg.legacy_scan_before.to_string());
-
-    for page in 0..cfg.max_scan_pages {
-        let mut url = reqwest::Url::parse(&format!(
-            "{}/v0/addresses/{}/transactions",
-            cfg.helius_base.trim_end_matches('/'),
-            hot_wallet_str
-        ))
-        .expect("static URL parses");
-        {
-            let mut q = url.query_pairs_mut();
-            q.append_pair("api-key", &cfg.solana_rpc_api_key);
-            // No `type=` filter: Helius's heuristic classifier can mark a
-            // multi-instruction tx (idempotent-ATA-create + TransferChecked
-            // + memo) as something other than `TRANSFER`, which would
-            // silently exclude prior burns from the scan. Match purely on
-            // the memo content so reclassification can't cause a miss.
-            q.append_pair("limit", &HELIUS_PAGE_LIMIT.to_string());
-            q.append_pair("before-signature", &cursor);
-        }
-        let txs: Vec<HeliusTx> = http
-            .get(url)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        if txs.is_empty() {
-            return Ok(None);
-        }
-        for tx in &txs {
-            for ix in &tx.instructions {
-                if ix.program_id == MEMO_PROGRAM
-                    && let Some(decoded_bytes) = bs58::decode(&ix.data).into_vec().ok()
-                    && let Ok(decoded) = std::str::from_utf8(&decoded_bytes)
-                    && decoded == needle
-                    && verify_prior_payout(state, rpc_url, hot_wallet, &tx.signature, &needle, cfg)
-                        .await?
-                {
-                    return Ok(Some(tx.signature.clone()));
-                }
-            }
-        }
-        // Underfull page → end of history. Only the end of history proves a
-        // code unused: redemptions predating the Redis claim store live
-        // nowhere else, so a scan that cannot reach it fails closed below.
-        if txs.len() < HELIUS_PAGE_LIMIT {
-            return Ok(None);
-        }
-        if let Some(last) = txs.last() {
-            cursor.clone_from(&last.signature);
-            // Commit only fully verified pages. Cancellation during a page
-            // repeats it, so no candidate can be skipped on the next attempt.
-            let mut cursors = cfg
-                .legacy_cursors
-                .lock()
-                .expect("legacy cursor lock poisoned");
-            assert!(cfg.grants.contains_key(code));
-            cursors.insert(code.to_owned(), cursor.clone());
-            assert!(cursors.len() <= cfg.grants.len());
-        }
-        if page + 1 == cfg.max_scan_pages {
-            return Err(DedupScanError::PageCap);
-        }
-    }
-    Err(DedupScanError::PageCap)
-}
-
-/// Whether `signature` is a successful payout signed by the hot wallet that
-/// moves the configured mint out of its token account and carries `memo`.
 async fn verify_prior_payout(
     state: &AppState,
     rpc_url: &str,
@@ -1096,7 +976,6 @@ async fn fee_payer_signer(state: &AppState) -> Result<Arc<dyn TransactionSigner>
 #[derive(Clone, Debug)]
 pub struct RedemptionState {
     work: Arc<RedemptionWork>,
-    legacy_cursors: Arc<Mutex<HashMap<String, String>>>,
     pub enabled: bool,
     pub mint: Pubkey,
     pub token_program: Pubkey,
@@ -1104,7 +983,6 @@ pub struct RedemptionState {
     pub network: Network,
     pub solana_rpc_api_key: String,
     pub helius_base: String,
-    pub max_scan_pages: usize,
     /// The legacy history scan covers only transactions strictly older than
     /// this one; see `redemption.legacy_scan_before_signature`.
     pub legacy_scan_before: Signature,
@@ -1195,7 +1073,6 @@ impl RedemptionState {
 
         Ok(Self {
             work: Arc::new(RedemptionWork::default()),
-            legacy_cursors: Arc::new(Mutex::new(HashMap::new())),
             enabled: cfg.enabled,
             mint,
             token_program,
@@ -1203,7 +1080,6 @@ impl RedemptionState {
             network: cfg.network,
             solana_rpc_api_key: cfg.solana_rpc_api_key.clone(),
             helius_base: cfg.helius_base.clone(),
-            max_scan_pages: cfg.max_scan_pages.unwrap_or(DEFAULT_MAX_SCAN_PAGES),
             legacy_scan_before,
             confirm_timeout: REDEEM_CONFIRM_TIMEOUT,
             grants,
@@ -1656,7 +1532,6 @@ pub(crate) mod tests {
                 );
                 let cfg = RedemptionState {
                     work: Arc::new(super::super::RedemptionWork::default()),
-                    legacy_cursors: Arc::new(std::sync::Mutex::new(HashMap::new())),
                     enabled: true,
                     mint: Pubkey::new_unique(),
                     token_program: pay_api_core::ata::SPL_TOKEN_PROGRAM_ID,
@@ -1664,7 +1539,6 @@ pub(crate) mod tests {
                     network: Network::Sandbox,
                     solana_rpc_api_key: "key".to_string(),
                     helius_base: helius_url,
-                    max_scan_pages: 2,
                     legacy_scan_before: rollout_signature(),
                     confirm_timeout: Duration::from_millis(300),
                     grants,
@@ -1682,7 +1556,24 @@ pub(crate) mod tests {
                 })
             }
 
+            async fn initialize_index(&self) -> Result<(), super::super::DedupScanError> {
+                super::super::legacy_index::initialize_for(
+                    &self.state,
+                    &self.cfg,
+                    self.state.rpc_url_for(self.cfg.network).unwrap(),
+                    &self.hot_wallet(),
+                )
+                .await
+            }
+
             pub(super) async fn redeem(&self, destination: &Pubkey) -> (StatusCode, Value) {
+                if self.initialize_index().await.is_err() {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        json!({"error": "index initialization failed"}),
+                    );
+                }
+
                 let response = redeem(
                     &self.state,
                     &self.cfg,
@@ -2204,10 +2095,9 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn a_payout_older_than_the_claim_store_still_blocks_the_code() {
-            let Some(mut h) = Harness::new().await else {
+            let Some(h) = Harness::new().await else {
                 return;
             };
-            h.cfg.max_scan_pages = 4;
             // Two full pages of newer activity end exactly at the Redis
             // rollout; the legacy payout sits on the page after them.
             let rollout = 1_000;
@@ -2223,42 +2113,58 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        async fn history_beyond_the_page_cap_fails_closed() {
+        async fn requests_fail_closed_without_a_complete_index() {
             let Some(h) = Harness::new().await else {
                 return;
             };
-            // Two full pages of legacy history with no end in reach (cap is
-            // two): a code cannot be proven unused.
-            filler(&h, "busy", 250, 1_000);
-            let (status, body) = h.redeem(&Pubkey::new_unique()).await;
-            assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+            let response = redeem(
+                &h.state,
+                &h.cfg,
+                h.signer.clone(),
+                &RedeemRequest {
+                    code: CODE.into(),
+                    destination: Pubkey::new_unique().to_string(),
+                },
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["retry-after"], "30");
             assert!(h.sent().is_empty());
-
-            let (status, _) = h.redeem(&Pubkey::new_unique()).await;
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-            h.cfg.work.reset_cooldown().await;
-
-            // Positive control: history that ends within the cap proves the
-            // code unused and pays it.
-            h.cfg.legacy_cursors.lock().unwrap().clear();
-            h.history.lock().unwrap().truncate(150);
-            let (status, body) = h.redeem(&Pubkey::new_unique()).await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-            assert_eq!(h.sent().len(), 1);
         }
 
         #[tokio::test]
-        async fn bounded_retries_finish_a_large_legacy_scan_without_skipping_a_payout() {
+        async fn changed_code_set_cannot_reuse_a_completed_absence_proof() {
+            let Some(mut h) = Harness::new().await else {
+                return;
+            };
+            h.initialize_index().await.unwrap();
+            let key = super::super::legacy_index::index_key(&h.cfg, &h.hot_wallet());
+            h.cfg.grants.insert(
+                "NEWCODE".into(),
+                RedemptionGrant {
+                    campaign_id: "test".into(),
+                    amount: 5_000_000,
+                },
+            );
+            assert_ne!(
+                key,
+                super::super::legacy_index::index_key(&h.cfg, &h.hot_wallet())
+            );
+            assert!(matches!(
+                super::super::legacy_index::lookup(&h.cfg, &h.hot_wallet(), "NEWCODE").await,
+                Err(super::super::DedupScanError::Busy)
+            ));
+            assert!(h.sent().is_empty());
+        }
+
+        #[tokio::test]
+        async fn startup_indexes_large_history_and_blocks_a_legacy_payout() {
             let Some(h) = Harness::new().await else {
                 return;
             };
-            filler(&h, "busy", 250, 1_000);
+            filler(&h, "busy", 900, 1_000);
             let hot = h.hot_wallet();
             h.index_candidate("LegacyBeyondCap", h.payout_tx(&hot, &hot, Value::Null));
-            let (status, _) = h.redeem(&Pubkey::new_unique()).await;
-            assert_eq!(status, StatusCode::BAD_GATEWAY);
-            assert!(h.sent().is_empty());
-            h.cfg.work.reset_cooldown().await;
             let (status, body) = h.redeem(&Pubkey::new_unique()).await;
             assert_eq!(status, StatusCode::CONFLICT, "{body}");
             assert_eq!(body["signature"], "LegacyBeyondCap");
@@ -2266,14 +2172,16 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        async fn bounded_retries_finish_unused_code_history() {
+        async fn startup_indexes_large_history_and_serves_without_history_access() {
             let Some(h) = Harness::new().await else {
                 return;
             };
-            filler(&h, "busy", 250, 1_000);
-            let (status, _) = h.redeem(&Pubkey::new_unique()).await;
-            assert_eq!(status, StatusCode::BAD_GATEWAY);
-            h.cfg.work.reset_cooldown().await;
+            filler(&h, "busy", 900, 1_000);
+            h.initialize_index().await.unwrap();
+            // The provider can disappear after startup. Both a fresh replica's
+            // initialization and the request must use the durable completed index.
+            h.history.lock().unwrap().clear();
+            h.initialize_index().await.unwrap();
             let (status, body) = h.redeem(&Pubkey::new_unique()).await;
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(h.sent().len(), 1);

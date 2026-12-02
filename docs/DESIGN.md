@@ -2,31 +2,34 @@
 
 ## Redemption work limits
 
-`pay-api` validates the redemption code and destination before initializing
-the fee-payer signer. Each replica admits four redemption requests at once.
-Excess requests receive HTTP 503 with `Retry-After: 30`, without waiting.
+Each replica admits four redemption requests at once. We reject invalid codes
+and destinations before initializing a signer. Excess requests receive HTTP 503
+with Retry-After: 30.
 
-Legacy deduplication scans only history before the configured Redis rollout
-signature. Each replica caches complete results for configured codes, including
-verified prior payouts and codes absent from that frozen history. The cache
-cannot grow beyond the configured code set. A cached absence still requires the
-existing atomic Redis claim before any payout.
+Before opening the HTTP listener, pay-api initializes a durable legacy index in
+Redis. It walks history strictly before the configured Redis rollout signature.
+All active codes are indexed in one traversal. Each candidate memo must pass the
+existing trusted-RPC payout verification.
 
-A replica runs at most one legacy scan at once, with no waiting queue.
-Cold scans start at most once per second and have a ten-second deadline.
-Each code retains the cursor of its last fully verified legacy page. A later
-attempt resumes there, so bounded scans can eventually cover large histories.
-Cancellation during a page repeats that page. Cursors are bounded by the
-configured code set and are cleared on restart with the result cache.
-Failed scans back off for thirty seconds. Cancellation also leaves a cooldown.
-Cached results remain usable during the cooldown. These limits are shared
-across codes but are local to a replica. Restarts clear the cache.
+The index namespace binds the wallet, network, mint, token program, rollout
+signature and sorted active code set. Codes appear only as hashes in Redis.
+Changing those inputs builds a new index. A completed index has no expiry.
 
-Redis claims retain their existing reconciliation and payout-safety rules.
-We do not cancel a payout workflow on the legacy scan deadline. That deadline
-only covers the read-only history scan.
+A thirty-second Redis lease admits one page writer across replicas. Each page
+has a twenty-second deadline and a four-MiB response limit. Verified payouts,
+the cursor and the completion marker commit atomically, only while the writer
+still owns the lease. Failed pages leave the previous checkpoint intact.
+Initialization is bounded to 180 seconds and 4096 iterations, including lease
+waits. A failed startup resumes its checkpoint on the next attempt.
 
-The fleet still requires edge rate limiting and a maximum replica count.
-These application limits do not prevent distributed denial of service.
-Exhausting the per-attempt page cap still fails closed; later attempts
-continue scanning after the cooldown. See [ADR 0001](adr/0001-bound-redemption-history-work.md).
+Requests perform a bounded Redis lookup. They do not call the history provider.
+Only a completed index proves a code absent. Missing index state or Redis failure
+fails closed. The existing atomic payout claim and reconciliation still run
+after the legacy lookup, so the index cannot authorize duplicate new payouts.
+
+Deployment must allow at least 180 seconds for startup plus application setup.
+Cloud Run keeps traffic on the previous revision until the new one is ready.
+If Redis loses index state, restart replicas to rebuild it before serving
+activation again. Edge rate limits and replica limits remain necessary.
+
+See [ADR 0002](adr/0002-index-legacy-redemptions-before-readiness.md).
