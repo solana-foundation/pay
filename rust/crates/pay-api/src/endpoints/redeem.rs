@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use axum::Json;
 use axum::extract::State;
@@ -687,7 +687,13 @@ async fn scan_prior_burn(
     let http = &cfg.http_client;
     let needle = redeem_memo(code);
     let hot_wallet_str = hot_wallet.to_string();
-    let mut cursor = cfg.legacy_scan_before.to_string();
+    let mut cursor = cfg
+        .legacy_cursors
+        .lock()
+        .expect("legacy cursor lock poisoned")
+        .get(code)
+        .cloned()
+        .unwrap_or_else(|| cfg.legacy_scan_before.to_string());
 
     for page in 0..cfg.max_scan_pages {
         let mut url = reqwest::Url::parse(&format!(
@@ -738,6 +744,15 @@ async fn scan_prior_burn(
         }
         if let Some(last) = txs.last() {
             cursor.clone_from(&last.signature);
+            // Commit only fully verified pages. Cancellation during a page
+            // repeats it, so no candidate can be skipped on the next attempt.
+            let mut cursors = cfg
+                .legacy_cursors
+                .lock()
+                .expect("legacy cursor lock poisoned");
+            assert!(cfg.grants.contains_key(code));
+            cursors.insert(code.to_owned(), cursor.clone());
+            assert!(cursors.len() <= cfg.grants.len());
         }
         if page + 1 == cfg.max_scan_pages {
             return Err(DedupScanError::PageCap);
@@ -1081,6 +1096,7 @@ async fn fee_payer_signer(state: &AppState) -> Result<Arc<dyn TransactionSigner>
 #[derive(Clone, Debug)]
 pub struct RedemptionState {
     work: Arc<RedemptionWork>,
+    legacy_cursors: Arc<Mutex<HashMap<String, String>>>,
     pub enabled: bool,
     pub mint: Pubkey,
     pub token_program: Pubkey,
@@ -1179,6 +1195,7 @@ impl RedemptionState {
 
         Ok(Self {
             work: Arc::new(RedemptionWork::default()),
+            legacy_cursors: Arc::new(Mutex::new(HashMap::new())),
             enabled: cfg.enabled,
             mint,
             token_program,
@@ -1639,6 +1656,7 @@ pub(crate) mod tests {
                 );
                 let cfg = RedemptionState {
                     work: Arc::new(super::super::RedemptionWork::default()),
+                    legacy_cursors: Arc::new(std::sync::Mutex::new(HashMap::new())),
                     enabled: true,
                     mint: Pubkey::new_unique(),
                     token_program: pay_api_core::ata::SPL_TOKEN_PROGRAM_ID,
@@ -2222,7 +2240,40 @@ pub(crate) mod tests {
 
             // Positive control: history that ends within the cap proves the
             // code unused and pays it.
+            h.cfg.legacy_cursors.lock().unwrap().clear();
             h.history.lock().unwrap().truncate(150);
+            let (status, body) = h.redeem(&Pubkey::new_unique()).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(h.sent().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn bounded_retries_finish_a_large_legacy_scan_without_skipping_a_payout() {
+            let Some(h) = Harness::new().await else {
+                return;
+            };
+            filler(&h, "busy", 250, 1_000);
+            let hot = h.hot_wallet();
+            h.index_candidate("LegacyBeyondCap", h.payout_tx(&hot, &hot, Value::Null));
+            let (status, _) = h.redeem(&Pubkey::new_unique()).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            assert!(h.sent().is_empty());
+            h.cfg.work.reset_cooldown().await;
+            let (status, body) = h.redeem(&Pubkey::new_unique()).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["signature"], "LegacyBeyondCap");
+            assert!(h.sent().is_empty());
+        }
+
+        #[tokio::test]
+        async fn bounded_retries_finish_unused_code_history() {
+            let Some(h) = Harness::new().await else {
+                return;
+            };
+            filler(&h, "busy", 250, 1_000);
+            let (status, _) = h.redeem(&Pubkey::new_unique()).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            h.cfg.work.reset_cooldown().await;
             let (status, body) = h.redeem(&Pubkey::new_unique()).await;
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(h.sent().len(), 1);

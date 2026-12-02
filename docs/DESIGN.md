@@ -14,6 +14,10 @@ existing atomic Redis claim before any payout.
 
 A replica runs at most one legacy scan at once, with no waiting queue.
 Cold scans start at most once per second and have a ten-second deadline.
+Each code retains the cursor of its last fully verified legacy page. A later
+attempt resumes there, so bounded scans can eventually cover large histories.
+Cancellation during a page repeats that page. Cursors are bounded by the
+configured code set and are cleared on restart with the result cache.
 Failed scans back off for thirty seconds. Cancellation also leaves a cooldown.
 Cached results remain usable during the cooldown. These limits are shared
 across codes but are local to a replica. Restarts clear the cache.
@@ -24,5 +28,5 @@ only covers the read-only history scan.
 
 The fleet still requires edge rate limiting and a maximum replica count.
 These application limits do not prevent distributed denial of service.
-An insufficient legacy page cap still fails closed and requires operator
-repair. See [ADR 0001](adr/0001-bound-redemption-history-work.md).
+Exhausting the per-attempt page cap still fails closed; later attempts
+continue scanning after the cooldown. See [ADR 0001](adr/0001-bound-redemption-history-work.md).

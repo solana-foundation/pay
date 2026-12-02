@@ -158,5 +158,6 @@ delay. Complete legacy-history checks are cached, while incomplete scans still
 fail closed. Redis claims continue to prevent duplicate payouts.
 
 See [redemption work limits](../../../docs/DESIGN.md#redemption-work-limits)
-for bounds, cancellation behavior and deployment requirements. This does not
-repair a legacy history larger than the configured scan page cap.
+for bounds, cancellation behavior and deployment requirements. Large legacy histories are scanned across successive attempts, retaining only
+fully verified page progress per code. Until the scan completes, redemption
+still fails closed.
