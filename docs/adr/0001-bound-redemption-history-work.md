@@ -1,6 +1,6 @@
 # ADR 0001: Bound redemption history work per replica
 
-Status: proposed
+Status: superseded by 0002
 
 ## Context
 
