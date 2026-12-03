@@ -12,10 +12,14 @@ import QRCodeStylingModule from '@solana/qr-code-styling';
 // Resolve the QRCodeStyling constructor across ESM/CJS bundler variations.
 // Some bundlers (webpack/Next.js) resolve the default import directly as the class,
 // while others (tsup/esbuild) wrap it in a module namespace with a `.default` property.
-const QRCodeStyling: typeof QRCodeStylingModule.default =
+// Under CommonJS type resolution the default import is the class itself and has no `.default`,
+// so the class type is taken from `.default` only when the module type has one.
+type QRCodeStylingClass = typeof QRCodeStylingModule extends { default: infer C } ? C : typeof QRCodeStylingModule;
+
+const QRCodeStyling: QRCodeStylingClass =
     typeof (QRCodeStylingModule as unknown as { default?: unknown }).default === 'function'
-        ? QRCodeStylingModule.default
-        : (QRCodeStylingModule as unknown as typeof QRCodeStylingModule.default);
+        ? (QRCodeStylingModule as unknown as { default: QRCodeStylingClass }).default
+        : (QRCodeStylingModule as unknown as QRCodeStylingClass);
 
 /**
  * Create a QR code from a Solana Pay URL.
@@ -30,7 +34,7 @@ export function createQR(
     size = 512,
     background = 'white',
     color = 'black',
-): InstanceType<typeof QRCodeStylingModule.default> {
+): InstanceType<QRCodeStylingClass> {
     return new QRCodeStyling(createQROptions(url, size, background, color));
 }
 
