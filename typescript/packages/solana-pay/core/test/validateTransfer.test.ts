@@ -60,6 +60,18 @@ const TX = {
         'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAIF253ynD68LT6pZYKXCxW2ZdXbKibEiRnYD8UPXLZkNuNicctxGUdrncy4pSly24NYezTDOv+u5FxoObmmc7sj0Oin7ibcocRFXdbqWkgitQB9+5rV3DjkEl8IvjO3CCBTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGm4hX/quBhPtof2NGGMA12sQ53BrrO1WYoPAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQMEAQQCAAoMQEIPAAAAAAAG',
     /** No instructions. Accounts: [sender] */
     EMPTY: 'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAB253ynD68LT6pZYKXCxW2ZdXbKibEiRnYD8UPXLZkNuMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+    /** SOL transfer followed by SetComputeUnitLimit + SetComputeUnitPrice, as Solflare appends. Accounts: [sender, recipient, system, computeBudget] */
+    SOL_TRANSFER_TRAILING_COMPUTE_BUDGET:
+        'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAQACBNud8pw+vC0+qWWClwsVtmXV2yomxIkZ2A/FD1y2ZDbjxvp6877brTo9ZfNqq8l0MbG75MLS9uDkfKYCA0UvXWEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMGRm/lIRcy/+ytunLDm+e8jOW7xfcSayxDmzpAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAgIAAQwCAAAAAMqaOwAAAAADAAUCQA0DAAMACQMBAAAAAAAAAAA=',
+    /** SetComputeUnitLimit + SetComputeUnitPrice before the SOL transfer. */
+    SOL_TRANSFER_LEADING_COMPUTE_BUDGET:
+        'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAQACBNud8pw+vC0+qWWClwsVtmXV2yomxIkZ2A/FD1y2ZDbjxvp6877brTo9ZfNqq8l0MbG75MLS9uDkfKYCA0UvXWEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMGRm/lIRcy/+ytunLDm+e8jOW7xfcSayxDmzpAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAwAFAkANAwADAAkDAQAAAAAAAAACAgABDAIAAAAAypo7AAAAAAA=',
+    /** Memo v3("test") + SOL transfer + SetComputeUnitLimit + SetComputeUnitPrice. */
+    SOL_TRANSFER_WITH_MEMO_TRAILING_COMPUTE_BUDGET:
+        'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAQADBdud8pw+vC0+qWWClwsVtmXV2yomxIkZ2A/FD1y2ZDbjxvp6877brTo9ZfNqq8l0MbG75MLS9uDkfKYCA0UvXWEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMGRm/lIRcy/+ytunLDm+e8jOW7xfcSayxDmzpAAAAABUpTUihUzdEDzC5GMaP1F5Kscnzx5Qq8l4KKxZlPPMIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQEAAR0ZXN0AgIAAQwCAAAAAMqaOwAAAAADAAUCQA0DAAMACQMBAAAAAAAAAAA=',
+    /** Only SetComputeUnitLimit + SetComputeUnitPrice, no transfer. */
+    ONLY_COMPUTE_BUDGET:
+        'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAQABAtud8pw+vC0+qWWClwsVtmXV2yomxIkZ2A/FD1y2ZDbjAwZGb+UhFzL/7K26csOb57yM5bvF9xJrLEObOkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIBAAUCQA0DAAEACQMBAAAAAAAAAAA=',
     /** Two SOL transfers (no memo). Accounts: [sender, recipient, system] */
     TWO_SOL_TRANSFERS:
         'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAED253ynD68LT6pZYKXCxW2ZdXbKibEiRnYD8UPXLZkNuPG+nrzvtutOj1l82qryXQxsbvkwtL24OR8pgIDRS9dYQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAgIAAQwCAAAAAGXNHQAAAAACAgABDAIAAAAAypo7AAAAAA==',
@@ -422,6 +434,69 @@ describe('validateTransfer', () => {
                     splToken: ADDRESSES.splToken,
                 }),
             ).rejects.toThrow('missing balance data');
+        });
+    });
+
+    describe('compute budget instructions', () => {
+        it('validates a SOL transfer followed by compute budget instructions', async () => {
+            const response = makeSOLResponse({ base64Tx: TX.SOL_TRANSFER_TRAILING_COMPUTE_BUDGET });
+            const rpc = createMockRpc(response);
+            const result = await validateTransfer(rpc, SIGNATURE, { recipient: ADDRESSES.recipient, amount: 1 });
+            expect(result).toBe(response);
+        });
+
+        it('validates a memo and transfer followed by compute budget instructions', async () => {
+            const response = makeSOLResponse({ base64Tx: TX.SOL_TRANSFER_WITH_MEMO_TRAILING_COMPUTE_BUDGET });
+            const rpc = createMockRpc(response);
+            const result = await validateTransfer(rpc, SIGNATURE, {
+                recipient: ADDRESSES.recipient,
+                amount: 1,
+                memo: 'test',
+            });
+            expect(result).toBe(response);
+        });
+
+        it('still checks the amount when compute budget instructions trail the transfer', async () => {
+            const response = makeSOLResponse({
+                base64Tx: TX.SOL_TRANSFER_TRAILING_COMPUTE_BUDGET,
+                postBalance: 100n,
+            });
+            const rpc = createMockRpc(response);
+            await expect(
+                validateTransfer(rpc, SIGNATURE, { recipient: ADDRESSES.recipient, amount: 1 }),
+            ).rejects.toThrow('amount not transferred');
+        });
+
+        it('still requires the memo when compute budget instructions trail the transfer', async () => {
+            const response = makeSOLResponse({ base64Tx: TX.SOL_TRANSFER_TRAILING_COMPUTE_BUDGET });
+            const rpc = createMockRpc(response);
+            await expect(
+                validateTransfer(rpc, SIGNATURE, { recipient: ADDRESSES.recipient, amount: 1, memo: 'test' }),
+            ).rejects.toThrow('missing memo instruction');
+        });
+
+        it('validates a transfer preceded by compute budget instructions', async () => {
+            const response = makeSOLResponse({ base64Tx: TX.SOL_TRANSFER_LEADING_COMPUTE_BUDGET });
+            const rpc = createMockRpc(response);
+            const result = await validateTransfer(rpc, SIGNATURE, { recipient: ADDRESSES.recipient, amount: 1 });
+            expect(result).toBe(response);
+        });
+
+        it('throws "missing instruction" when only compute budget instructions are present', async () => {
+            const response = makeSOLResponse({ base64Tx: TX.ONLY_COMPUTE_BUDGET });
+            const rpc = createMockRpc(response);
+            await expect(
+                validateTransfer(rpc, SIGNATURE, { recipient: ADDRESSES.recipient, amount: 1 }),
+            ).rejects.toThrow('missing instruction');
+        });
+
+        it('does not skip other trailing instructions', async () => {
+            // The memo program sits after the transfer here, so it is not a transfer and must be rejected.
+            const response = makeSOLResponse({ base64Tx: TX.WRONG_PROGRAM });
+            const rpc = createMockRpc(response);
+            await expect(
+                validateTransfer(rpc, SIGNATURE, { recipient: ADDRESSES.recipient, amount: 1 }),
+            ).rejects.toThrow(ValidateTransferError);
         });
     });
 
