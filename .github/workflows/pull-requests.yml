@@ -3,6 +3,9 @@ name: Pull requests
 on:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   # ── TypeScript SDK (typescript/packages/solana-pay/core/) ──
   lint:
