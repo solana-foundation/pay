@@ -36,6 +36,9 @@ jobs:
       - name: Typecheck
         run: pnpm --filter @solana/pay typecheck
 
+      - name: Check published types
+        run: pnpm --filter @solana/pay test:types
+
   unit-test:
     runs-on: ubuntu-latest
     defaults:
