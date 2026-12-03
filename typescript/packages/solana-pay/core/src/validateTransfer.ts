@@ -36,7 +36,7 @@ import {
 
 import { SOL_DECIMALS, TOKEN_2022_PROGRAM_ADDRESS } from './constants.js';
 import type { Finality, Reference, TransferFields } from './types.js';
-import { amountToBaseUnits } from './utils/amount.js';
+import { amountErrorMessage, amountToBaseUnits, DecimalAmount } from './utils/amount.js';
 import { normalizeReferences } from './utils/reference.js';
 
 /**
@@ -72,8 +72,18 @@ type TransactionMeta = {
 };
 
 function validateAmount(amount: number): void {
-    if (!Number.isFinite(amount) || amount < 0) {
+    try {
+        DecimalAmount.fromNumber(amount);
+    } catch {
         throw new ValidateTransferError('amount invalid');
+    }
+}
+
+function toBaseUnits(amount: number, decimals: number): bigint {
+    try {
+        return amountToBaseUnits(amount, decimals);
+    } catch (error) {
+        throw new ValidateTransferError(amountErrorMessage(error));
     }
 }
 
@@ -164,7 +174,7 @@ export async function validateTransfer(
         ? await validateSPLTokenTransfer(instruction, accountKeys, meta, recipient, splToken, refs)
         : validateSystemTransfer(instruction, accountKeys, meta, recipient, refs);
 
-    const expected = amountToBaseUnits(amount, decimals);
+    const expected = toBaseUnits(amount, decimals);
     if (post - pre < expected) throw new ValidateTransferError('amount not transferred');
 
     if (memo !== undefined) {

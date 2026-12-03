@@ -1,5 +1,6 @@
-import { SOLANA_PROTOCOL } from './constants.js';
+import { SOL_DECIMALS, SOLANA_PROTOCOL } from './constants.js';
 import type { Amount, Label, Memo, Message, Recipient, References, SPLToken } from './types.js';
+import { AmountError, amountErrorMessage, DecimalAmount } from './utils/amount.js';
 import { normalizeReferences } from './utils/reference.js';
 
 /**
@@ -35,9 +36,18 @@ export interface TransferRequestURLFields {
 }
 
 /**
+ * Thrown when a Solana Pay URL can't be encoded.
+ */
+export class EncodeURLError extends Error {
+    name = 'EncodeURLError';
+}
+
+/**
  * Encode a Solana Pay URL.
  *
  * @param fields Fields to encode in the URL.
+ *
+ * @throws {EncodeURLError}
  */
 export function encodeURL(fields: TransactionRequestURLFields | TransferRequestURLFields): URL {
     return 'link' in fields ? encodeTransactionRequestURL(fields) : encodeTransferRequestURL(fields);
@@ -74,7 +84,7 @@ function encodeTransferRequestURL({
     const url = new URL(SOLANA_PROTOCOL + pathname);
 
     if (amount != null) {
-        url.searchParams.append('amount', amount.toFixed(10).replace(/0+$/, '').replace(/\.$/, ''));
+        url.searchParams.append('amount', encodeAmount(amount, splToken));
     }
 
     if (splToken) {
@@ -101,4 +111,26 @@ function encodeTransferRequestURL({
     }
 
     return url;
+}
+
+/**
+ * SOL amounts are held to SOL's decimals. SPL mint decimals aren't known here, so float noise past SOL's decimals is
+ * removed and any other amount is encoded exactly, leaving the mint's limit to the wallet.
+ */
+function encodeAmount(amount: Amount, splToken: SPLToken | undefined): string {
+    try {
+        const decimal = splToken ? splTokenAmount(amount) : DecimalAmount.fromNumberAt(amount, SOL_DECIMALS);
+        return decimal.toString();
+    } catch (error) {
+        throw new EncodeURLError(amountErrorMessage(error));
+    }
+}
+
+function splTokenAmount(amount: Amount): DecimalAmount {
+    try {
+        return DecimalAmount.fromNumberAt(amount, SOL_DECIMALS);
+    } catch (error) {
+        if (error instanceof AmountError && error.reason === 'decimals') return DecimalAmount.fromNumber(amount);
+        throw error;
+    }
 }

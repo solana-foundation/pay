@@ -1,7 +1,7 @@
 import { address } from '@solana/kit';
 import { describe, expect, it } from 'vitest';
 
-import { encodeURL } from '../src/index.js';
+import { encodeURL, EncodeURLError } from '../src/index.js';
 
 describe('encodeURL', () => {
     describe('TransferRequestURL', () => {
@@ -39,6 +39,63 @@ describe('encodeURL', () => {
             const url = encodeURL({ recipient, amount });
 
             expect(String(url)).toBe(`solana:${recipient}?amount=1`);
+        });
+
+        it('encodes an amount without float noise', () => {
+            const recipient = address('mvines9iiHiQTysrwkJjGf2gb9Ex9jXJX8ns3qwf2kN');
+            const splToken = address('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v');
+
+            expect(String(encodeURL({ recipient, amount: 716844.32 }))).toBe(`solana:${recipient}?amount=716844.32`);
+            expect(String(encodeURL({ recipient, amount: 19.99 * 7 }))).toBe(`solana:${recipient}?amount=139.93`);
+            expect(String(encodeURL({ recipient, amount: 0.1 * 3 }))).toBe(`solana:${recipient}?amount=0.3`);
+            expect(String(encodeURL({ recipient, amount: 100.1 - 100 }))).toBe(`solana:${recipient}?amount=0.1`);
+            expect(String(encodeURL({ recipient, amount: 0.1 * 3, splToken }))).toBe(
+                `solana:${recipient}?amount=0.3&spl-token=${splToken}`,
+            );
+        });
+
+        it('encodes a large amount without scientific notation', () => {
+            const recipient = address('mvines9iiHiQTysrwkJjGf2gb9Ex9jXJX8ns3qwf2kN');
+
+            expect(String(encodeURL({ recipient, amount: 1e18 }))).toBe(
+                `solana:${recipient}?amount=1000000000000000000`,
+            );
+        });
+
+        it.each([NaN, Infinity, -1, 1e20, 1e21])('throws on invalid amount %p', amount => {
+            const recipient = address('mvines9iiHiQTysrwkJjGf2gb9Ex9jXJX8ns3qwf2kN');
+            const splToken = address('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v');
+
+            expect(() => encodeURL({ recipient, amount })).toThrow(new EncodeURLError('amount invalid'));
+            expect(() => encodeURL({ recipient, amount, splToken })).toThrow(new EncodeURLError('amount invalid'));
+        });
+
+        it.each([1.0000000001, 1e-10, 10 / 3])('throws on a SOL amount %p with more than 9 decimal places', amount => {
+            const recipient = address('mvines9iiHiQTysrwkJjGf2gb9Ex9jXJX8ns3qwf2kN');
+
+            expect(() => encodeURL({ recipient, amount })).toThrow(EncodeURLError);
+            expect(() => encodeURL({ recipient, amount })).toThrow('amount decimals invalid');
+        });
+
+        it('encodes a SOL amount with 9 decimal places', () => {
+            const recipient = address('mvines9iiHiQTysrwkJjGf2gb9Ex9jXJX8ns3qwf2kN');
+
+            expect(String(encodeURL({ recipient, amount: 1.000000001 }))).toBe(
+                `solana:${recipient}?amount=1.000000001`,
+            );
+        });
+
+        it.each([
+            [1.0000000001, '1.0000000001'],
+            [1e-10, '0.0000000001'],
+            [10 / 3, '3.3333333333333335'],
+        ])('encodes a token amount %p with more than 9 decimal places exactly', (amount, expected) => {
+            const recipient = address('mvines9iiHiQTysrwkJjGf2gb9Ex9jXJX8ns3qwf2kN');
+            const splToken = address('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v');
+
+            expect(String(encodeURL({ recipient, amount, splToken }))).toBe(
+                `solana:${recipient}?amount=${expected}&spl-token=${splToken}`,
+            );
         });
 
         it('encodes a url with recipient, amount and token', () => {
