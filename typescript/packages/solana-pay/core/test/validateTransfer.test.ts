@@ -69,6 +69,9 @@ const TX = {
     /** Memo v3("test") + SOL transfer + SetComputeUnitLimit + SetComputeUnitPrice. */
     SOL_TRANSFER_WITH_MEMO_TRAILING_COMPUTE_BUDGET:
         'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAQADBdud8pw+vC0+qWWClwsVtmXV2yomxIkZ2A/FD1y2ZDbjxvp6877brTo9ZfNqq8l0MbG75MLS9uDkfKYCA0UvXWEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMGRm/lIRcy/+ytunLDm+e8jOW7xfcSayxDmzpAAAAABUpTUihUzdEDzC5GMaP1F5Kscnzx5Qq8l4KKxZlPPMIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQEAAR0ZXN0AgIAAQwCAAAAAMqaOwAAAAADAAUCQA0DAAMACQMBAAAAAAAAAAA=',
+    /** SOL transfer, then a memo, then SetComputeUnitLimit. The memo is not a transfer. */
+    SOL_TRANSFER_THEN_MEMO_THEN_COMPUTE_BUDGET:
+        'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAQADBdud8pw+vC0+qWWClwsVtmXV2yomxIkZ2A/FD1y2ZDbjxvp6877brTo9ZfNqq8l0MbG75MLS9uDkfKYCA0UvXWEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMGRm/lIRcy/+ytunLDm+e8jOW7xfcSayxDmzpAAAAABUpTUihUzdEDzC5GMaP1F5Kscnzx5Qq8l4KKxZlPPMIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMCAgABDAIAAAAAypo7AAAAAAQABHRlc3QDAAUCQA0DAAA=',
     /** Only SetComputeUnitLimit + SetComputeUnitPrice, no transfer. */
     ONLY_COMPUTE_BUDGET:
         'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAQABAtud8pw+vC0+qWWClwsVtmXV2yomxIkZ2A/FD1y2ZDbjAwZGb+UhFzL/7K26csOb57yM5bvF9xJrLEObOkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIBAAUCQA0DAAEACQMBAAAAAAAAAAA=',
@@ -491,12 +494,13 @@ describe('validateTransfer', () => {
         });
 
         it('does not skip other trailing instructions', async () => {
-            // The memo program sits after the transfer here, so it is not a transfer and must be rejected.
-            const response = makeSOLResponse({ base64Tx: TX.WRONG_PROGRAM });
+            // A valid transfer is followed by a memo and then a compute budget instruction. Only the compute budget
+            // instruction is skipped, so the memo is taken as the transfer and rejected.
+            const response = makeSOLResponse({ base64Tx: TX.SOL_TRANSFER_THEN_MEMO_THEN_COMPUTE_BUDGET });
             const rpc = createMockRpc(response);
             await expect(
                 validateTransfer(rpc, SIGNATURE, { recipient: ADDRESSES.recipient, amount: 1 }),
-            ).rejects.toThrow(ValidateTransferError);
+            ).rejects.toThrow('missing instruction accounts');
         });
     });
 
