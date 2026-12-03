@@ -34,7 +34,7 @@ import {
     TokenInstruction,
 } from '@solana-program/token';
 
-import { SOL_DECIMALS, TOKEN_2022_PROGRAM_ADDRESS } from './constants.js';
+import { COMPUTE_BUDGET_PROGRAM_ADDRESS, SOL_DECIMALS, TOKEN_2022_PROGRAM_ADDRESS } from './constants.js';
 import type { Finality, Reference, TransferFields } from './types.js';
 import { amountToBaseUnits } from './utils/amount.js';
 import { normalizeReferences } from './utils/reference.js';
@@ -156,7 +156,11 @@ export async function validateTransfer(
     const meta = getMeta(response.meta);
     const { instructions, accountKeys } = parseTransaction({ transaction: response.transaction, meta });
 
-    // Transfer instruction must be the last instruction
+    // Wallets may append Compute Budget instructions (priority fee) after the transfer. They take no accounts and
+    // cannot move funds, so skip them. The transfer must then be the last remaining instruction.
+    while (instructions.at(-1)?.programAddress === COMPUTE_BUDGET_PROGRAM_ADDRESS) {
+        instructions.pop();
+    }
     const instruction = instructions.pop();
     validateInstruction(instruction);
 
