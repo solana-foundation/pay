@@ -170,18 +170,24 @@ fn token_dimensions(rate: &TokenRate, paid: &PaidEndpoint) -> Vec<MeterDimension
             })
         });
 
-    let mut dimensions = vec![token_dim(
-        MeterDirection::Input,
-        rate.input_per_1m,
-        input_path,
-    )];
-    if let Some(path) = output_path {
-        dimensions.push(token_dim(MeterDirection::Output, rate.output_per_1m, path));
-    }
-    dimensions
+    rate.priced_directions()
+        .into_iter()
+        .filter_map(|(direction, price)| match direction {
+            MeterDirection::Input => Some(token_dim(direction, price, Some(input_path))),
+            MeterDirection::Output => {
+                output_path.map(|path| token_dim(direction, price, Some(path)))
+            }
+            // Cache buckets read the provider's own usage in any dialect.
+            _ => Some(token_dim(direction, price, None)),
+        })
+        .collect()
 }
 
-fn token_dim(direction: MeterDirection, price_per_1m: f64, json_pointer: &str) -> MeterDimension {
+fn token_dim(
+    direction: MeterDirection,
+    price_per_1m: f64,
+    json_pointer: Option<&str>,
+) -> MeterDimension {
     MeterDimension {
         direction,
         unit: BillingUnit::Tokens,
@@ -194,9 +200,9 @@ fn token_dim(direction: MeterDirection, price_per_1m: f64, json_pointer: &str) -
             notes: None,
             splits: Vec::new(),
         }],
-        meter: Some(UsageMeter {
+        meter: json_pointer.map(|path| UsageMeter {
             source: UsageMeterSource::ResponseJson,
-            path: Some(json_pointer.to_string()),
+            path: Some(path.to_string()),
             header: None,
         }),
     }
@@ -243,30 +249,58 @@ mod tests {
 
     fn pricing() -> SpecPricing {
         let mut per_model = BTreeMap::new();
-        per_model.insert(
-            "gemma4".to_string(),
-            TokenRate {
-                input_per_1m: 0.15,
-                output_per_1m: 0.60,
-            },
-        );
-        per_model.insert(
-            "qwen3:8b".to_string(),
-            TokenRate {
-                input_per_1m: 0.50,
-                output_per_1m: 1.50,
-            },
-        );
+        per_model.insert("gemma4".to_string(), TokenRate::new(0.15, 0.60));
+        per_model.insert("qwen3:8b".to_string(), TokenRate::new(0.50, 1.50));
         SpecPricing {
             config: PricingConfig {
-                default: Some(TokenRate {
-                    input_per_1m: 0.10,
-                    output_per_1m: 0.30,
-                }),
+                default: Some(TokenRate::new(0.10, 0.30)),
                 per_model,
             },
             recipient: "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY".into(),
         }
+    }
+
+    #[test]
+    fn cache_rates_add_valid_prompt_cache_dimensions() {
+        let mut pricing = pricing();
+        pricing.config.per_model.insert(
+            "gemma4".to_string(),
+            TokenRate {
+                cache_read_per_1m: Some(0.015),
+                cache_write_per_1m: Some(0.19),
+                ..TokenRate::new(0.15, 0.60)
+            },
+        );
+        let spec = provider_spec(&discovered(), Some(&pricing));
+        let errors = pay_types::metering::validate_api_spec(&spec);
+        assert!(errors.is_empty(), "{errors:?}");
+
+        let metering = spec.endpoints[0].metering.as_ref().unwrap();
+        let gemma = metering
+            .variants
+            .iter()
+            .find(|variant| variant.value == "gemma4")
+            .unwrap();
+        let directions: Vec<_> = gemma.dimensions.iter().map(|d| d.direction).collect();
+        assert_eq!(
+            directions,
+            [
+                MeterDirection::Input,
+                MeterDirection::CacheRead,
+                MeterDirection::CacheWrite,
+                MeterDirection::Output,
+            ]
+        );
+        let qwen = metering
+            .variants
+            .iter()
+            .find(|variant| variant.value == "qwen3:8b")
+            .unwrap();
+        assert_eq!(
+            qwen.dimensions.len(),
+            2,
+            "no cache rate, no cache dimension"
+        );
     }
 
     #[test]

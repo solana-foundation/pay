@@ -171,7 +171,16 @@ impl CreateCommand {
             (Some(usd), None) => json!({ "per_request_usd": usd }),
             (None, Some(rates)) => {
                 let rates = pay_core::pricing::PricingConfig::from_inline(rates)?;
-                let rate = |r: pay_core::pricing::TokenRate| json!({ "in": r.input_per_1m, "out": r.output_per_1m });
+                let rate = |r: pay_core::pricing::TokenRate| {
+                    let mut rate = json!({ "in": r.input_per_1m, "out": r.output_per_1m });
+                    if let Some(price) = r.cache_read_per_1m {
+                        rate["cache_read"] = json!(price);
+                    }
+                    if let Some(price) = r.cache_write_per_1m {
+                        rate["cache_write"] = json!(price);
+                    }
+                    rate
+                };
                 let models: BTreeMap<&str, Value> = rates
                     .per_model
                     .iter()

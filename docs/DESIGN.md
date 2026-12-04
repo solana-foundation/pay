@@ -34,3 +34,24 @@ If Redis loses index state, restart replicas to rebuild it before serving
 activation again. Edge rate limits and replica limits remain necessary.
 
 See [ADR 0002](adr/0002-index-legacy-redemptions-before-readiness.md).
+
+## Prompt cache billing
+
+`pay_core::token_usage::TokenCounts` normalizes provider usage before pricing.
+The prompt total includes cache reads and writes. Anthropic reports these beside
+`input_tokens`; OpenAI and Gemini include them in their prompt totals. Gemini
+tool prompt tokens count as input and thinking tokens count as output.
+
+Paywall token dimensions may price `cache_read`, `cache_write`, and
+`cache_write_1h` separately. Unpriced cache buckets remain charged at the input
+rate. One-hour writes use `cache_write` when that is the only write dimension.
+Every prompt token belongs to exactly one billable bucket. Context-length tiers
+still use the whole prompt. Invalid cache dimensions, including custom usage
+meters that cannot preserve this partition, fail configuration validation.
+
+CLI and Connect token rates accept optional `cache_read` and `cache_write`
+prices per million tokens. Existing `in` and `out` configurations remain valid.
+The inline form is `model=in/out[/cache_read[/cache_write]]`.
+Buffered settlement, streaming observation, and Connect earnings share the
+normalizer. Estimated output counts remain telemetry and are not treated as
+provider-reported usage for final settlement.

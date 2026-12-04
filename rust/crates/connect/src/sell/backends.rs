@@ -1023,10 +1023,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_token_price_builds_only_metered_backends() {
         let rates = pay_core::pricing::PricingConfig {
-            default: Some(pay_core::pricing::TokenRate {
-                input_per_1m: 0.1,
-                output_per_1m: 0.3,
-            }),
+            default: Some(pay_core::pricing::TokenRate::new(0.1, 0.3)),
             per_model: Default::default(),
         };
         let backends = EndpointBackends::build(

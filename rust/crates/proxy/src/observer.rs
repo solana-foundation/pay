@@ -185,33 +185,22 @@ fn apply_json(
         }
     }
 
-    // Usage objects: OpenAI-compat (`prompt_tokens`/`completion_tokens`),
-    // Anthropic (`input_tokens`/`output_tokens` — top-level on plain bodies
-    // and `message_delta` events, nested under `message` on `message_start`;
-    // counts are cumulative, so a later lower value never lowers them).
-    for u in [
-        json.get("usage"),
-        json.pointer("/message/usage"),
-        json.pointer("/response/usage"),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|u| !u.is_null())
-    {
-        if let Some(prompt) = u
-            .get("prompt_tokens")
-            .or_else(|| u.get("input_tokens"))
-            .and_then(|v| v.as_u64())
-        {
-            record_cumulative(&mut usage.tokens_prompt, prompt);
+    // Provider usage (OpenAI Chat/Responses, Anthropic, Gemini, ...),
+    // normalized so the prompt count includes cached tokens. Counts are
+    // cumulative, so a later lower value never lowers them.
+    let counts = pay_core::token_usage::TokenCounts::from_provider_json(json);
+    for (slot, value) in [
+        (&mut usage.tokens_prompt, counts.prompt),
+        (&mut usage.tokens_cache_read, counts.cache_read),
+        (&mut usage.tokens_cache_write, counts.cache_write),
+        (&mut usage.tokens_cache_write_1h, counts.cache_write_1h),
+    ] {
+        if let Some(value) = value {
+            record_cumulative(slot, value);
         }
-        if let Some(completion) = u
-            .get("completion_tokens")
-            .or_else(|| u.get("output_tokens"))
-            .and_then(|v| v.as_u64())
-        {
-            record_authoritative_completion(usage, authoritative, completion);
-        }
+    }
+    if let Some(completion) = counts.output {
+        record_authoritative_completion(usage, authoritative, completion);
     }
 
     // Ollama-native counters (final `done: true` object or plain body).
@@ -422,6 +411,34 @@ mod tests {
             Some(11),
             "authoritative output_tokens beats the content_block_delta approximation"
         );
+    }
+
+    #[test]
+    fn anthropic_stream_reports_prompt_cache_tokens() {
+        // Anthropic reports cache reads/writes beside `input_tokens`; the
+        // prompt count must include them or they are never billed.
+        let mut obs = StreamObserver::new(true);
+        let stream = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude\",\"usage\":{\"input_tokens\":4,\"cache_read_input_tokens\":900,\"cache_creation_input_tokens\":96,\"cache_creation\":{\"ephemeral_5m_input_tokens\":0,\"ephemeral_1h_input_tokens\":96},\"output_tokens\":1}}}\n\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":30}}\n\n",
+        );
+        feed_all(&mut obs, stream);
+        assert_eq!(obs.usage.tokens_prompt, Some(1000));
+        assert_eq!(obs.usage.tokens_cache_read, Some(900));
+        assert_eq!(obs.usage.tokens_cache_write, Some(96));
+        assert_eq!(obs.usage.tokens_cache_write_1h, Some(96));
+        assert_eq!(obs.usage.tokens_completion, Some(30));
+    }
+
+    #[test]
+    fn openai_body_reports_cached_prompt_tokens() {
+        let mut obs = StreamObserver::new(false);
+        feed_all(
+            &mut obs,
+            r#"{"model":"gpt","usage":{"prompt_tokens":2048,"completion_tokens":8,"prompt_tokens_details":{"cached_tokens":1024}}}"#,
+        );
+        assert_eq!(obs.usage.tokens_prompt, Some(2048));
+        assert_eq!(obs.usage.tokens_cache_read, Some(1024));
     }
 
     #[test]
