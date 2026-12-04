@@ -2006,7 +2006,7 @@ data: {"type":"message_delta","usage":{"output_tokens":5}}
             }));
             let mut accumulator = StreamUsageAccumulator::new(spec, SessionUsageHints::default());
             for chunk in stream.chunks(chunk_size) {
-                accumulator.observe_chunk(chunk, false).unwrap();
+                accumulator.observe_chunk(chunk, true).unwrap();
             }
             accumulator.observe_chunk(b"", true).unwrap();
             assert_eq!(accumulator.observed_input_tokens(), Some(1025));

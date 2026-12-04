@@ -325,9 +325,11 @@ mod tests {
             "x=1/2/0/NaN",
             "x=1/2/0/inf",
         ] {
-            assert!(PricingConfig::from_inline(spec).is_err(), "{spec}");
+            let config = PricingConfig::from_inline(spec).unwrap();
+            assert!(!config.validate("test", &["x".into()]).is_empty(), "{spec}");
         }
         let free = PricingConfig::from_inline("x=1/2/0/0").unwrap();
+        assert!(free.validate("test", &["x".into()]).is_empty());
         assert_eq!(free.per_model["x"].cache_read_per_1m, Some(0.0));
         assert_eq!(free.per_model["x"].cache_write_per_1m, Some(0.0));
     }
