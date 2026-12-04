@@ -45,7 +45,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: solana-foundation/surfpool
-          ref: feat/sdk
+          ref: e0204c21c59e225fab81075a91ffc8d9c0b20d02
           sparse-checkout: .github/actions
           path: _surfpool
 
