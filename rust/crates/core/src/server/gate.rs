@@ -2971,7 +2971,7 @@ mod tests {
                 .any(|(name, _)| *name == header::WWW_AUTHENTICATE)
         );
         assert!(metered_session_topup("channel-id", 250_000, 250_000).is_none());
-}
+    }
 
     fn upto_settlement(
         success: bool,
