@@ -8,8 +8,8 @@ mod server;
 mod tools;
 
 pub use auth::ElicitationAuth;
-pub use context::{ApprovalPolicy, CallScope, LocalContext, PayContext};
-pub use permissions::{McpPermissions, PermissionConfig};
+pub use context::{ApprovalHold, ApprovalPolicy, CallScope, LocalContext, LocalFiles, PayContext};
+pub use permissions::{ApprovedRecipients, McpPermissions, PermissionConfig};
 
 use rmcp::ServiceExt;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader, DuplexStream};

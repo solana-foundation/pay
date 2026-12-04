@@ -40,15 +40,21 @@ const TX = {
     /** SOL transfer + reference key. Accounts: [sender, recipient, system, reference] */
     SOL_TRANSFER_WITH_REF:
         'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAIE253ynD68LT6pZYKXCxW2ZdXbKibEiRnYD8UPXLZkNuPG+nrzvtutOj1l82qryXQxsbvkwtL24OR8pgIDRS9dYQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAaGfnzwpgxJvAvNES3A/u4ApvkfeqH7Qky9uxLnjnlDIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAECAwABAwwCAAAAAMqaOwAAAAA=',
-    /** Memo("test") + SOL transfer. Accounts: [sender, recipient, system, memoProg] */
+    /** Memo v3("test") + SOL transfer. Accounts: [sender, recipient, system, memoV3Prog] */
     SOL_TRANSFER_WITH_MEMO:
         'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAIE253ynD68LT6pZYKXCxW2ZdXbKibEiRnYD8UPXLZkNuPG+nrzvtutOj1l82qryXQxsbvkwtL24OR8pgIDRS9dYQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABUpTWpkpIQZNJOhxYNo4fHw1td28kruB5B+oQEEFRI0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIDAQAEdGVzdAICAAEMAgAAAADKmjsAAAAA',
+    /** Memo v4("test") + SOL transfer. Accounts: [sender, recipient, system, memoV4Prog] */
+    SOL_TRANSFER_WITH_MEMO_V4:
+        'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAIE253ynD68LT6pZYKXCxW2ZdXbKibEiRnYD8UPXLZkNuPG+nrzvtutOj1l82qryXQxsbvkwtL24OR8pgIDRS9dYQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABUpTUihUzdEDzC5GMaP1F5Kscnzx5Qq8l4KKxZlPPMIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIDAQAEdGVzdAICAAEMAgAAAADKmjsAAAAA',
     /** Memo program as transfer ix (wrong program). Accounts: [sender, recipient, memoProg] */
     WRONG_PROGRAM:
         'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAED253ynD68LT6pZYKXCxW2ZdXbKibEiRnYD8UPXLZkNuPG+nrzvtutOj1l82qryXQxsbvkwtL24OR8pgIDRS9dYQVKU1qZKSEGTSTocWDaOHx8NbXdvJK7geQfqEBBBUSNAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAgIAAQwCAAAAAMqaOwAAAAA=',
     /** SPL TransferChecked (disc=12), 1 USDC. Accounts: [sender, senderATA, recipientATA, splToken, tokenProg] */
     SPL_TRANSFER_CHECKED:
         'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAIF253ynD68LT6pZYKXCxW2ZdXbKibEiRnYD8UPXLZkNuNicctxGUdrncy4pSly24NYezTDOv+u5FxoObmmc7sj0Oin7ibcocRFXdbqWkgitQB9+5rV3DjkEl8IvjO3CCBTBpuIV/6rgYT7aH9jRhjANdrEOdwa6ztVmKDwAAAAAAEG3fbh12Whk9nL4UbO63msHLSF7V9bN5E6jPWFfv8AqQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQQEAQMCAAoMQEIPAAAAAAAG',
+    /** SPL Transfer (disc=3), 1 token. Accounts: [sender, senderATA, recipientATA, tokenProg] */
+    SPL_TRANSFER:
+        'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAEE253ynD68LT6pZYKXCxW2ZdXbKibEiRnYD8UPXLZkNuNicctxGUdrncy4pSly24NYezTDOv+u5FxoObmmc7sj0Oin7ibcocRFXdbqWkgitQB9+5rV3DjkEl8IvjO3CCBTBt324ddloZPZy+FGzut5rBy0he1fWzeROoz1hX7/AKkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEDAwECAAkDQEIPAAAAAAA=',
     /** SPL TransferChecked but with system program (wrong). */
     SPL_WRONG_PROGRAM:
         'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAIF253ynD68LT6pZYKXCxW2ZdXbKibEiRnYD8UPXLZkNuNicctxGUdrncy4pSly24NYezTDOv+u5FxoObmmc7sj0Oin7ibcocRFXdbqWkgitQB9+5rV3DjkEl8IvjO3CCBTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGm4hX/quBhPtof2NGGMA12sQ53BrrO1WYoPAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQMEAQQCAAoMQEIPAAAAAAAG',
@@ -183,6 +189,22 @@ describe('validateTransfer', () => {
             await expect(
                 validateTransfer(rpc, SIGNATURE, { recipient: ADDRESSES.recipient, amount: 1 }),
             ).rejects.toThrow(ValidateTransferError);
+        });
+
+        it('should include the transaction error in the message', async () => {
+            const response = makeSOLResponse({ err: { InstructionError: [0, { Custom: 6004 }] } });
+            const rpc = createMockRpc(response);
+            await expect(
+                validateTransfer(rpc, SIGNATURE, { recipient: ADDRESSES.recipient, amount: 1 }),
+            ).rejects.toThrow('{"InstructionError":[0,{"Custom":6004}]}');
+        });
+
+        it('should throw ValidateTransferError when the transaction error contains a bigint', async () => {
+            const response = makeSOLResponse({ err: { InstructionError: [3, { Custom: 6004n }] } });
+            const rpc = createMockRpc(response);
+            const promise = validateTransfer(rpc, SIGNATURE, { recipient: ADDRESSES.recipient, amount: 1 });
+            await expect(promise).rejects.toThrow(ValidateTransferError);
+            await expect(promise).rejects.toThrow('{"InstructionError":[3,{"Custom":"6004"}]}');
         });
 
         it('should throw "amount not transferred" when insufficient amount', async () => {
@@ -336,8 +358,75 @@ describe('validateTransfer', () => {
         });
     });
 
+    describe.each([
+        { instruction: 'Transfer', base64Tx: TX.SPL_TRANSFER },
+        { instruction: 'TransferChecked', base64Tx: TX.SPL_TRANSFER_CHECKED },
+    ])('SPL $instruction recipient balances', ({ base64Tx }) => {
+        it('accepts a recipient token account created by the transaction', async () => {
+            const response = makeSPLResponse({ base64Tx });
+            // RPC records token balances, but this account did not exist before
+            // the transaction. Its amount and decimals are in the post entry.
+            response.meta.preTokenBalances = [];
+            const rpc = createMockRpc(response);
+            await expect(
+                validateTransfer(rpc, SIGNATURE, {
+                    recipient: ADDRESSES.recipient,
+                    amount: 1,
+                    splToken: ADDRESSES.splToken,
+                }),
+            ).resolves.toBe(response);
+        });
+
+        it('rejects an underpaid newly created recipient account', async () => {
+            const response = makeSPLResponse({ base64Tx, postAmount: '999999' });
+            response.meta.preTokenBalances = [];
+            await expect(
+                validateTransfer(createMockRpc(response), SIGNATURE, {
+                    recipient: ADDRESSES.recipient,
+                    amount: 1,
+                    splToken: ADDRESSES.splToken,
+                }),
+            ).rejects.toThrow('amount not transferred');
+        });
+
+        it('keeps the existing recipient balance when calculating the increase', async () => {
+            const response = makeSPLResponse({ base64Tx, preAmount: '1000000', postAmount: '1500000' });
+            await expect(
+                validateTransfer(createMockRpc(response), SIGNATURE, {
+                    recipient: ADDRESSES.recipient,
+                    amount: 1,
+                    splToken: ADDRESSES.splToken,
+                }),
+            ).rejects.toThrow('amount not transferred');
+        });
+
+        it.each(['preTokenBalances', 'postTokenBalances'])('rejects missing %s metadata', async field => {
+            const response = makeSPLResponse({ base64Tx });
+            Reflect.deleteProperty(response.meta, field);
+            await expect(
+                validateTransfer(createMockRpc(response), SIGNATURE, {
+                    recipient: ADDRESSES.recipient,
+                    amount: 1,
+                    splToken: ADDRESSES.splToken,
+                }),
+            ).rejects.toThrow('missing balance data');
+        });
+
+        it('rejects a missing recipient post-balance entry', async () => {
+            const response = makeSPLResponse({ base64Tx });
+            response.meta.postTokenBalances = [];
+            await expect(
+                validateTransfer(createMockRpc(response), SIGNATURE, {
+                    recipient: ADDRESSES.recipient,
+                    amount: 1,
+                    splToken: ADDRESSES.splToken,
+                }),
+            ).rejects.toThrow('missing balance data');
+        });
+    });
+
     describe('memo validation', () => {
-        it('should validate valid memo', async () => {
+        it('should validate valid memo from the legacy v3 memo program', async () => {
             const response = {
                 meta: {
                     err: null,
@@ -345,6 +434,24 @@ describe('validateTransfer', () => {
                     postBalances: [9_000_000_000n, 1_000_000_000n, 1n, 1n],
                 },
                 transaction: [TX.SOL_TRANSFER_WITH_MEMO, 'base64'],
+            };
+            const rpc = createMockRpc(response);
+            const result = await validateTransfer(rpc, SIGNATURE, {
+                recipient: ADDRESSES.recipient,
+                amount: 1,
+                memo: 'test',
+            });
+            expect(result).toBe(response);
+        });
+
+        it('should validate valid memo from the v4 memo program', async () => {
+            const response = {
+                meta: {
+                    err: null,
+                    preBalances: [10_000_000_000n, 0n, 1n, 1n],
+                    postBalances: [9_000_000_000n, 1_000_000_000n, 1n, 1n],
+                },
+                transaction: [TX.SOL_TRANSFER_WITH_MEMO_V4, 'base64'],
             };
             const rpc = createMockRpc(response);
             const result = await validateTransfer(rpc, SIGNATURE, {

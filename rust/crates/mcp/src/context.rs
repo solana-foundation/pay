@@ -7,7 +7,9 @@
 //! use, the overrides, and how approval works. [`LocalContext`] reproduces
 //! the laptop behaviour; pay-connect supplies a tenant context.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pay_core::accounts::{AccountsStore, FileAccountsStore};
 use pay_core::signer::AuthOverride;
@@ -34,15 +36,32 @@ pub struct CallScope {
     pub approval: Arc<dyn ApprovalPolicy>,
     /// Optional fail-closed payment permissions configured for local MCP.
     pub payment_permissions: Option<Arc<crate::McpPermissions>>,
-    /// Whether `curl` may read a local file as the request body. Only a
-    /// process on the user's own machine has files to read.
-    pub body_files: bool,
+    /// The user's own filesystem, present only when the server runs on the
+    /// user's machine. Without it no tool reads or writes files.
+    pub local_files: Option<LocalFiles>,
+    /// Network destinations `curl` may reach. Hosted contexts must use the
+    /// public-only policy; local contexts retain localhost/dev access.
+    pub outbound_policy: pay_core::client::fetch::OutboundPolicy,
 }
 
 impl CallScope {
     /// The gate to place in front of this call's signatures.
     pub fn auth_override(&self, peer: Option<&Peer<RoleServer>>) -> AuthOverride {
         self.approval.gate(peer)
+    }
+
+    /// Run one signing operation under this caller's approval. Whatever the
+    /// approval reserved is kept only when `sign` returns its signed result;
+    /// a refusal or a later build/sign failure releases it.
+    pub fn with_approval<T>(
+        &self,
+        peer: Option<&Peer<RoleServer>>,
+        sign: impl FnOnce(AuthOverride) -> pay_core::Result<T>,
+    ) -> pay_core::Result<T> {
+        let (gate, hold) = self.approval.gate_with_hold(peer);
+        let signed = sign(gate)?;
+        hold.commit();
+        Ok(signed)
     }
 
     /// RPC endpoint for `network`.
@@ -56,11 +75,89 @@ impl CallScope {
     }
 }
 
+/// Access to the filesystem of the machine the user sits at. Tools read
+/// request bodies and leave response artefacts only through this, so a
+/// hosted context, which has none, cannot touch the server's disk.
+#[derive(Debug, Clone)]
+pub struct LocalFiles {
+    _private: (),
+}
+
+impl LocalFiles {
+    /// Only for a server running on the user's own machine.
+    pub fn on_user_machine() -> Self {
+        Self { _private: () }
+    }
+
+    /// Write `bytes` to a new file in the temp directory and return its path.
+    pub(crate) fn write_temp(
+        &self,
+        prefix: &str,
+        extension: &str,
+        bytes: &[u8],
+    ) -> std::io::Result<PathBuf> {
+        use std::io::Write;
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}-{nanos}-{sequence}{extension}"));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        file.write_all(bytes)?;
+        Ok(path)
+    }
+
+    /// Write `bytes` to `path`, creating parent directories.
+    pub(crate) fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
+        std::fs::write(path, bytes)
+    }
+}
+
 /// How signatures are approved for a caller.
 pub trait ApprovalPolicy: Send + Sync {
     /// A fresh gate for one signing operation, or `None` to let the
     /// account's own policy (the platform prompt) decide.
     fn gate(&self, peer: Option<&Peer<RoleServer>>) -> AuthOverride;
+
+    /// [`Self::gate`] plus a hold on anything the gate reserves while it
+    /// authorizes. Dropping the hold uncommitted releases the reservation.
+    fn gate_with_hold(&self, peer: Option<&Peer<RoleServer>>) -> (AuthOverride, ApprovalHold) {
+        (self.gate(peer), ApprovalHold::default())
+    }
+}
+
+/// Reservations made for one signing operation, released on drop unless
+/// [`ApprovalHold::commit`] is called.
+#[derive(Default)]
+pub struct ApprovalHold {
+    release: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl ApprovalHold {
+    pub fn new(release: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            release: Some(Box::new(release)),
+        }
+    }
+
+    /// Keep the reservations: a signature was produced.
+    pub fn commit(mut self) {
+        self.release = None;
+    }
+}
+
+impl Drop for ApprovalHold {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
 }
 
 /// Whether the connected client can show an approval prompt of its own.
@@ -133,7 +230,8 @@ impl PayContext for LocalContext {
             rpc_url_override: env_non_empty("PAY_RPC_URL"),
             approval: Arc::new(LocalApproval),
             payment_permissions: self.permissions.clone(),
-            body_files: true,
+            local_files: Some(LocalFiles::on_user_machine()),
+            outbound_policy: pay_core::client::fetch::OutboundPolicy::Unrestricted,
         })
     }
 }
@@ -151,7 +249,8 @@ mod tests {
             rpc_url_override: Some("http://127.0.0.1:8899".to_string()),
             approval: Arc::new(LocalApproval),
             payment_permissions: None,
-            body_files: true,
+            local_files: Some(LocalFiles::on_user_machine()),
+            outbound_policy: pay_core::client::fetch::OutboundPolicy::Unrestricted,
         };
         assert_eq!(
             scope.rpc_url("mainnet"),

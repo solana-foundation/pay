@@ -61,6 +61,12 @@ pub struct Config {
     /// independently of `/v1/send`'s hot wallet.
     #[serde(default)]
     pub push: PushConfig,
+
+    /// Shared MPP replay store (`redis://` / `rediss://`, or the explicit
+    /// single-process `memory://`). Required while send, subscriptions or
+    /// channels is enabled. Falls back to `PAY_MPP_REDIS_URL`.
+    #[serde(default)]
+    pub mpp_store_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -102,6 +108,39 @@ pub struct SendConfig {
 
     #[serde(default)]
     pub fee_refund_split: FeeRefundSplitConfig,
+
+    /// Base64 of the confidential mint's 64-byte auditor ElGamal keypair
+    /// (`pubkey || secret`). Lets confidential settlement decrypt the
+    /// transfer's auditor ciphertext and enforce the challenged amount.
+    #[serde(default)]
+    pub confidential_auditor: Option<String>,
+
+    /// Settle confidential sends whose amount cannot be decrypted. Their
+    /// responses are marked `amountVerified: false`. Mutually exclusive with
+    /// `confidential_auditor`.
+    #[serde(default)]
+    pub accept_unverified_confidential_amount: bool,
+}
+
+impl SendConfig {
+    /// The decoded auditor keypair, when configured.
+    pub fn confidential_auditor_bytes(&self) -> Result<Option<[u8; 64]>, String> {
+        use base64::Engine;
+        let Some(encoded) = self
+            .confidential_auditor
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return Ok(None);
+        };
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|_| "send.confidential_auditor must be base64".to_string())?;
+        <[u8; 64]>::try_from(bytes.as_slice())
+            .map(Some)
+            .map_err(|_| "send.confidential_auditor must decode to 64 bytes".to_string())
+    }
 }
 
 #[derive(Debug, Default, Deserialize, Clone)]
@@ -134,6 +173,8 @@ impl Default for SendConfig {
             sol_price_asset: default_sol_price_asset(),
             fee_payer: FeePayerConfig::default(),
             fee_refund_split: FeeRefundSplitConfig::default(),
+            confidential_auditor: None,
+            accept_unverified_confidential_amount: false,
         }
     }
 }
@@ -242,7 +283,7 @@ fn default_push_confirm_timeout_seconds() -> u64 {
 
 /// `/v1/subscriptions/*` config. The cancel handler returns a charge-intent
 /// 402 priced cost-based — `estimated_fee_lamports` defines the SOL cost
-/// the gateway expects to pay for the cancel transaction (typically
+/// the gateway reimburses and the maximum fee it will sponsor (typically
 /// 5_000 lamports per signature × 2 signatures = 10_000), then the
 /// `sol_price_asset` oracle converts that to USDC at challenge time.
 #[derive(Debug, Deserialize, Clone)]
@@ -259,6 +300,10 @@ pub struct SubscriptionsConfig {
     #[serde(default)]
     pub mpp_challenge_binding_secret: Option<String>,
 
+    /// Lamports the USD charge reimburses, and the hard cap on signature
+    /// fees plus caller-set priority fees. The default covers two signatures
+    /// with no priority fee; an omitted CU limit is priced at the runtime
+    /// maximum when validating this cap.
     #[serde(default = "default_cancel_estimated_fee_lamports")]
     pub estimated_fee_lamports: u64,
 
@@ -389,16 +434,15 @@ pub struct RedemptionConfig {
     #[serde(default = "default_helius_base")]
     pub helius_base: String,
 
-    /// Max history pages to walk on the Helius dedup scan.
+    /// A hot-wallet transaction signature at or after the moment the Redis
+    /// claim store became authoritative. Every later payout holds a Redis
+    /// claim, so the legacy history scan starts strictly before this
+    /// signature and walks only the frozen pre-rollout history to its end:
+    /// its cost no longer grows with the wallet's activity. A later
+    /// signature is always safe (it only scans more); an earlier one would
+    /// skip legacy payouts. Required while redemption is enabled.
     #[serde(default)]
-    pub max_scan_pages: Option<usize>,
-
-    /// Unix timestamp at which Redis became the authoritative redemption
-    /// claim store. The history scan stops once it reaches this boundary:
-    /// newer redemptions are already protected by Redis, while older ones
-    /// still need the legacy memo lookup.
-    #[serde(default)]
-    pub legacy_scan_cutoff_unix_seconds: Option<i64>,
+    pub legacy_scan_before_signature: Option<String>,
 
     /// Redis URL for durable, atomic redemption claims. Required while
     /// redemption is enabled so claims survive replicas and restarts.
@@ -451,8 +495,7 @@ impl Default for RedemptionConfig {
             network: default_redemption_network(),
             solana_rpc_api_key: String::new(),
             helius_base: default_helius_base(),
-            max_scan_pages: None,
-            legacy_scan_cutoff_unix_seconds: None,
+            legacy_scan_before_signature: None,
             claim_store_url: String::new(),
             codes: Vec::new(),
             campaigns: Vec::new(),
@@ -557,6 +600,36 @@ fn validate_campaign_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_confidential_amount_policy(send: &SendConfig) -> Result<(), String> {
+    let auditor = send.confidential_auditor_bytes()?;
+    if auditor.is_some() && send.accept_unverified_confidential_amount {
+        return Err(
+            "send.confidential_auditor and send.accept_unverified_confidential_amount are \
+             mutually exclusive"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Parse `redemption.legacy_scan_before_signature`, the boundary below which
+/// the legacy history scan runs.
+pub(crate) fn parse_legacy_scan_before_signature(
+    raw: Option<&str>,
+) -> Result<solana_signature::Signature, String> {
+    let raw = raw
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .ok_or_else(|| {
+            "redemption.legacy_scan_before_signature must be set to a hot-wallet signature at or \
+         after the Redis claim-store rollout when redemption.enabled is true"
+                .to_string()
+        })?;
+    raw.parse().map_err(|_| {
+        "redemption.legacy_scan_before_signature is not a valid transaction signature".to_string()
+    })
+}
+
 fn validate_redemption_config(redemption: &RedemptionConfig) -> Result<(), String> {
     if redemption.network != Network::Mainnet {
         return Err(
@@ -574,18 +647,7 @@ fn validate_redemption_config(redemption: &RedemptionConfig) -> Result<(), Strin
             "redemption.claim_store_url is required when redemption.enabled is true".into(),
         );
     }
-    if redemption.max_scan_pages == Some(0) {
-        return Err("redemption.max_scan_pages must be greater than zero".into());
-    }
-    if redemption
-        .legacy_scan_cutoff_unix_seconds
-        .unwrap_or_default()
-        <= 0
-    {
-        return Err(
-            "redemption.legacy_scan_cutoff_unix_seconds must be set to the Redis claim-store rollout time when redemption.enabled is true".into(),
-        );
-    }
+    parse_legacy_scan_before_signature(redemption.legacy_scan_before_signature.as_deref())?;
     if redemption.codes.is_empty()
         && !redemption
             .campaigns
@@ -725,6 +787,7 @@ impl Config {
         cfg.apply_send_env();
         cfg.apply_rpc_url_env();
         cfg.apply_redemption_env()?;
+        cfg.apply_mpp_store_env();
         cfg.validate()?;
         Ok(cfg)
     }
@@ -821,6 +884,26 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    fn apply_mpp_store_env(&mut self) {
+        if self
+            .mpp_store_url
+            .as_deref()
+            .is_none_or(|url| url.trim().is_empty())
+            && let Ok(url) = std::env::var("PAY_MPP_REDIS_URL")
+            && !url.trim().is_empty()
+        {
+            self.mpp_store_url = Some(url.trim().to_string());
+        }
+    }
+
+    /// The replay store URL, when configured.
+    pub fn mpp_store_url(&self) -> Option<&str> {
+        self.mpp_store_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
     }
 
     fn apply_send_env(&mut self) {
@@ -971,6 +1054,7 @@ impl Config {
             if self.send.sol_price_asset.trim().is_empty() {
                 return Err(ConfigError::Invalid("send.sol_price_asset is empty".into()));
             }
+            validate_confidential_amount_policy(&self.send).map_err(ConfigError::Invalid)?;
         }
         if self.redemption.enabled {
             validate_redemption_config(&self.redemption).map_err(ConfigError::Invalid)?;
@@ -1003,6 +1087,13 @@ impl Config {
                     "send.fee_payer.pubkey is required when redemption.enabled is true".into(),
                 ));
             }
+        }
+        if (self.send.enabled || self.subscriptions.enabled || self.channels.enabled)
+            && self.mpp_store_url().is_none()
+        {
+            return Err(ConfigError::Invalid(
+                "mpp_store_url is required when send, subscriptions or channels is enabled".into(),
+            ));
         }
         if self.subscriptions.enabled {
             if self
@@ -1224,6 +1315,79 @@ mod tests {
         assert!(error.contains("unsupported redemption campaign document version 2"));
     }
 
+    fn enabled_send_config() -> super::Config {
+        serde_json::from_value(serde_json::json!({
+            "networks": { "mainnet": { "rpc_url": "http://rpc" } },
+            "stablecoins": [{ "symbol": "USDC", "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "token_program": "spl_token", "decimals": 6 }],
+            "mpp_store_url": "redis://127.0.0.1/",
+            "send": {
+                "enabled": true,
+                "mpp_challenge_binding_secret": "secret",
+                "fee_payer": { "key_name": "key", "pubkey": "pubkey" }
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn send_requires_a_shared_store_and_one_amount_policy() {
+        use base64::Engine;
+        enabled_send_config()
+            .validate()
+            .expect("baseline validates");
+
+        let mut config = enabled_send_config();
+        config.mpp_store_url = Some(" ".into());
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("mpp_store_url is required"), "{error}");
+        for endpoint in ["subscriptions", "channels"] {
+            let mut value = serde_json::json!({
+                "networks": { "mainnet": { "rpc_url": "http://rpc" } },
+                "stablecoins": [{ "symbol": "USDC", "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "token_program": "spl_token", "decimals": 6 }],
+            });
+            value[endpoint] = serde_json::json!({ "enabled": true });
+            let mut config: super::Config = serde_json::from_value(value).unwrap();
+            let error = config.validate().unwrap_err().to_string();
+            assert!(
+                error.contains("mpp_store_url is required"),
+                "{endpoint}: {error}"
+            );
+            config.mpp_store_url = Some("redis://127.0.0.1/".into());
+            let error = config
+                .validate()
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(!error.contains("mpp_store_url"), "{endpoint}: {error}");
+        }
+
+        let auditor = base64::engine::general_purpose::STANDARD.encode([1u8; 64]);
+        let mut config = enabled_send_config();
+        config.send.confidential_auditor = Some(auditor.clone());
+        config.validate().expect("auditor alone validates");
+        assert_eq!(
+            config.send.confidential_auditor_bytes(),
+            Ok(Some([1u8; 64]))
+        );
+
+        config.send.accept_unverified_confidential_amount = true;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("mutually exclusive"), "{error}");
+
+        let mut config = enabled_send_config();
+        config.send.accept_unverified_confidential_amount = true;
+        config.validate().expect("explicit opt-in alone validates");
+
+        for bad in [
+            "not base64!",
+            &base64::engine::general_purpose::STANDARD.encode([1u8; 63]),
+        ] {
+            let mut config = enabled_send_config();
+            config.send.confidential_auditor = Some(bad.to_string());
+            assert!(config.validate().is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn validates_campaign_ids_and_redemption_codes() {
         assert!(validate_campaign_id("superteam-uk-Q3-2026").is_ok());
@@ -1232,12 +1396,38 @@ mod tests {
         assert!(validate_redemption_code("contains-hyphen").is_err());
     }
 
+    /// Any well-formed signature; the scan boundary tests live in `redeem`.
+    fn legacy_boundary() -> Option<String> {
+        Some(solana_signature::Signature::from([7u8; 64]).to_string())
+    }
+
+    #[test]
+    fn rejects_redemption_without_a_legacy_scan_boundary() {
+        let mut redemption = RedemptionConfig {
+            solana_rpc_api_key: "test-key".to_string(),
+            claim_store_url: "redis://127.0.0.1/".to_string(),
+            codes: vec!["CODE123".to_string()],
+            ..RedemptionConfig::default()
+        };
+        let error = validate_redemption_config(&redemption)
+            .expect_err("the legacy scan must have a fixed upper boundary");
+        assert!(error.contains("redemption.legacy_scan_before_signature must be set"));
+
+        redemption.legacy_scan_before_signature = Some("not-a-signature".to_string());
+        let error = validate_redemption_config(&redemption).expect_err("boundary must parse");
+        assert!(error.contains("not a valid transaction signature"));
+
+        // Positive control: a well-formed boundary validates.
+        redemption.legacy_scan_before_signature = legacy_boundary();
+        validate_redemption_config(&redemption).expect("valid redemption config");
+    }
+
     #[test]
     fn rejects_duplicate_codes_across_campaigns() {
         let redemption = RedemptionConfig {
             solana_rpc_api_key: "test-key".to_string(),
             claim_store_url: "redis://127.0.0.1/".to_string(),
-            legacy_scan_cutoff_unix_seconds: Some(1),
+            legacy_scan_before_signature: legacy_boundary(),
             campaigns: vec![
                 RedemptionCampaignConfig {
                     id: "anthropic-tokyo-Q2-2026".to_string(),
@@ -1283,20 +1473,6 @@ mod tests {
         let error = validate_redemption_config(&redemption)
             .expect_err("enabled redemption requires an atomic claim store");
         assert!(error.contains("redemption.claim_store_url is required"));
-    }
-
-    #[test]
-    fn rejects_redemption_without_a_legacy_scan_cutoff() {
-        let redemption = RedemptionConfig {
-            solana_rpc_api_key: "test-key".to_string(),
-            claim_store_url: "redis://127.0.0.1/".to_string(),
-            codes: vec!["CODE123".to_string()],
-            ..RedemptionConfig::default()
-        };
-
-        let error = validate_redemption_config(&redemption)
-            .expect_err("redemption must bound its legacy history scan");
-        assert!(error.contains("redemption.legacy_scan_cutoff_unix_seconds"));
     }
 
     #[test]

@@ -12,12 +12,17 @@ use http_body::Body as _;
 use pay_kit::mpp::AUTHORIZATION_HEADER;
 
 use crate::PaymentState;
-use crate::server::completion_stream::{self, DeliveryTask, StreamCompletion};
+use crate::server::completion_stream::{self, DeliveryTask, MeteredSettlement, StreamCompletion};
+pub use crate::server::metered_body::{
+    MeteredBodyRejection, prepare_metered_forward_body, require_identity_encoding,
+};
+use crate::server::metered_body::{
+    prepare_metered_request_body, prepare_upto_request_body, require_readable_body,
+    session_body_preparation,
+};
 use crate::server::metering::{self, RequestProperties};
 use crate::server::session_stream::{self, SessionStreamContext};
 use crate::server::telemetry;
-
-const MAX_METERED_MODEL_HINT_BODY_BYTES: usize = 10 * 1024 * 1024;
 
 /// Identity minted by the payment gate after caller-supplied internal headers
 /// have been discarded. Keeping it in request extensions prevents the generic
@@ -27,6 +32,11 @@ pub struct TrustedPaymentIdentity {
     pub payer: Option<String>,
     pub channel_id: Option<String>,
     pub original_host: Option<String>,
+    /// Durable deployment policy snapshot the request was admitted under
+    /// ([`ResolvedDeploymentPolicy::binding_identity`]).
+    ///
+    /// [`ResolvedDeploymentPolicy::binding_identity`]: crate::server::deployment_policy::ResolvedDeploymentPolicy::binding_identity
+    pub payment_policy: Option<String>,
 }
 
 /// Axum middleware that gates metered endpoints behind MPP payment.
@@ -55,6 +65,8 @@ async fn gate_adapter<S: PaymentState>(state: S, req: Request<Body>, next: Next)
     // values before payment evaluation; only a successfully verified MPP
     // session may add them back below.
     strip_internal_identity_headers(req.headers_mut());
+    req.extensions_mut()
+        .remove::<crate::server::gate::UpstreamRoute>();
     let method = req.method().clone();
     let uri = req.uri().clone();
     let headers = req.headers().clone();
@@ -108,6 +120,7 @@ async fn gate_adapter<S: PaymentState>(state: S, req: Request<Body>, next: Next)
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         GateDecision::Forward {
+            route,
             session,
             receipt,
             upto,
@@ -126,7 +139,7 @@ async fn gate_adapter<S: PaymentState>(state: S, req: Request<Body>, next: Next)
                     Ok(result) => result,
                     Err(mut response) => {
                         if let Some(forward) = upto.take()
-                            && let Some((name, value)) = crate::server::gate::settle_upto(
+                            && let Ok(Some((name, value))) = crate::server::gate::settle_upto(
                                 &state,
                                 *forward.open,
                                 0,
@@ -146,24 +159,26 @@ async fn gate_adapter<S: PaymentState>(state: S, req: Request<Body>, next: Next)
             let mut delegated_session = None;
             let mut verified_payer = None;
             let mut verified_channel = None;
+            let mut payment_policy = None;
             if let Some(sf) = session {
                 let mut sf = *sf;
                 verified_payer = sf.verified_payer.clone();
                 verified_channel = Some(sf.channel_id.clone());
+                payment_policy = sf.payment_policy.clone();
                 if sf.settlement.is_some() {
                     // Delegated sessions are settled from the completed
                     // response below. The client-voucher stream context waits
                     // for client commits and must not be installed here.
-                    if sf
-                        .metered_plan()
-                        .is_some_and(|plan| plan.variant_hint.is_none())
-                    {
-                        let force_stream_usage = path.ends_with("chat/completions");
+                    if let Err(rejection) = require_readable_body(req.headers(), Some(&sf), None) {
+                        return rejection.into_response();
+                    }
+                    if let Some(force_stream_usage) = session_body_preparation(&path, &sf) {
                         let (restored, body_variant) =
                             match prepare_metered_request_body(req, force_stream_usage).await {
                                 Ok(result) => result,
                                 Err(response) => return response,
                             };
+                        sf.request_body_bytes = restored.body().size_hint().exact();
                         req = restored;
                         if let Some(plan) = sf.metered_plan_mut() {
                             plan.variant_hint = body_variant;
@@ -178,10 +193,12 @@ async fn gate_adapter<S: PaymentState>(state: S, req: Request<Body>, next: Next)
                     ));
                 }
             }
+            req.extensions_mut().insert(route);
             req.extensions_mut().insert(TrustedPaymentIdentity {
                 payer: verified_payer,
                 channel_id: verified_channel,
                 original_host: host,
+                payment_policy,
             });
             let deadline = delegated_session
                 .as_ref()
@@ -206,19 +223,20 @@ async fn gate_adapter<S: PaymentState>(state: S, req: Request<Body>, next: Next)
                 None => forwarding.await,
             };
             // x402 `upto`: settle the opened channel *after* serving — debit the
-            // metered amount on success, refund on failure.
+            // metered amount on success, refund on failure. A served response
+            // whose charge did not settle is withheld.
             if let Some(uf) = upto {
                 let served_ok = response.status().is_success();
-                if let Some(plan) = uf.settlement {
+                let settled = if let Some(plan) = uf.settlement {
                     if metering::upto_requires_response_body(
                         &plan.metering,
                         plan.variant_hint.as_deref(),
                     ) {
                         let limit = metering::upto_response_body_limit(&plan.metering);
-                        let (mut parts, body) = response.into_parts();
+                        let (parts, body) = response.into_parts();
                         match axum::body::to_bytes(body, limit).await {
                             Ok(bytes) => {
-                                if let Some((n, v)) = crate::server::gate::settle_upto_metered(
+                                let settled = crate::server::gate::settle_upto_metered(
                                     &state,
                                     *uf.open,
                                     plan,
@@ -227,21 +245,25 @@ async fn gate_adapter<S: PaymentState>(state: S, req: Request<Body>, next: Next)
                                     Some(&bytes),
                                     uf.telemetry,
                                 )
-                                .await
-                                {
-                                    parts.headers.append(n, v);
-                                }
+                                .await;
+                                let mut parts = parts;
                                 parts.headers.remove(header::CONTENT_LENGTH);
                                 response = Response::from_parts(parts, Body::from(bytes));
+                                settled
                             }
                             Err(e) => {
                                 tracing::warn!(
                                     error = %e,
                                     "failed to buffer x402 upto response body; refunding"
                                 );
-                                let mut builder =
-                                    Response::builder().status(StatusCode::BAD_GATEWAY);
-                                if let Some((n, v)) = crate::server::gate::settle_upto(
+                                response = Response::builder()
+                                    .status(StatusCode::BAD_GATEWAY)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Body::from(r#"{"error":"response_metering_failed"}"#))
+                                    .unwrap_or_else(|_| {
+                                        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                                    });
+                                crate::server::gate::settle_upto(
                                     &state,
                                     *uf.open,
                                     0,
@@ -249,85 +271,51 @@ async fn gate_adapter<S: PaymentState>(state: S, req: Request<Body>, next: Next)
                                     uf.telemetry,
                                 )
                                 .await
-                                {
-                                    builder = builder.header(n, v);
-                                }
-                                response = builder
-                                    .header(header::CONTENT_TYPE, "application/json")
-                                    .body(Body::from(r#"{"error":"response_metering_failed"}"#))
-                                    .unwrap_or_else(|_| {
-                                        StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                                    });
                             }
                         }
-                    } else if let Some((n, v)) = crate::server::gate::settle_upto_metered(
+                    } else {
+                        crate::server::gate::settle_upto_metered(
+                            &state,
+                            *uf.open,
+                            plan,
+                            served_ok,
+                            response.headers(),
+                            None,
+                            uf.telemetry,
+                        )
+                        .await
+                    }
+                } else {
+                    crate::server::gate::settle_upto(
                         &state,
                         *uf.open,
-                        plan,
+                        uf.settle_amount,
                         served_ok,
-                        response.headers(),
-                        None,
                         uf.telemetry,
                     )
                     .await
-                    {
+                };
+                match settled {
+                    Ok(Some((n, v))) => {
                         response.headers_mut().append(n, v);
                     }
-                } else if let Some((n, v)) = crate::server::gate::settle_upto(
-                    &state,
-                    *uf.open,
-                    uf.settle_amount,
-                    served_ok,
-                    uf.telemetry,
-                )
-                .await
-                {
-                    response.headers_mut().append(n, v);
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::error!(%error, "x402 upto settlement failed; withholding response");
+                        response = payment_commit_failed_response();
+                    }
                 }
             }
             // x402 `batch-settlement`: the voucher commits only now, and only
             // for a response that actually served. A failure drops the outcome,
             // leaving the client uncharged and free to retry it.
             if let Some(bf) = batch {
-                let mut served_ok = response.status().is_success();
-                let mut cached = None;
+                let served_ok = crate::server::gate::handler_completed(response.status());
                 let completion = response.extensions().get::<StreamCompletion>().cloned();
                 if served_ok && let Some(completion) = completion {
-                    response = completion_stream::response(response, completion, bf, true);
+                    response = completion_stream::response(response, completion, bf);
                 } else {
-                    if served_ok {
-                        let cacheable = response.body().size_hint().upper().is_some_and(|length| {
-                            length <= crate::server::gate::MAX_BATCH_CACHED_RESPONSE_BYTES as u64
-                        });
-                        if cacheable {
-                            let (mut parts, body) = response.into_parts();
-                            match axum::body::to_bytes(
-                                body,
-                                crate::server::gate::MAX_BATCH_CACHED_RESPONSE_BYTES,
-                            )
-                            .await
-                            {
-                                Ok(bytes) => {
-                                    cached = Some(crate::server::gate::batch_cached_response(
-                                        parts.status,
-                                        &parts.headers,
-                                        &bytes,
-                                    ));
-                                    parts.headers.remove(header::CONTENT_LENGTH);
-                                    response = Response::from_parts(parts, Body::from(bytes));
-                                }
-                                Err(error) => {
-                                    tracing::warn!(
-                                        %error,
-                                        "failed to buffer x402 batch response; releasing authorization"
-                                    );
-                                    served_ok = false;
-                                    response = StatusCode::BAD_GATEWAY.into_response();
-                                }
-                            }
-                        }
-                    }
-                    match bf.finish(served_ok, cached).await {
+                    match bf.finish(served_ok).await {
                         Ok(Some((n, v))) => {
                             response.headers_mut().append(n, v);
                         }
@@ -355,7 +343,11 @@ async fn gate_adapter<S: PaymentState>(state: S, req: Request<Body>, next: Next)
             }
             response
         }
-        GateDecision::Passthrough => next.run(req).await,
+        GateDecision::Passthrough(route) => {
+            req.extensions_mut().insert(route);
+            next.run(req).await
+        }
+        GateDecision::Local => next.run(req).await,
     }
 }
 
@@ -393,6 +385,16 @@ pub fn inject_verified_payer_headers(
     }
 }
 
+/// Forward the deployment policy snapshot a request was admitted under, so the
+/// upstream serves exactly the admitted incarnation and price.
+pub fn inject_payment_policy_header(headers: &mut HeaderMap, policy: Option<&str>) {
+    if let Some(policy) = policy
+        && let Ok(value) = HeaderValue::from_str(policy)
+    {
+        headers.insert("x-pay-payment-policy", value);
+    }
+}
+
 /// Preserve the request host selected by the trusted edge after caller-supplied
 /// internal headers have been removed. Resource routing needs this for every
 /// accepted payment scheme, including x402 requests that have no session payer.
@@ -404,110 +406,12 @@ pub fn inject_original_host_header(headers: &mut HeaderMap, original_host: Optio
     }
 }
 
-/// Only inference requests need body preparation; unrelated upto uploads keep
-/// their original streaming bodies and limits.
-#[allow(clippy::result_large_err)]
-async fn prepare_upto_request_body(
-    request: Request<Body>,
-    path: &str,
-    plan: &metering::UptoSettlementPlan,
-) -> Result<(Request<Body>, Option<String>), Response> {
-    let chat = path == "chat/completions" || path.ends_with("/chat/completions");
-    let json = request
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|mime| {
-            let mime = mime.trim().to_ascii_lowercase();
-            mime == "application/json"
-                || (mime.starts_with("application/") && mime.ends_with("+json"))
-        });
-    let needs_model = plan.variant_hint.is_none()
-        && json
-        && plan
-            .metering
-            .variants
-            .iter()
-            .any(|variant| variant.param == "model");
-    // Non-model uploads must retain their streaming body and original limits.
-    // Outside the known chat API, require an explicit JSON content type rather
-    // than sniffing (and therefore consuming) an arbitrary request body.
-    if !chat && !needs_model {
-        return Ok((request, plan.variant_hint.clone()));
-    }
-    let (request, model) = prepare_metered_request_body(request, chat).await?;
-    Ok((request, plan.variant_hint.clone().or(model)))
-}
-
-// A direct `Response` error lets the middleware short-circuit without losing
-// status, headers, or body content produced while reading the request body.
-#[allow(clippy::result_large_err)]
-async fn prepare_metered_request_body(
-    request: Request<Body>,
-    force_stream_usage: bool,
-) -> Result<(Request<Body>, Option<String>), Response> {
-    let (mut parts, body) = request.into_parts();
-    let bytes = axum::body::to_bytes(body, MAX_METERED_MODEL_HINT_BODY_BYTES)
-        .await
-        .map_err(|error| {
-            tracing::warn!(%error, "failed to read metered request model");
-            Response::builder()
-                .status(StatusCode::PAYLOAD_TOO_LARGE)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"error":"request_body_too_large"}"#))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-        })?;
-    let (variant, bytes) = prepare_metered_json_body(&bytes, force_stream_usage);
-    if force_stream_usage && let Ok(content_length) = bytes.len().to_string().parse() {
-        parts.headers.insert(header::CONTENT_LENGTH, content_length);
-    }
-    Ok((Request::from_parts(parts, Body::from(bytes)), variant))
-}
-
-fn prepare_metered_json_body(body: &[u8], force_stream_usage: bool) -> (Option<String>, Vec<u8>) {
-    let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return (None, body.to_vec());
-    };
-    let variant = json
-        .get("model")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|model| !model.is_empty())
-        .map(str::to_string);
-
-    let is_stream = json
-        .get("stream")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    if !force_stream_usage || !is_stream {
-        return (variant, body.to_vec());
-    }
-
-    let Some(object) = json.as_object_mut() else {
-        return (variant, body.to_vec());
-    };
-    let stream_options = object
-        .entry("stream_options")
-        .or_insert_with(|| serde_json::json!({}));
-    if !stream_options.is_object() {
-        *stream_options = serde_json::json!({});
-    }
-    if let Some(stream_options) = stream_options.as_object_mut() {
-        stream_options.insert("include_usage".to_string(), serde_json::Value::Bool(true));
-    }
-
-    (
-        variant,
-        serde_json::to_vec(&json).unwrap_or_else(|_| body.to_vec()),
-    )
-}
-
 pub(super) async fn settle_axum_delegated_response(
     forward: crate::server::gate::SessionForward,
     response: Response,
 ) -> Response {
-    if !response.status().is_success() && forward.deadline().is_none() {
+    let served = crate::server::gate::handler_completed(response.status());
+    if !served && forward.deadline().is_none() {
         // Dropping `forward` releases the capacity lease without charging for
         // a response that was not successfully served.
         return response;
@@ -520,9 +424,12 @@ pub(super) async fn settle_axum_delegated_response(
         && let Some(completion) = response.extensions().get::<StreamCompletion>().cloned()
     {
         let delivery = DeliveryTask::session(forward, response.headers().clone());
-        return completion_stream::response(response, completion, delivery, false);
+        return completion_stream::response(response, completion, delivery);
     }
 
+    let (mut parts, body) = response.into_parts();
+    let observer = parts.extensions.remove::<MeteredSettlement>();
+    let response = Response::from_parts(parts, body);
     let is_sse = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -541,8 +448,15 @@ pub(super) async fn settle_axum_delegated_response(
     }
     if is_sse && session_stream::DelegatedSessionStreamMeter::supports(&forward) {
         let (mut parts, body) = response.into_parts();
+        let request_body_bytes = forward.request_body_bytes;
         let meter = match session_stream::DelegatedSessionStreamMeter::from_forward(forward) {
-            Ok(meter) => meter,
+            Ok(meter) => {
+                let meter = meter.with_observer(observer);
+                match request_body_bytes {
+                    Some(bytes) => meter.with_request_body_bytes(bytes),
+                    None => meter,
+                }
+            }
             Err(error) => {
                 tracing::error!(%error, "failed to configure delegated session stream metering");
                 return Response::builder()
@@ -580,13 +494,25 @@ pub(super) async fn settle_axum_delegated_response(
         }
     };
 
-    if !parts.status.is_success() {
+    if !served {
         parts.headers.remove(header::CONTENT_LENGTH);
         return Response::from_parts(parts, Body::from(bytes));
     }
+    let watermark = observer.map(|observer| {
+        (
+            observer,
+            forward.handle.clone(),
+            forward.channel_id.clone(),
+            forward.committed_base_units,
+        )
+    });
     match crate::server::gate::settle_delegated_session(forward, &parts.headers, Some(&bytes)).await
     {
         Ok(receipt) => {
+            if let Some((observer, handle, channel, baseline)) = watermark {
+                let committed = handle.committed_watermark(&channel).unwrap_or(baseline);
+                observer.record(committed.saturating_sub(baseline), handle.decimals());
+            }
             if let Some(receipt) = receipt {
                 for (name, value) in receipt.headers {
                     parts.headers.append(name, value);
@@ -613,6 +539,15 @@ pub(super) async fn settle_axum_delegated_response(
 /// USD-pegged settlement tokens (1 whole token == $1). Server startup
 /// enforces that invariant by refusing non-pegged session currencies
 /// (`ensure_session_currencies_usd_pegged` in the CLI server start path).
+/// A served response whose payment did not settle: the body is withheld.
+fn payment_commit_failed_response() -> Response {
+    Response::builder()
+        .status(StatusCode::BAD_GATEWAY)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"error":"payment_commit_failed"}"#))
+        .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+}
+
 pub(crate) fn price_unit_base_amount(price: &metering::ResolvedPrice, decimals: u8) -> u64 {
     let per_unit = price
         .dimensions
@@ -627,23 +562,24 @@ pub(crate) fn price_unit_base_amount(price: &metering::ResolvedPrice, decimals: 
 /// by the 402-issuing and verify paths so the advertised and expected amounts
 /// always match.
 pub(crate) fn charge_amount_from_price(price: Option<&metering::ResolvedPrice>) -> String {
-    price
-        .and_then(|p| p.dimensions.first())
-        .map(|d| {
-            let per_unit = d.price_usd / d.scale.max(1) as f64;
-            format!("{}", per_unit)
-        })
-        .unwrap_or_else(|| "0.01".to_string())
+    let Some(price) = price else {
+        return "0.01".to_string();
+    };
+    // Round away float noise from summing dimensions (0.1 + 0.2).
+    let fixed = format!("{:.12}", metering::per_call_usd(price));
+    fixed
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string()
 }
 
 pub(crate) fn resolve_charge_splits(
     mpp: &pay_kit::mpp::server::Mpp,
-    meter: &pay_types::metering::Metering,
+    split_rules: &[pay_types::metering::SplitRule],
     api: &pay_types::metering::ApiSpec,
     uri: &axum::http::Uri,
     amount: &str,
 ) -> Vec<pay_kit::mpp::protocol::solana::Split> {
-    let split_rules = metering::resolve_split_rules(meter);
     if split_rules.is_empty() {
         return vec![];
     }
@@ -760,6 +696,16 @@ fn truncate_to_char_boundary(value: &str, max_bytes: usize) -> &str {
     &value[..end]
 }
 
+/// The charge realm pay-kit used to derive from the recipient before `realm`
+/// became a required config field: `"App Id - #<8 digits>"` from
+/// `SHA-256(recipient)`. Kept so existing challenge realms don't change.
+pub fn recipient_derived_charge_realm(recipient: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(recipient.as_bytes());
+    let first_four = u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]);
+    format!("App Id - #{}", first_four % 100_000_000)
+}
+
 /// Whether `candidate` names the same token as `configured` on `network`:
 /// the same string, or a symbol and a mint address that resolve to one mint.
 pub fn same_currency(configured: &str, candidate: &str, network: &str) -> bool {
@@ -837,6 +783,33 @@ mod tests {
     use super::*;
 
     const SPLIT_RECIPIENT: &str = "CNR1b172rotbSG6kCpfR76KB2ios2y7X4p8yEEc7pjLu";
+
+    #[test]
+    fn charge_amount_sums_dimensions_without_float_noise() {
+        let dim = |price_usd, scale| metering::ResolvedDimension {
+            direction: "usage".into(),
+            unit: "requests".into(),
+            scale,
+            price_usd,
+        };
+        let price = |dimensions| metering::ResolvedPrice { dimensions };
+        assert_eq!(
+            charge_amount_from_price(Some(&price(vec![dim(0.1, 1), dim(0.2, 1)]))),
+            "0.3"
+        );
+        assert_eq!(
+            charge_amount_from_price(Some(&price(vec![dim(0.001, 1), dim(0.5, 1)]))),
+            "0.501"
+        );
+        assert_eq!(
+            charge_amount_from_price(Some(&price(vec![dim(1.5, 1000)]))),
+            "0.0015"
+        );
+        assert_eq!(
+            charge_amount_from_price(Some(&price(vec![dim(2.0, 1)]))),
+            "2"
+        );
+    }
 
     #[test]
     fn currency_symbols_normalize_but_mint_addresses_remain_case_sensitive() {
@@ -1063,6 +1036,8 @@ apis:
             challenge_binding_secret: Some(
                 "test-challenge-binding-secret-must-be-32-bytes".to_string(),
             ),
+            realm: Some("test-realm".to_string()),
+            store: Some(std::sync::Arc::new(pay_kit::mpp::store::MemoryStore::new())),
             ..Default::default()
         })
         .expect("test MPP server should initialize")
@@ -1072,7 +1047,9 @@ apis:
         let (api, meter) = configured_charge_splits();
         let mpp = test_mpp();
         let uri: axum::http::Uri = "/v1/test".parse().unwrap();
-        let splits = resolve_charge_splits(&mpp, &meter, &api, &uri, "0.0015");
+        let split_rules =
+            metering::resolve_split_rules(&meter, &RequestProperties::default(), None);
+        let splits = resolve_charge_splits(&mpp, split_rules, &api, &uri, "0.0015");
 
         let challenge = mpp
             .charge_with_options(
@@ -1156,208 +1133,6 @@ apis:
     fn extract_variant_hint_models_at_end() {
         // "models" is the last segment — no next segment
         assert_eq!(extract_variant_hint("v1/models"), None);
-    }
-
-    #[tokio::test]
-    async fn upto_unrelated_uploads_are_not_polled_or_capped_by_model_preparation() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
-
-        for (content_type, model_variant) in [
-            (Some("application/octet-stream"), false),
-            (Some("application/octet-stream"), true),
-            (Some("application/json"), false),
-            (None, true),
-        ] {
-            let mut plan = request_preparation_plan();
-            if model_variant {
-                plan.metering
-                    .variants
-                    .push(pay_types::metering::MeterVariant {
-                        param: "model".into(),
-                        value: "premium".into(),
-                        description: None,
-                        dimensions: plan.metering.dimensions.clone(),
-                    });
-            }
-            let polled = Arc::new(AtomicBool::new(false));
-            let observed = polled.clone();
-            let length = MAX_METERED_MODEL_HINT_BODY_BYTES + 1;
-            let body = Body::from_stream(futures_util::stream::once(async move {
-                observed.store(true, Ordering::SeqCst);
-                Ok::<_, std::convert::Infallible>(bytes::Bytes::from(vec![0xff; length]))
-            }));
-            let mut request = Request::builder()
-                .uri("/v1/uploads")
-                .header(header::CONTENT_LENGTH, length);
-            if let Some(content_type) = content_type {
-                request = request.header(header::CONTENT_TYPE, content_type);
-            }
-            let request = request.body(body).unwrap();
-            let (request, variant) = prepare_upto_request_body(request, "v1/uploads", &plan)
-                .await
-                .unwrap();
-            assert!(
-                !polled.load(Ordering::SeqCst),
-                "{content_type:?} model_variant={model_variant}"
-            );
-            assert_eq!(variant, None);
-            assert_eq!(
-                request.headers()[header::CONTENT_LENGTH],
-                length.to_string()
-            );
-            let bytes = axum::body::to_bytes(request.into_body(), length)
-                .await
-                .unwrap();
-            assert_eq!(bytes.len(), length);
-            assert!(bytes.iter().all(|byte| *byte == 0xff));
-        }
-    }
-
-    fn request_preparation_plan() -> metering::UptoSettlementPlan {
-        metering::UptoSettlementPlan {
-            metering: serde_json::from_value(serde_json::json!({
-                "dimensions": [{
-                    "direction": "output", "unit": "bytes", "scale": 1,
-                    "tiers": [{"price_usd": 0.000001}],
-                    "meter": {"source": "response_header", "header": "x-usage-bytes"}
-                }],
-                "upto": {"max_usd": 1.0}
-            }))
-            .unwrap(),
-            variant_hint: None,
-            request_properties: RequestProperties::default(),
-            ceiling_usd: 1.0,
-            inferred_usage: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn upto_prepares_only_chat_or_declared_json_model_variants() {
-        let body = br#"{ "model": "premium", "stream": true }"#;
-        let mut plan = request_preparation_plan();
-        let request = || {
-            Request::builder()
-                .header(
-                    header::CONTENT_TYPE,
-                    "Application/Vnd.api+Json; charset=utf-8",
-                )
-                .body(Body::from(body.as_slice()))
-                .unwrap()
-        };
-        // JSON with no model variants must not be rewritten, even with stream=true.
-        let (untouched, model) = prepare_upto_request_body(request(), "v1/uploads", &plan)
-            .await
-            .unwrap();
-        assert_eq!(model, None);
-        assert_eq!(
-            axum::body::to_bytes(untouched.into_body(), 1024)
-                .await
-                .unwrap()
-                .as_ref(),
-            body
-        );
-
-        plan.metering
-            .variants
-            .push(pay_types::metering::MeterVariant {
-                param: "model".into(),
-                value: "premium".into(),
-                description: None,
-                dimensions: plan.metering.dimensions.clone(),
-            });
-        let (restored, model) = prepare_upto_request_body(request(), "v1/responses", &plan)
-            .await
-            .unwrap();
-        assert_eq!(model.as_deref(), Some("premium"));
-        assert_eq!(
-            axum::body::to_bytes(restored.into_body(), 1024)
-                .await
-                .unwrap()
-                .as_ref(),
-            body
-        );
-
-        // Chat must request usage even when the route already selected a model.
-        plan.variant_hint = Some("path-model".into());
-        let (restored, model) = prepare_upto_request_body(request(), "v1/chat/completions", &plan)
-            .await
-            .unwrap();
-        assert_eq!(model.as_deref(), Some("path-model"));
-        let body = axum::body::to_bytes(restored.into_body(), 1024)
-            .await
-            .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["stream_options"]["include_usage"], true);
-    }
-
-    #[tokio::test]
-    async fn metered_body_preserves_model_and_updates_length_for_stream_usage() {
-        let original = br#"{"model":"premium","stream":true,"messages":[]}"#;
-        let request = Request::builder()
-            .method("POST")
-            .uri("/v1/chat/completions")
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::CONTENT_LENGTH, original.len())
-            .body(Body::from(original.as_slice()))
-            .unwrap();
-        let (request, variant) = prepare_metered_request_body(request, true).await.unwrap();
-        assert_eq!(variant.as_deref(), Some("premium"));
-        assert_eq!(request.uri().path(), "/v1/chat/completions");
-        let expected_length = request.headers()[header::CONTENT_LENGTH].clone();
-        let body = axum::body::to_bytes(request.into_body(), 1024)
-            .await
-            .unwrap();
-        assert_eq!(expected_length, body.len().to_string());
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["model"], "premium");
-        assert_eq!(json["messages"], serde_json::json!([]));
-        assert_eq!(json["stream_options"]["include_usage"], true);
-    }
-
-    #[test]
-    fn delegated_json_body_reads_openai_compatible_model() {
-        assert_eq!(
-            prepare_metered_json_body(br#"{"model":"qwen3.7-max","stream":true}"#, false).0,
-            Some("qwen3.7-max".to_string())
-        );
-    }
-
-    #[test]
-    fn delegated_json_body_rejects_missing_or_invalid_models() {
-        assert_eq!(
-            prepare_metered_json_body(br#"{"stream":true}"#, false).0,
-            None
-        );
-        assert_eq!(
-            prepare_metered_json_body(br#"{"model":"  "}"#, false).0,
-            None
-        );
-        assert_eq!(prepare_metered_json_body(b"not json", false).0, None);
-    }
-
-    #[test]
-    fn delegated_chat_stream_forces_provider_usage_frames() {
-        let (variant, body) = prepare_metered_json_body(
-            br#"{"model":"qwen3.7-plus","stream":true,"stream_options":{"include_usage":false}}"#,
-            true,
-        );
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-
-        assert_eq!(variant.as_deref(), Some("qwen3.7-plus"));
-        assert_eq!(
-            json.pointer("/stream_options/include_usage"),
-            Some(&serde_json::Value::Bool(true))
-        );
-    }
-
-    #[test]
-    fn delegated_non_stream_request_body_is_unchanged() {
-        let body = br#"{"model":"qwen3.7-plus","stream":false}"#;
-        let (_, prepared) = prepare_metered_json_body(body, true);
-        assert_eq!(prepared, body);
     }
 
     #[test]

@@ -87,9 +87,14 @@ struct Opts {
     #[arg(short, long)]
     verbose: bool,
 
-    /// Use a specific named account from `~/.config/pay/accounts.yml`.
+    /// Pay from a specific named account in `~/.config/pay/accounts.yml`.
     /// In sandbox/local modes, this selects a wallet within `localnet`.
-    #[arg(long, global = true)]
+    #[arg(
+        long = "from",
+        visible_alias = "account",
+        value_name = "ACCOUNT",
+        global = true
+    )]
     account: Option<String>,
 
     /// Launch the Payment Debugger proxy on port 1402. All MCP curl
@@ -103,6 +108,15 @@ fn main() {
     // Telemetry constructs a reqwest client before the proxy starts. Install
     // rustls's process-wide provider before either subsystem can initialize.
     pay_proxy::install_crypto_provider();
+
+    // The `buzz` shim inside a Buzz-managed ACP adapter. Internal, and kept
+    // ahead of argument parsing and config so it has no other side effect.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == commands::acp_buzz_relay::RELAY_ARG)
+    {
+        std::process::exit(commands::acp_buzz_relay::run_client());
+    }
 
     if commands::help::root_overview_help_requested() {
         if commands::help::args_include_no_dna() {
@@ -645,6 +659,18 @@ mod tests {
                 assert_eq!(cmd.recipient, "ludo");
             }
             _ => panic!("expected send command"),
+        }
+    }
+
+    #[test]
+    fn from_is_the_global_account_flag() {
+        for args in [
+            ["pay", "send", "--from", "ledger", "1", "ludo"],
+            ["pay", "--from", "ledger", "send", "1", "ludo"],
+            ["pay", "send", "1", "ludo", "--account", "ledger"],
+        ] {
+            let opts = Opts::try_parse_from(args).unwrap();
+            assert_eq!(opts.account.as_deref(), Some("ledger"), "{args:?}");
         }
     }
 

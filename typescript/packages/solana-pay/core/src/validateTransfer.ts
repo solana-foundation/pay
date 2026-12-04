@@ -18,7 +18,7 @@ import {
     getInstructionsFromCompiledTransactionMessage,
     MAX_SUPPORTED_TRANSACTION_VERSION,
 } from '@solana/kit';
-import { parseAddMemoInstruction } from '@solana-program/memo';
+import { parseAddMemoInstruction, SUPPORTED_MEMO_PROGRAM_ADDRESSES } from '@solana-program/memo';
 import {
     identifySystemInstruction,
     parseTransferSolInstruction,
@@ -34,7 +34,7 @@ import {
     TokenInstruction,
 } from '@solana-program/token';
 
-import { MEMO_PROGRAM_ADDRESS, SOL_DECIMALS, TOKEN_2022_PROGRAM_ADDRESS } from './constants.js';
+import { SOL_DECIMALS, TOKEN_2022_PROGRAM_ADDRESS } from './constants.js';
 import type { Finality, Reference, TransferFields } from './types.js';
 import { amountToBaseUnits } from './utils/amount.js';
 import { normalizeReferences } from './utils/reference.js';
@@ -98,9 +98,15 @@ function parseTransaction(response: { transaction: Base64EncodedDataResponse; me
     return { instructions, accountKeys };
 }
 
+function stringifyTransactionError(err: unknown): string {
+    return JSON.stringify(err, (_key: string, value: unknown): unknown =>
+        typeof value === 'bigint' ? value.toString() : value,
+    );
+}
+
 function getMeta(meta: TransactionMeta | null) {
     if (!meta) throw new ValidateTransferError('missing meta');
-    if (meta.err) throw new ValidateTransferError(JSON.stringify(meta.err));
+    if (meta.err) throw new ValidateTransferError(stringifyTransactionError(meta.err));
     return meta;
 }
 
@@ -170,7 +176,7 @@ export async function validateTransfer(
 
 function validateMemo(instruction: Instruction | undefined, memo: string): void {
     if (!instruction) throw new ValidateTransferError('missing memo instruction');
-    if (instruction.programAddress !== MEMO_PROGRAM_ADDRESS) {
+    if (!(SUPPORTED_MEMO_PROGRAM_ADDRESSES as readonly Address[]).includes(instruction.programAddress)) {
         throw new ValidateTransferError('invalid memo program');
     }
     if (!instruction.data) throw new ValidateTransferError('invalid memo');
@@ -277,13 +283,15 @@ async function validateSPLTokenTransfer(
     const accountIndex = accountKeys.indexOf(recipientATA);
     if (accountIndex === -1) throw new ValidateTransferError('recipient not found');
 
-    const preBalance = meta.preTokenBalances?.find(x => x.accountIndex === accountIndex);
-    const postBalance = meta.postTokenBalances?.find(x => x.accountIndex === accountIndex);
-    if (!preBalance || !postBalance) throw new ValidateTransferError('missing balance data');
+    if (!meta.preTokenBalances || !meta.postTokenBalances) throw new ValidateTransferError('missing balance data');
+    const preBalance = meta.preTokenBalances.find(x => x.accountIndex === accountIndex);
+    const postBalance = meta.postTokenBalances.find(x => x.accountIndex === accountIndex);
+    if (!postBalance) throw new ValidateTransferError('missing balance data');
 
     return {
-        pre: BigInt(preBalance.uiTokenAmount.amount),
+        // An account created in this transaction has no pre-token-balance entry.
+        pre: preBalance ? BigInt(preBalance.uiTokenAmount.amount) : 0n,
         post: BigInt(postBalance.uiTokenAmount.amount),
-        decimals: preBalance.uiTokenAmount.decimals,
+        decimals: postBalance.uiTokenAmount.decimals,
     };
 }

@@ -5,10 +5,9 @@ use async_trait::async_trait;
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
-use crate::driver::{DataDriver, DataError, Result};
+use crate::driver::{DataDriver, DataError, Result, channel_lease_key};
 use crate::types::{
     Condition, CreateDocumentStoreRequest, DataClass, Document, DocumentRequest, DocumentStore,
     DocumentStoreList, DocumentStoreRequest, GatewayRead, GatewayReadRequest,
@@ -235,26 +234,20 @@ impl FirestoreDriver {
         )
     }
 
-    fn document_url(&self, tenant: &Tenant, store_id: &str, key: &str) -> Result<String> {
-        validate_key(key)?;
-        Ok(format!(
-            "{}/documents/{key}",
-            self.store_url(tenant, store_id)?
-        ))
-    }
-
     async fn require_store(&self, tenant: &Tenant, id: &str) -> Result<Value> {
         self.require_json(Method::GET, self.store_url(tenant, id)?, None)
             .await
     }
 
-    async fn require_ready_store(&self, tenant: &Tenant, id: &str) -> Result<Value> {
+    async fn require_owned_store(&self, tenant: &Tenant, id: &str) -> Result<Value> {
         let store = self.require_store(tenant, id).await?;
-        if !matches!(firestore_string(&store, "phase"), None | Some("ready")) {
-            return Err(DataError::InvalidRequest(
-                "document store is not ready for operations".into(),
-            ));
-        }
+        require_store_access(tenant, &store)?;
+        Ok(store)
+    }
+
+    async fn require_ready_store(&self, tenant: &Tenant, id: &str) -> Result<Value> {
+        let store = self.require_owned_store(tenant, id).await?;
+        require_ready(&store)?;
         Ok(store)
     }
 
@@ -291,16 +284,69 @@ impl FirestoreDriver {
         .await
     }
 
-    async fn get_document_from_store(
-        &self,
-        tenant: &Tenant,
-        store_id: &str,
-        key: &str,
-    ) -> Result<Document> {
-        let value = self
-            .require_json(Method::GET, self.document_url(tenant, store_id, key)?, None)
+    /// Read `key` from the exact `store` incarnation the caller authorized.
+    ///
+    /// The store path is reusable: it can be deleted and recreated under
+    /// another channel after `store` was read, and a `retain` store leaves
+    /// its children behind for the next incarnation. So the parent and child
+    /// are read in one `batchGet` snapshot, the parent must still be the
+    /// authorized incarnation (same `createTime`, lease and ready phase), and
+    /// the child must have been created within it.
+    async fn read_document(&self, store: &Value, key: &str) -> Result<Document> {
+        validate_key(key)?;
+        let store_name = store
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DataError::Provider("store omitted resource name".into()))?;
+        let generation = store
+            .get("createTime")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DataError::Provider("store omitted createTime".into()))?;
+        let document_name = format!("{store_name}/documents/{key}");
+        let entries = self
+            .require_json(
+                Method::POST,
+                format!("{}:batchGet", self.documents_root()),
+                Some(&json!({ "documents": [store_name, document_name] })),
+            )
             .await?;
-        normalize_document(store_id, key, value)
+        let found = |name: &str| {
+            entries.as_array().into_iter().flatten().find_map(|entry| {
+                entry
+                    .get("found")
+                    .filter(|found| found.get("name").and_then(Value::as_str) == Some(name))
+            })
+        };
+        let current = found(store_name).ok_or_else(store_changed)?;
+        if current.get("createTime").and_then(Value::as_str) != Some(generation)
+            || firestore_string(current, "payChannel") != firestore_string(store, "payChannel")
+            || firestore_string(current, "tenant") != firestore_string(store, "tenant")
+        {
+            return Err(store_changed());
+        }
+        require_ready(current)?;
+        let document = found(&document_name).ok_or_else(|| {
+            DataError::Provider("Firestore returned 404 Not Found: document not found".into())
+        })?;
+        // Writes tag the incarnation they were made in; an untagged document
+        // predates tagging and belongs here only if created after the store.
+        let current_incarnation = match firestore_string(document, "storeGeneration") {
+            Some(tag) => tag == generation,
+            None => {
+                let created = document
+                    .get("createTime")
+                    .and_then(Value::as_str)
+                    .and_then(firestore_timestamp)
+                    .ok_or_else(|| DataError::Provider("document omitted createTime".into()))?;
+                firestore_timestamp(generation).is_some_and(|generation| created >= generation)
+            }
+        };
+        if !current_incarnation {
+            return Err(DataError::InvalidRequest(
+                "document was retained from an earlier incarnation of this store".into(),
+            ));
+        }
+        normalize_document(store_physical_id(store)?, key, document.clone())
     }
 
     async fn delete_store_snapshot(&self, tenant: &Tenant, store: &Value) -> Result<()> {
@@ -503,7 +549,7 @@ impl DataDriver for FirestoreDriver {
         tenant: &Tenant,
         request: DocumentStoreRequest,
     ) -> Result<DocumentStore> {
-        normalize_store(self.require_store(tenant, &request.id).await?)
+        normalize_store(self.require_owned_store(tenant, &request.id).await?)
     }
 
     async fn list_document_stores(
@@ -529,6 +575,7 @@ impl DataDriver for FirestoreDriver {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
+            .filter(|store| require_store_access(tenant, store).is_ok())
             .cloned()
             .map(normalize_store)
             .collect::<Result<Vec<_>>>()?;
@@ -546,14 +593,13 @@ impl DataDriver for FirestoreDriver {
         tenant: &Tenant,
         request: DocumentStoreRequest,
     ) -> Result<()> {
-        let store = self.require_store(tenant, &request.id).await?;
+        let store = self.require_owned_store(tenant, &request.id).await?;
         self.delete_store_snapshot(tenant, &store).await
     }
 
     async fn get_document(&self, tenant: &Tenant, request: DocumentRequest) -> Result<Document> {
         let store = self.require_ready_store(tenant, &request.store_id).await?;
-        let id = store_physical_id(&store)?;
-        self.get_document_from_store(tenant, id, &request.key).await
+        self.read_document(&store, &request.key).await
     }
 
     async fn put_document(&self, tenant: &Tenant, request: PutDocumentRequest) -> Result<Document> {
@@ -566,6 +612,11 @@ impl DataDriver for FirestoreDriver {
             )));
         }
         let document_name = self.document_resource_name(tenant, id, &request.key)?;
+        // Tags the write with the incarnation `commit_document_write` verifies.
+        let generation = store
+            .get("createTime")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DataError::Provider("store omitted createTime".into()))?;
         let result = self
             .commit_document_write(
                 tenant,
@@ -573,7 +624,10 @@ impl DataDriver for FirestoreDriver {
                 json!({
                     "update": {
                         "name": document_name,
-                        "fields": { "payload": { "stringValue": payload } }
+                        "fields": {
+                            "payload": { "stringValue": payload },
+                            "storeGeneration": { "stringValue": generation }
+                        }
                     }
                 }),
             )
@@ -608,16 +662,17 @@ impl DataDriver for FirestoreDriver {
             payer: String::new(),
             key: tenant_key.to_string(),
             channel_id: String::new(),
+            binding: None,
         };
-        let store = self.require_ready_store(&tenant, &request.store_id).await?;
+        // Published reads are public by design; the paid gateway authorizes them.
+        let store = self.require_store(&tenant, &request.store_id).await?;
+        require_ready(&store)?;
         if firestore_bool(&store, "gatewayReads") != Some(true) {
             return Err(DataError::InvalidRequest(
                 "store owner has not published paid gateway reads".into(),
             ));
         }
-        let document = self
-            .get_document_from_store(&tenant, &request.store_id, &request.key)
-            .await?;
+        let document = self.read_document(&store, &request.key).await?;
         let bytes = serde_json::to_vec(&document.value)?.len();
         let egress_gib = bytes as f64 / 1024_f64.powi(3);
         let billed_micro_usd = ((READ_MICRO_USD * GATEWAY_READ_OPERATIONS
@@ -671,6 +726,7 @@ impl DataDriver for FirestoreDriver {
                     payer: String::new(),
                     key: tenant_key.to_string(),
                     channel_id: channel_id.to_string(),
+                    binding: None,
                 },
                 store,
             )
@@ -747,6 +803,32 @@ fn normalize_document(store_id: &str, key: &str, value: Value) -> Result<Documen
     })
 }
 
+fn store_changed() -> DataError {
+    DataError::InvalidRequest("document store changed while it was being read".into())
+}
+
+/// A Firestore RFC 3339 UTC timestamp as a comparable `(seconds, nanos)` key:
+/// `YYYY-MM-DDTHH:MM:SS[.fraction]Z`, with the fraction padded to nanos.
+fn firestore_timestamp(value: &str) -> Option<(String, u32)> {
+    let value = value.strip_suffix('Z')?;
+    let (seconds, fraction) = value.split_once('.').unwrap_or((value, ""));
+    let shape = seconds.len() == 19
+        && seconds
+            .bytes()
+            .enumerate()
+            .all(|(index, byte)| match index {
+                4 | 7 => byte == b'-',
+                10 => byte == b'T',
+                13 | 16 => byte == b':',
+                _ => byte.is_ascii_digit(),
+            });
+    if !shape || fraction.len() > 9 || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let nanos = format!("{fraction:0<9}").parse().ok()?;
+    Some((seconds.to_string(), nanos))
+}
+
 fn store_physical_id(value: &Value) -> Result<&str> {
     value
         .get("name")
@@ -775,6 +857,12 @@ fn reclaim_policy_name(policy: &ReclaimPolicy) -> &'static str {
 }
 
 fn validate_name(name: &str) -> Result<()> {
+    // The physical ID namespace stays reserved so references are unambiguous.
+    if name.starts_with(GATEWAY_PREFIX) {
+        return Err(DataError::InvalidRequest(format!(
+            "document store names may not begin with the reserved `{GATEWAY_PREFIX}` prefix"
+        )));
+    }
     if !(3..=42).contains(&name.len())
         || !name.as_bytes()[0].is_ascii_lowercase()
         || !name.as_bytes()[name.len() - 1].is_ascii_alphanumeric()
@@ -850,26 +938,41 @@ fn validate_owned_store_id(tenant: &Tenant, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn channel_lease_key(channel_id: &str) -> Result<String> {
-    if channel_id.is_empty() {
-        return Err(DataError::InvalidRequest(
-            "resource creation requires a verified payment channel".into(),
-        ));
-    }
-    let digest = Sha256::digest(channel_id.as_bytes());
-    Ok(digest[..16]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
-}
-
 fn require_channel_lease(channel_id: &str, value: &Value) -> Result<()> {
     let expected = channel_lease_key(channel_id)?;
-    if let Some(existing) = firestore_string(value, "payChannel")
-        && existing != expected
-    {
+    if firestore_string(value, "payChannel") != Some(expected.as_str()) {
         return Err(DataError::InvalidRequest(
             "document store is leased to a different payment channel; use a new name".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn require_ready(store: &Value) -> Result<()> {
+    if !matches!(firestore_string(store, "phase"), None | Some("ready")) {
+        return Err(DataError::InvalidRequest(
+            "document store is not ready for operations".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Every payer-scoped request needs the store's funding lease: the verified
+/// channel for control calls, or the incarnation and lease a capability pins.
+fn require_store_access(tenant: &Tenant, store: &Value) -> Result<()> {
+    if firestore_string(store, "tenant") != Some(tenant.key.as_str()) {
+        return Err(DataError::InvalidRequest(
+            "document store belongs to a different payer".into(),
+        ));
+    }
+    let Some(binding) = &tenant.binding else {
+        return require_channel_lease(&tenant.channel_id, store);
+    };
+    if store.get("createTime").and_then(Value::as_str) != Some(binding.generation.as_str())
+        || firestore_string(store, "payChannel") != Some(binding.channel_lease.as_str())
+    {
+        return Err(DataError::InvalidRequest(
+            "data capability was issued for a different store incarnation".into(),
         ));
     }
     Ok(())
@@ -983,7 +1086,9 @@ mod tests {
             "name": store_name, "updateTime": "2026-01-01T00:00:00Z",
             "fields": {
                 "phase": { "stringValue": "deleting" },
-                "reclaimPolicy": { "stringValue": "delete" }
+                "reclaimPolicy": { "stringValue": "delete" },
+                "tenant": { "stringValue": "0123456789abcdef" },
+                "payChannel": { "stringValue": channel_lease_key("channel").unwrap() }
             }
         });
         let deleting = store.clone();
@@ -1034,6 +1139,7 @@ mod tests {
             payer: "payer".into(),
             key: "0123456789abcdef".into(),
             channel_id: "channel".into(),
+            binding: None,
         };
         assert!(
             driver
@@ -1066,6 +1172,22 @@ mod tests {
     }
 
     #[test]
+    fn firestore_timestamps_order_across_fraction_precision() {
+        let at = |value| firestore_timestamp(value).unwrap();
+        assert!(at("2026-01-01T00:00:00.5Z") > at("2026-01-01T00:00:00.123456Z"));
+        assert_eq!(at("2026-01-01T00:00:00Z"), at("2026-01-01T00:00:00.000Z"));
+        assert!(at("2026-01-01T00:00:01Z") > at("2026-01-01T00:00:00.999999999Z"));
+        for invalid in [
+            "",
+            "2026-01-01T00:00:00",
+            "2026-01-01 00:00:00Z",
+            "created-1",
+        ] {
+            assert!(firestore_timestamp(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn channel_ids_map_to_stable_lease_keys() {
         assert_eq!(
             channel_lease_key("verifiedchannel").unwrap(),
@@ -1087,6 +1209,7 @@ mod tests {
             payer: "payer".into(),
             key: "0123456789abcdef".into(),
             channel_id: "channel".into(),
+            binding: None,
         };
         let config = FirestoreConfig {
             project: "project".into(),
@@ -1101,10 +1224,11 @@ mod tests {
             driver.physical_id(&tenant, "weather").unwrap(),
             "fds-0123456789abcdef-weather"
         );
-        assert_eq!(
-            driver.physical_id_from_name(&tenant, "fds-weather"),
-            "fds-0123456789abcdef-fds-weather"
-        );
+        assert!(validate_name("fds-weather").is_err());
+        assert!(validate_name("fds-0123456789abcdef-weather").is_err());
+        assert!(validate_name("fdsweather").is_ok());
+        assert!(validate_name("weather-fds-").is_err());
+        assert!(validate_name("weather-fds-x").is_ok());
         assert!(
             driver
                 .physical_id(&tenant, "fds-fedcba9876543210-weather")

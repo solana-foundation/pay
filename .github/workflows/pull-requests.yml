@@ -3,6 +3,9 @@ name: Pull requests
 on:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   # ── TypeScript SDK (typescript/packages/solana-pay/core/) ──
   lint:
@@ -35,6 +38,9 @@ jobs:
 
       - name: Typecheck
         run: pnpm --filter @solana/pay typecheck
+
+      - name: Check published types
+        run: pnpm --filter @solana/pay test:types
 
   unit-test:
     runs-on: ubuntu-latest

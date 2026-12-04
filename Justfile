@@ -191,3 +191,4 @@ fmt:
 # Full CI — lint, typecheck, test, build
 ci: lint test build
     cd typescript && pnpm --filter @solana/pay typecheck
+    cd typescript && pnpm --filter @solana/pay test:types

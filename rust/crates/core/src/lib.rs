@@ -3,6 +3,7 @@ pub mod accounts;
 mod b58;
 pub mod backend;
 pub mod config;
+pub mod credit_provider;
 pub mod error;
 pub mod explorer;
 pub mod instructions;
@@ -14,6 +15,11 @@ pub mod sell_inference;
 pub mod signer;
 pub mod skills;
 pub mod user_agent;
+
+pub mod mpp_channel_profile;
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_rpc;
 
 // Client modules (CLI)
 pub mod client;
@@ -185,5 +191,8 @@ pub struct InferenceUsage {
     /// Authoritative when the upstream reported usage; otherwise approximated
     /// live from stream events and overwritten if a final count arrives.
     pub tokens_completion: Option<u64>,
+    /// `tokens_completion` is the live stream-event approximation, not a
+    /// provider count: telemetry only, never a settlement quantity.
+    pub tokens_completion_estimated: bool,
     pub tokens_per_sec: Option<f64>,
 }

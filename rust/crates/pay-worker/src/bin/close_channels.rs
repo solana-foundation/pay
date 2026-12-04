@@ -30,6 +30,7 @@ use pay_worker::channel::{
 };
 use pay_worker::config::Config;
 use pay_worker::error::JobError;
+use pay_worker::rent_recovery;
 use pay_worker::signer::build_fee_payer_signer;
 use solana_instruction::Instruction;
 use solana_pubkey::Pubkey;
@@ -245,13 +246,20 @@ async fn run() -> Result<usize, JobError> {
 
     let rpc = RpcClient::new(Duration::from_millis(config.rpc_timeout_ms))?;
     let current_slot = rpc.get_slot(&rpc_url).await?;
-    let addresses = match parse_channel_addresses()? {
+    let explicit_addresses = parse_channel_addresses()?;
+    let automatic_discovery = explicit_addresses.is_none();
+    let addresses = match explicit_addresses {
         Some(addresses) => addresses,
         None => channel::discover_distributed_channels(&rpc, &rpc_url).await?,
     };
 
     let signer = build_fee_payer_signer(&config.send.fee_payer).await?;
     let me = signer.pubkey();
+    let v2_addresses = if automatic_discovery && rent_recovery::enabled(&network) {
+        rent_recovery::discover(&rpc, &rpc_url, &me).await?
+    } else {
+        Vec::new()
+    };
 
     warn!(
         dry_run,
@@ -287,6 +295,50 @@ async fn run() -> Result<usize, JobError> {
     } else {
         None
     };
+
+    // Atomic charges have no SessionConfig. This terminal-state path recovers
+    // only rent; payment settlement still requires its persisted binding.
+    for address in &v2_addresses {
+        let lease = if let Some(url) = redis_url.as_deref().filter(|_| !dry_run) {
+            match ReclaimLease::acquire(url, address).await {
+                Ok(Some(lease)) => Some(lease),
+                Ok(None) => {
+                    skipped += 1;
+                    continue;
+                }
+                Err(error) => {
+                    warn!(channel = %address, %error, "V2 reclaim lease failed");
+                    hard_failures += 1;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        match rent_recovery::fetch_plan(&rpc, &rpc_url, address, &me, current_slot).await {
+            Ok(Some(instruction)) => {
+                reclaim_candidates.push(ChannelInstructionGroup {
+                    channel_id: address.to_string(),
+                    instructions: vec![instruction],
+                });
+                if let Some(lease) = lease {
+                    reclaim_leases.push(lease);
+                }
+            }
+            outcome => {
+                if let Some(lease) = lease {
+                    lease.release().await;
+                }
+                skipped += 1;
+                if let Err(error) = outcome {
+                    warn!(channel = %address, %error, "V2 rent recovery rejected");
+                    if !dry_run {
+                        hard_failures += 1;
+                    }
+                }
+            }
+        }
+    }
 
     for address in &addresses {
         if let Some(store) = &session_store {
@@ -403,7 +455,7 @@ async fn run() -> Result<usize, JobError> {
         acted,
         skipped,
         hard_failures,
-        total = addresses.len(),
+        total = addresses.len() + v2_addresses.len(),
         dry_run,
         "close-channels summary"
     );
@@ -551,10 +603,17 @@ async fn plan_steps(
                     instructions: vec![channel::build_seal_ix(&address)],
                     effect: "permissionlessly seal the channel (grace elapsed)".into(),
                 });
-                let dist =
-                    build_distribute_step(rpc, rpc_url, decoded, treasury_owner, &token_program)
-                        .await?;
-                steps.push(dist);
+                steps.extend(
+                    build_distribute_step(
+                        rpc,
+                        rpc_url,
+                        decoded,
+                        &me,
+                        treasury_owner,
+                        &token_program,
+                    )
+                    .await?,
+                );
             } else {
                 info!(
                     channel = %address,
@@ -565,9 +624,10 @@ async fn plan_steps(
             }
         }
         STATUS_SEALED => {
-            let dist = build_distribute_step(rpc, rpc_url, decoded, treasury_owner, &token_program)
-                .await?;
-            steps.push(dist);
+            steps.extend(
+                build_distribute_step(rpc, rpc_url, decoded, &me, treasury_owner, &token_program)
+                    .await?,
+            );
         }
         STATUS_DISTRIBUTED => {
             let reclaim_slot = decoded
@@ -601,14 +661,51 @@ async fn plan_steps(
 }
 
 /// Build the `distribute` step, recovering + verifying the distribution
-/// preimage from the channel's open transaction first.
+/// preimage from the channel's open transaction first. When a refund is due,
+/// a missing payer refund account is recreated only when the payer itself
+/// runs the job; any other operator would fund rent the payer reclaims by
+/// closing it again, so the step waits for the payer instead. An account
+/// that exists but cannot take the refund (frozen, reassigned, carrying an
+/// extension) always waits: the program would forfeit the refund.
 async fn build_distribute_step(
     rpc: &RpcClient,
     rpc_url: &str,
     decoded: &DecodedChannel,
+    fee_payer: &Pubkey,
     treasury_owner: &Pubkey,
     token_program: &Pubkey,
-) -> Result<PlannedStep, JobError> {
+) -> Result<Option<PlannedStep>, JobError> {
+    let mut instructions = Vec::new();
+    // Planned only for a channel sealed (now, or by the preceding step) at
+    // its current settlement; one that refunds nothing never waits.
+    let stage = channel::DistributeStage::Sealed {
+        settled: decoded.channel.settlement.settled,
+    };
+    if let channel::RefundAccount::Unpayable { reason, missing } = channel::payer_refund_account(
+        rpc,
+        rpc_url,
+        decoded,
+        token_program,
+        &pay_kit::core::payment_channels::default_program_id(),
+        stage,
+    )
+    .await?
+    {
+        // Only a missing account can be repaired here, and only at the
+        // payer's own expense.
+        if !missing || *fee_payer != decoded.payer() {
+            warn!(
+                channel = %decoded.address,
+                reason,
+                "payer refund account cannot take the refund; distribution waits for the payer"
+            );
+            return Ok(None);
+        }
+        instructions.push(channel::payer_funded_refund_account_ix(
+            decoded,
+            token_program,
+        ));
+    }
     let preimage = channel::recover_distribution_preimage(rpc, rpc_url, decoded).await?;
     let recipients = preimage.recipients.len();
     let (ix, accounts) =
@@ -623,11 +720,12 @@ async fn build_distribute_step(
         recipient_atas = ?accounts.recipient_atas,
         "distribute accounts derived"
     );
-    Ok(PlannedStep {
+    instructions.push(ix);
+    Ok(Some(PlannedStep {
         kind: StepKind::Distribute,
-        instructions: vec![ix],
+        instructions,
         effect: format!("refund payer + pay {recipients} recipient(s) + tombstone channel"),
-    })
+    }))
 }
 
 #[derive(Default)]
@@ -688,6 +786,41 @@ async fn process_reclaim_batches(
     let mut outcome = ReclaimBatchOutcome::default();
 
     for group in pack_reclaim_candidates(tx_version, candidates, &fee_payer) {
+        let mut verified = Vec::new();
+        for candidate in group {
+            if candidate
+                .instructions
+                .iter()
+                .any(|ix| ix.program_id.to_bytes() == rent_recovery::PROGRAM_ID.to_bytes())
+            {
+                let fresh = async {
+                    let address = candidate
+                        .channel_id
+                        .parse()
+                        .map_err(|_| JobError::InvalidAddress(candidate.channel_id.clone()))?;
+                    let slot = rpc.get_slot(rpc_url).await?;
+                    rent_recovery::fetch_plan(rpc, rpc_url, &address, &fee_payer, slot).await
+                }
+                .await;
+                match fresh {
+                    Ok(Some(instruction)) => verified.push(ChannelInstructionGroup {
+                        channel_id: candidate.channel_id,
+                        instructions: vec![instruction],
+                    }),
+                    Ok(None) => {}
+                    Err(error) => {
+                        outcome.failures += 1;
+                        warn!(channel = %candidate.channel_id, %error, "V2 reclaim preflight rejected");
+                    }
+                }
+            } else {
+                verified.push(candidate);
+            }
+        }
+        if verified.is_empty() {
+            continue;
+        }
+        let group = verified;
         let channels: Vec<_> = group
             .iter()
             .map(|candidate| candidate.channel_id.clone())
@@ -880,6 +1013,81 @@ fn redact(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sealed v1 channel with an empty distribution plan: `deposit` held,
+    /// `settled` settled.
+    fn sealed_channel(deposit: u64, settled: u64) -> DecodedChannel {
+        use pay_kit::generated::payment_channels::generated::{
+            accounts::Channel, types::SettlementWatermarks,
+        };
+        let address = |tag| payment_channels::to_address(&pubkey(tag, 0));
+        DecodedChannel {
+            address: pubkey(9, 0),
+            channel: Channel {
+                discriminator: 1,
+                version: 1,
+                bump: 1,
+                status: STATUS_SEALED,
+                salt: 0,
+                deposit,
+                settlement: SettlementWatermarks {
+                    settled,
+                    payout_watermark: 0,
+                },
+                closure_started_at: 1,
+                payer_withdrawn_at: 0,
+                grace_period: 0,
+                distribution_hash: payment_channels::distribution_hash(&[]),
+                payer: address(3),
+                payee: address(4),
+                authorized_signer: address(5),
+                mint: address(6),
+                rent_payer: address(4),
+                open_slot: 1,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_distribute_that_refunds_nothing_skips_the_closed_refund_account() {
+        use axum::{Json, Router, routing::post};
+        // Every account read is null: the payer's refund account is closed.
+        let app = Router::new().route(
+            "/",
+            post(|Json(request): Json<serde_json::Value>| async move {
+                assert_eq!(request["method"], "getMultipleAccounts");
+                Json(serde_json::json!({
+                    "jsonrpc": "2.0", "id": request["id"],
+                    "result": {"context": {"slot": 1}, "value": [null]}
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let rpc = RpcClient::new(Duration::from_secs(5)).unwrap();
+        let operator = pubkey(4, 0);
+        let token = pay_api_core::ata::SPL_TOKEN_PROGRAM_ID;
+        let step = |channel: DecodedChannel| {
+            let (rpc, url) = (&rpc, url.clone());
+            async move {
+                build_distribute_step(rpc, &url, &channel, &operator, &pubkey(7, 0), &token)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // Fully spent: distribute refunds nothing and never reads the account.
+        let planned = step(sealed_channel(300, 300))
+            .await
+            .expect("distribute step");
+        assert!(planned.kind == StepKind::Distribute);
+        assert_eq!(planned.instructions.len(), 1, "no account create");
+
+        // Positive control: headroom is refunded, so the step waits.
+        assert!(step(sealed_channel(1_000, 300)).await.is_none());
+        server.abort();
+    }
 
     fn pubkey(tag: u8, index: usize) -> Pubkey {
         let mut bytes = [0_u8; 32];

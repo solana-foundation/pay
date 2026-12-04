@@ -15,10 +15,12 @@ use std::time::{Duration, Instant};
 
 use hmac::{Hmac, Mac};
 use pay_core::accounts::{Account, AccountsFile, AccountsStore, BackendKind, MAINNET_NETWORK};
-use pay_core::keystore::{AuthGate, AuthIntent, USD_MINOR_UNITS_PER_DOLLAR};
+use pay_core::keystore::{AuthIntent, USD_MINOR_UNITS_PER_DOLLAR};
 use pay_core::remote::{CredentialSource, Credentials, MemoryCredentials};
 use pay_mcp::context::{CallScope, PayContext};
-use pay_mcp::policy::{MemoryLedger, PolicyApproval, PolicyGate, SpendLedger, SpendPolicy};
+use pay_mcp::policy::{
+    MemoryLedger, PolicyApproval, PolicyGate, Reserved, SpendLedger, SpendPolicy,
+};
 use rmcp::service::{RequestContext, RoleServer};
 
 use crate::mcp::Tenant;
@@ -35,8 +37,27 @@ pub const CONNECTOR_ACCOUNT: &str = "connector";
 
 /// How long a wallet-link ticket handed to a guest stays valid.
 pub const LINK_TTL: Duration = Duration::from_secs(30 * 60);
-/// Most link tickets held at once; expired ones are swept when full.
-const MAX_LINKS: usize = 4096;
+/// Link tickets held at once. An unclaimed ticket is a request anyone can
+/// get again, so a burst of them displaces itself; a claimed one (a link
+/// being completed) is never displaced.
+const LINK_LIMITS: crate::capacity::Limits = crate::capacity::Limits {
+    rows: 4096,
+    per_owner: 1,
+    anonymous: crate::capacity::Anonymous::EvictOldest,
+};
+
+/// Guests one browser remembers approving, newest last.
+const GUESTS_PER_BROWSER: usize = 4;
+
+/// Why a link ticket cannot be used here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkRefused {
+    /// Unknown, used, being used, or expired.
+    Unknown,
+    /// Live, but its guest was approved in another browser: whoever sent
+    /// the link would get the wallet.
+    OtherBrowser,
+}
 
 /// Subjects minted for guests: connected, no wallet yet.
 pub const GUEST_PREFIX: &str = "guest_";
@@ -55,6 +76,24 @@ pub fn subject_for(provider_id: &str, account_identity: &str) -> String {
     format!("sub_{}", &hex[..32])
 }
 
+/// The upstream login session a browser or credential acts in: the
+/// provider's session id (Privy's `sid`) and when the token proving it was
+/// issued, in unix seconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginSession {
+    pub id: String,
+    pub issued_at: u64,
+}
+
+/// What a browser's signed subject cookie says: who it is and the login
+/// session it was set in. A cookie never stands on its own; every approval
+/// made with it is bound to, and revoked with, that session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserLogin {
+    pub subject: String,
+    pub session: LoginSession,
+}
+
 /// One tenant's wallet and rules.
 #[derive(Clone)]
 pub struct TenantRecord {
@@ -71,9 +110,27 @@ pub struct TenantRecord {
     /// Provider credentials that sign for this wallet.
     pub credentials: Credentials,
     pub policy: SpendPolicy,
+    /// Wallets this tenant's payments may reach.
+    pub recipients: pay_mcp::ApprovedRecipients,
 }
 
+/// Recipients a fresh connector wallet may pay: any, since a tenant has no
+/// way yet to approve specific ones. Every approval names each destination.
+pub const DEFAULT_RECIPIENTS: pay_mcp::ApprovedRecipients = pay_mcp::ApprovedRecipients::Any;
+
 impl TenantRecord {
+    /// The challenge-term checks every payment from this wallet passes
+    /// before it is built or signed.
+    pub fn payment_permissions(&self) -> pay_mcp::McpPermissions {
+        pay_mcp::McpPermissions::hosted(&self.recipients)
+    }
+
+    /// The spend-ledger key: the provider wallet, not the subject, so every
+    /// connection linked to one wallet shares one allowance.
+    pub fn ledger_key(&self) -> String {
+        format!("wallet:{}:{}", self.provider, self.wallet_id)
+    }
+
     /// The `accounts.yml` entry this tenant would have on a laptop: a remote
     /// account gated by policy (`auth_required` on, so the override applies).
     fn account(&self) -> Account {
@@ -102,20 +159,80 @@ struct LinkTicket {
     claimed: bool,
 }
 
+impl crate::capacity::Row for LinkTicket {
+    fn owner(&self) -> Option<&str> {
+        self.claimed.then_some(self.subject.as_str())
+    }
+    fn created_at(&self) -> Instant {
+        self.created_at
+    }
+}
+
+/// What a wallet has already paid out, from a record that outlives this
+/// process, so a restart cannot hand out a second daily allowance.
+#[async_trait::async_trait]
+pub trait SpendHistory: Send + Sync {
+    /// USD minor units `wallet` paid out in stablecoins during the current
+    /// UTC day. An error means unavailable: binding still succeeds, with
+    /// today's allowance held until a later read counts it.
+    /// [`UNCOUNTABLE_SPEND`] means binding succeeds with nothing left today.
+    async fn spent_today(&self, wallet: &str) -> Result<u64, String>;
+}
+
+/// What [`SpendHistory::spent_today`] answers for a wallet whose history
+/// today exists but is too long to count: more than any daily cap, so the
+/// wallet signs in but pays nothing more until the UTC day turns.
+pub const UNCOUNTABLE_SPEND: u64 = u64::MAX;
+
+/// A history with a fixed answer, for tests.
+pub struct FixedHistory(pub u64);
+
+#[async_trait::async_trait]
+impl SpendHistory for FixedHistory {
+    async fn spent_today(&self, _wallet: &str) -> Result<u64, String> {
+        Ok(self.0)
+    }
+}
+
 /// Every bound tenant, by subject, plus the link tickets outstanding.
 pub struct TenantRegistry {
     tenants: Mutex<HashMap<String, Arc<TenantRecord>>>,
     links: Mutex<HashMap<String, LinkTicket>>,
     provisioning: Mutex<HashSet<String>>,
+    /// Ledger keys whose spend before this process started is accounted for.
+    seeded: Mutex<HashMap<String, Seed>>,
     ledger: Arc<dyn SpendLedger>,
     cookie_key: [u8; 32],
+}
+
+/// How a wallet's spend before this process started is accounted for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Seed {
+    /// Read from its history; the in-process ledger covers the rest.
+    Counted,
+    /// History was unavailable: the ledger refuses every reservation, on any
+    /// day, until a later read counts it.
+    Held,
+}
+
+/// What [`TenantRegistry::seed_spend`] did. Neither outcome refuses the
+/// binding: anyone can make a wallet's history unreadable by naming it in
+/// transactions, so an unreadable history withholds spend, not sign-in.
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub enum Seeded {
+    Counted,
+    /// Nothing can be spent until a later sign-in reads the history.
+    Held {
+        why: String,
+    },
 }
 
 /// An allowance reservation that is automatically released unless a wallet
 /// provider actually returns a signature.
 pub struct SpendReservation {
     subject: String,
-    amount: u64,
+    reserved: Option<Reserved>,
     ledger: Arc<dyn SpendLedger>,
     committed: bool,
 }
@@ -128,8 +245,11 @@ impl SpendReservation {
 
 impl Drop for SpendReservation {
     fn drop(&mut self) {
-        if !self.committed {
-            self.ledger.release(&self.subject, self.amount);
+        if !self.committed
+            && let Some(reserved) = self.reserved
+        {
+            self.ledger
+                .release(&self.subject, reserved.day, reserved.amount);
         }
     }
 }
@@ -153,6 +273,7 @@ impl TenantRegistry {
             tenants: Mutex::default(),
             links: Mutex::default(),
             provisioning: Mutex::default(),
+            seeded: Mutex::default(),
             ledger,
             cookie_key,
         }
@@ -169,19 +290,51 @@ impl TenantRegistry {
         let whole = amount_minor / USD_MINOR_UNITS_PER_DOLLAR;
         let fraction = amount_minor % USD_MINOR_UNITS_PER_DOLLAR;
         let amount = format!("${whole}.{fraction:04}");
-        PolicyGate::new(&tenant.subject, tenant.policy, self.ledger.clone())
-            .authenticate(&AuthIntent::authorize_payment_details(
+        let key = tenant.ledger_key();
+        let reserved = PolicyGate::new(&key, tenant.policy, self.ledger.clone())
+            .reserve(&AuthIntent::authorize_payment_details(
                 &amount,
                 "hosted CLI transaction",
                 "connect.pay.sh",
             ))
             .map_err(|error| error.to_string())?;
         Ok(SpendReservation {
-            subject: tenant.subject.clone(),
-            amount: amount_minor,
+            subject: key,
+            reserved,
             ledger: self.ledger.clone(),
             committed: false,
         })
+    }
+
+    /// Record what `tenant`'s wallet already spent today before this process
+    /// saw it, once per wallet. The in-process ledger covers the rest.
+    pub async fn seed_spend(&self, tenant: &TenantRecord, history: &dyn SpendHistory) -> Seeded {
+        let key = tenant.ledger_key();
+        if matches!(self.seeded.lock().unwrap().get(&key), Some(Seed::Counted)) {
+            return Seeded::Counted;
+        }
+        let cap = tenant.policy.daily_cap.unwrap_or(UNCOUNTABLE_SPEND);
+        let read = history.spent_today(&tenant.pubkey).await;
+        let mut seeded = self.seeded.lock().unwrap();
+        if seeded.get(&key) == Some(&Seed::Counted) {
+            return Seeded::Counted;
+        }
+        match read {
+            Ok(mut spent) => {
+                if spent == UNCOUNTABLE_SPEND {
+                    // Exactly the cap: nothing more today, and a refusal that reads.
+                    spent = cap;
+                }
+                self.ledger.count(&key, spent);
+                seeded.insert(key, Seed::Counted);
+                Seeded::Counted
+            }
+            Err(why) => {
+                self.ledger.hold(&key);
+                seeded.insert(key, Seed::Held);
+                Seeded::Held { why }
+            }
+        }
     }
 
     fn mac_hex(&self, purpose: &[u8], value: &str) -> String {
@@ -223,15 +376,52 @@ impl TenantRegistry {
     /// Read a server-authenticated browser subject. Unsigned and tampered
     /// cookies are deliberately ignored.
     pub fn subject_from_cookie(&self, headers: &axum::http::HeaderMap) -> Option<String> {
-        let signed = cookie::value(headers, cookie::SUBJECT_NAME)?;
-        self.verify_cookie_value(b"subject", &signed)
-            .filter(|subject| !subject.is_empty() && subject.len() <= 128)
+        self.login_from_cookie(headers).map(|login| login.subject)
     }
 
-    pub fn subject_cookie(&self, subject: &str, secure: bool) -> axum::http::HeaderValue {
+    /// Who this browser signed in as, and in which login session. Whether
+    /// that session is still live is the caller's question to the provider.
+    pub fn login_from_cookie(&self, headers: &axum::http::HeaderMap) -> Option<BrowserLogin> {
+        use base64::Engine;
+        let signed = cookie::value(headers, cookie::SUBJECT_NAME)?;
+        let value = self.verify_cookie_value(b"subject", &signed)?;
+        let mut parts = value.split('~');
+        let (Some(subject), Some(id), Some(issued_at), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return None;
+        };
+        let id = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(id)
+            .ok()
+            .and_then(|id| String::from_utf8(id).ok())
+            .filter(|id| !id.is_empty())?;
+        if subject.is_empty() || subject.len() > 128 {
+            return None;
+        }
+        Some(BrowserLogin {
+            subject: subject.to_string(),
+            session: LoginSession {
+                id,
+                issued_at: issued_at.parse().ok()?,
+            },
+        })
+    }
+
+    /// Remember a browser as `subject`, signed in during `session`: the
+    /// cookie can approve again only while that session is live.
+    pub fn subject_cookie(
+        &self,
+        subject: &str,
+        session: &LoginSession,
+        secure: bool,
+    ) -> axum::http::HeaderValue {
+        use base64::Engine;
+        let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&session.id);
+        let value = format!("{subject}~{id}~{}", session.issued_at);
         cookie::set(
             cookie::SUBJECT_NAME,
-            &self.sign_cookie_value(b"subject", subject),
+            &self.sign_cookie_value(b"subject", &value),
             secure,
         )
     }
@@ -255,49 +445,106 @@ impl TenantRegistry {
             == Some(crate::protocol::sha256_hex(ticket).as_str())
     }
 
-    /// A fresh ticket for `subject`; `None` when the table is full of live
-    /// tickets. The plaintext goes into the tool error, only its hash stays.
+    /// A fresh ticket for `subject`; `None` while it holds a live one, or
+    /// when the table is full of links being completed. The plaintext goes
+    /// into the tool error, only its hash stays.
     pub fn mint_link(&self, subject: &str) -> Option<String> {
         let ticket = crate::protocol::random_token();
         let now = Instant::now();
         let mut links = self.links.lock().unwrap();
-        links.retain(|_, t| now.saturating_duration_since(t.created_at) <= LINK_TTL);
-        if links.values().any(|ticket| ticket.subject == subject) {
+        let expired = |t: &LinkTicket| now.saturating_duration_since(t.created_at) > LINK_TTL;
+        if links
+            .values()
+            .any(|ticket| ticket.subject == subject && !expired(ticket))
+        {
             return None;
         }
-        if links.len() >= MAX_LINKS {
-            return None;
-        }
-        links.insert(
+        let row = LinkTicket {
+            subject: subject.to_string(),
+            created_at: now,
+            claimed: false,
+        };
+        crate::capacity::admit(
+            &mut links,
             crate::protocol::sha256_hex(&ticket),
-            LinkTicket {
-                subject: subject.to_string(),
-                created_at: now,
-                claimed: false,
-            },
-        );
+            row,
+            LINK_LIMITS,
+            expired,
+        )
+        .ok()?;
         Some(ticket)
     }
 
-    /// The subject a live ticket is for, without consuming it.
-    pub fn peek_link(&self, ticket: &str) -> Option<String> {
-        let links = self.links.lock().unwrap();
-        let t = links.get(&crate::protocol::sha256_hex(ticket))?;
-        (!t.claimed && Instant::now().saturating_duration_since(t.created_at) <= LINK_TTL)
-            .then(|| t.subject.clone())
+    /// Remember that this browser approved guest `subject`, beside the
+    /// last few guests it approved before: only this browser can later
+    /// attach a wallet to that guest's connection.
+    pub fn guest_cookie(
+        &self,
+        headers: &axum::http::HeaderMap,
+        subject: &str,
+        secure: bool,
+    ) -> axum::http::HeaderValue {
+        let mut guests = self.guests_from_cookie(headers);
+        guests.retain(|guest| guest != subject);
+        guests.push(subject.to_string());
+        let keep = guests.len().saturating_sub(GUESTS_PER_BROWSER);
+        cookie::set(
+            cookie::GUEST_NAME,
+            &self.sign_cookie_value(b"guest", &guests[keep..].join("~")),
+            secure,
+        )
     }
 
-    /// Reserve a live ticket before external provisioning. Dropping the
-    /// claim releases it for a retry; committing consumes it.
-    pub(crate) fn claim_link<'a>(&'a self, ticket: &str) -> Option<LinkClaim<'a>> {
+    fn guests_from_cookie(&self, headers: &axum::http::HeaderMap) -> Vec<String> {
+        cookie::value(headers, cookie::GUEST_NAME)
+            .and_then(|signed| self.verify_cookie_value(b"guest", &signed))
+            .map(|value| value.split('~').map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    /// The subject a live ticket is for, without consuming it, when this
+    /// browser is the one that approved that guest.
+    pub fn peek_link(
+        &self,
+        ticket: &str,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<String, LinkRefused> {
+        let subject = {
+            let links = self.links.lock().unwrap();
+            let t = links
+                .get(&crate::protocol::sha256_hex(ticket))
+                .ok_or(LinkRefused::Unknown)?;
+            if t.claimed || Instant::now().saturating_duration_since(t.created_at) > LINK_TTL {
+                return Err(LinkRefused::Unknown);
+            }
+            t.subject.clone()
+        };
+        self.guests_from_cookie(headers)
+            .contains(&subject)
+            .then_some(subject)
+            .ok_or(LinkRefused::OtherBrowser)
+    }
+
+    /// Reserve a live ticket before external provisioning, when this
+    /// browser approved its guest. Dropping the claim releases it for a
+    /// retry; committing consumes it.
+    pub(crate) fn claim_link<'a>(
+        &'a self,
+        ticket: &str,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<LinkClaim<'a>, LinkRefused> {
+        let guests = self.guests_from_cookie(headers);
         let key = crate::protocol::sha256_hex(ticket);
         let mut links = self.links.lock().unwrap();
-        let entry = links.get_mut(&key)?;
+        let entry = links.get_mut(&key).ok_or(LinkRefused::Unknown)?;
         if entry.claimed || Instant::now().saturating_duration_since(entry.created_at) > LINK_TTL {
-            return None;
+            return Err(LinkRefused::Unknown);
+        }
+        if !guests.contains(&entry.subject) {
+            return Err(LinkRefused::OtherBrowser);
         }
         entry.claimed = true;
-        Some(LinkClaim {
+        Ok(LinkClaim {
             registry: self,
             key,
             subject: entry.subject.clone(),
@@ -325,8 +572,44 @@ impl TenantRegistry {
             .insert(record.subject.clone(), Arc::new(record));
     }
 
+    /// Bind the provider wallet's owner, in one step unbinding every other
+    /// subject still on that wallet: a former owner, or connections that
+    /// former owner linked. Returns those subjects, whose credentials the
+    /// caller must revoke.
+    pub fn bind_owner(&self, record: TenantRecord) -> Vec<String> {
+        let mut tenants = self.tenants.lock().unwrap();
+        let stale: Vec<String> = tenants
+            .values()
+            .filter(|t| {
+                t.provider == record.provider
+                    && t.wallet_id == record.wallet_id
+                    && t.subject != record.subject
+            })
+            .map(|t| t.subject.clone())
+            .collect();
+        for subject in &stale {
+            tenants.remove(subject);
+        }
+        tenants.insert(record.subject.clone(), Arc::new(record));
+        stale
+    }
+
     pub fn get(&self, subject: &str) -> Option<Arc<TenantRecord>> {
         self.tenants.lock().unwrap().get(subject).cloned()
+    }
+
+    /// Unbind every subject on one provider wallet; returns those subjects.
+    pub fn remove_wallet(&self, provider: &str, wallet_id: &str) -> Vec<String> {
+        let mut tenants = self.tenants.lock().unwrap();
+        let subjects: Vec<String> = tenants
+            .values()
+            .filter(|t| t.provider == provider && t.wallet_id == wallet_id)
+            .map(|t| t.subject.clone())
+            .collect();
+        for subject in &subjects {
+            tenants.remove(subject);
+        }
+        subjects
     }
 
     pub fn remove(&self, subject: &str) -> Option<Arc<TenantRecord>> {
@@ -445,6 +728,7 @@ pub mod cookie {
 
     pub const SUBJECT_NAME: &str = "pay_subject";
     pub const LINK_NAME: &str = "pay_link";
+    pub const GUEST_NAME: &str = "pay_guest";
     const ONE_YEAR: u64 = 365 * 24 * 60 * 60;
 
     /// The subject the request's cookie names, if any.
@@ -533,6 +817,16 @@ impl CloudContext {
     }
 }
 
+impl CloudContext {
+    fn approval(&self, record: &TenantRecord) -> PolicyApproval {
+        PolicyApproval {
+            subject: record.ledger_key(),
+            policy: record.policy,
+            ledger: self.registry.ledger.clone(),
+        }
+    }
+}
+
 /// The tenant the bearer middleware attached to this request.
 fn tenant_of(call: &RequestContext<RoleServer>) -> Option<Tenant> {
     call.extensions
@@ -558,14 +852,17 @@ impl PayContext for CloudContext {
             network_override: Some(MAINNET_NETWORK.to_string()),
             account_override: Some(record.account_name.clone()),
             rpc_url_override: None,
-            approval: Arc::new(PolicyApproval {
-                subject: record.subject.clone(),
-                policy: record.policy,
-                ledger: self.registry.ledger.clone(),
-            }),
-            payment_permissions: None,
-            // The server has no access to the caller's files.
-            body_files: false,
+            approval: Arc::new(self.approval(&record)),
+            // Fail closed on challenge-selected terms: mainnet stablecoins
+            // only, before any payment is built or signed.
+            payment_permissions: Some(Arc::new(record.payment_permissions())),
+            // The server has no access to the caller's files, and must not
+            // leave tenant response artefacts on its own disk.
+            local_files: None,
+            // Arbitrary public APIs remain available, but tenant-controlled
+            // requests cannot reach Cloud Run metadata, loopback, or private
+            // services from this privileged process.
+            outbound_policy: pay_core::client::fetch::OutboundPolicy::PublicInternetOnly,
         })
     }
 }
@@ -588,7 +885,47 @@ mod tests {
             pubkey: "CcZFhGwFVkZevr555EZJpWbeq4irboT6zHfrSKWKCy3Z".to_string(),
             credentials,
             policy: SpendPolicy::dollars(1.0, 5.0),
+            recipients: DEFAULT_RECIPIENTS,
         }
+    }
+
+    #[test]
+    fn a_tenant_pays_only_the_recipients_it_approved() {
+        const PAYEE: &str = "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY";
+        const SPLIT: &str = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
+        let charge = pay_kit::mpp::PaymentChallenge::new(
+            "id",
+            "realm",
+            "solana",
+            "charge",
+            pay_kit::mpp::Base64UrlJson::from_value(&serde_json::json!({
+                "amount": "5000000",
+                "currency": "USDC",
+                "recipient": PAYEE,
+                "methodDetails": {
+                    "network": "mainnet",
+                    "splits": [{ "recipient": SPLIT, "amount": "4000000" }],
+                },
+            }))
+            .unwrap(),
+        );
+        let url = "https://merchant.example/paid";
+        let mut tenant = record("sub_1");
+        tenant.recipients = pay_mcp::ApprovedRecipients::Only(vec![PAYEE.parse().unwrap()]);
+        assert!(
+            tenant
+                .payment_permissions()
+                .authorize_mpp(&charge, url)
+                .is_err(),
+            "the split goes to a wallet the tenant never approved"
+        );
+        tenant.recipients = DEFAULT_RECIPIENTS;
+        assert!(
+            tenant
+                .payment_permissions()
+                .authorize_mpp(&charge, url)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -622,13 +959,17 @@ mod tests {
     fn subject_cookie_round_trips() {
         use axum::http::{HeaderMap, header};
         let registry = TenantRegistry::new();
-        let value = registry.subject_cookie("sub_abc", true);
+        let session = LoginSession {
+            id: "sess_1".to_string(),
+            issued_at: 1_700_000_000,
+        };
+        let value = registry.subject_cookie("sub_abc", &session, true);
         let text = value.to_str().unwrap();
-        assert!(text.starts_with("pay_subject=sub_abc."), "{text}");
+        assert!(text.starts_with("pay_subject=sub_abc~"), "{text}");
         assert!(text.ends_with("; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax; Secure"));
         assert!(
             !registry
-                .subject_cookie("s", false)
+                .subject_cookie("s", &session, false)
                 .to_str()
                 .unwrap()
                 .contains("Secure")
@@ -650,6 +991,26 @@ mod tests {
             registry.subject_from_cookie(&headers).as_deref(),
             Some("sub_abc")
         );
+        assert_eq!(
+            registry.login_from_cookie(&headers),
+            Some(BrowserLogin {
+                subject: "sub_abc".to_string(),
+                session: session.clone(),
+            })
+        );
+        // A signed subject without a login session (the old format) is
+        // not a login.
+        let mut sessionless = HeaderMap::new();
+        sessionless.insert(
+            header::COOKIE,
+            format!(
+                "pay_subject={}",
+                registry.sign_cookie_value(b"subject", "sub_abc")
+            )
+            .parse()
+            .unwrap(),
+        );
+        assert_eq!(registry.login_from_cookie(&sessionless), None);
 
         let mut tampered = HeaderMap::new();
         tampered.insert(
@@ -698,21 +1059,92 @@ mod tests {
         assert!(registry.update_credentials("sub_x", |_| {}).is_none());
     }
 
+    /// The headers of a browser holding `registry`'s guest cookie for
+    /// `subjects`, approved in that order.
+    fn browser_of(registry: &TenantRegistry, subjects: &[&str]) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        for subject in subjects {
+            let set = registry.guest_cookie(&headers, subject, true);
+            let pair = set.to_str().unwrap().split(';').next().unwrap().to_string();
+            headers.insert(axum::http::header::COOKIE, pair.parse().unwrap());
+        }
+        headers
+    }
+
     #[test]
     fn link_tickets_are_single_use_and_name_their_subject() {
         let registry = TenantRegistry::new();
+        let browser = browser_of(&registry, &["guest_1"]);
         let ticket = registry.mint_link("guest_1").unwrap();
         assert!(ticket.len() >= 32);
-        assert_eq!(registry.peek_link(&ticket).as_deref(), Some("guest_1"));
-        let claim = registry.claim_link(&ticket).unwrap();
+        assert_eq!(
+            registry.peek_link(&ticket, &browser).as_deref(),
+            Ok("guest_1")
+        );
+        let claim = registry.claim_link(&ticket, &browser).unwrap();
         assert_eq!(claim.subject(), "guest_1");
-        assert!(registry.peek_link(&ticket).is_none(), "claimed");
+        assert_eq!(
+            registry.peek_link(&ticket, &browser),
+            Err(LinkRefused::Unknown),
+            "claimed"
+        );
         drop(claim);
-        assert!(registry.peek_link(&ticket).is_some(), "released for retry");
-        registry.claim_link(&ticket).unwrap().commit();
-        assert!(registry.peek_link(&ticket).is_none(), "consumed");
-        assert!(registry.claim_link("nope").is_none());
+        assert!(
+            registry.peek_link(&ticket, &browser).is_ok(),
+            "released for retry"
+        );
+        registry.claim_link(&ticket, &browser).unwrap().commit();
+        assert_eq!(
+            registry.peek_link(&ticket, &browser),
+            Err(LinkRefused::Unknown),
+            "consumed"
+        );
+        assert!(registry.claim_link("nope", &browser).is_err());
         assert!(is_guest("guest_abc") && !is_guest("sub_abc"));
+    }
+
+    /// connect/07: a ticket is good only in the browser that approved its
+    /// guest, so whoever forwards it cannot have someone else link a wallet.
+    #[test]
+    fn a_link_ticket_works_only_in_the_guests_own_browser() {
+        let registry = TenantRegistry::new();
+        let ticket = registry.mint_link("guest_attacker").unwrap();
+        let victim = browser_of(&registry, &["guest_victim"]);
+        for headers in [axum::http::HeaderMap::new(), victim] {
+            assert_eq!(
+                registry.peek_link(&ticket, &headers),
+                Err(LinkRefused::OtherBrowser)
+            );
+            assert!(matches!(
+                registry.claim_link(&ticket, &headers),
+                Err(LinkRefused::OtherBrowser)
+            ));
+        }
+        // A forged cookie naming the guest proves nothing.
+        let mut forged = axum::http::HeaderMap::new();
+        forged.insert(
+            axum::http::header::COOKIE,
+            "pay_guest=guest_attacker.00".parse().unwrap(),
+        );
+        assert_eq!(
+            registry.peek_link(&ticket, &forged),
+            Err(LinkRefused::OtherBrowser)
+        );
+
+        // Control: the approving browser links, among its last few guests.
+        let own = browser_of(
+            &registry,
+            &["guest_attacker", "guest_2", "guest_3", "guest_4"],
+        );
+        assert!(registry.claim_link(&ticket, &own).is_ok());
+        let one_too_many = browser_of(
+            &registry,
+            &["guest_attacker", "guest_2", "guest_3", "guest_4", "guest_5"],
+        );
+        assert_eq!(
+            registry.guests_from_cookie(&one_too_many),
+            ["guest_2", "guest_3", "guest_4", "guest_5"]
+        );
     }
 
     #[test]
@@ -721,6 +1153,32 @@ mod tests {
         assert!(registry.mint_link("guest_1").is_some());
         assert!(registry.mint_link("guest_1").is_none());
         assert!(registry.mint_link("guest_2").is_some());
+    }
+
+    /// connect/06: a burst of guest tickets displaces itself instead of
+    /// leaving later guests with no link, and never a link being completed.
+    #[test]
+    fn a_burst_of_link_tickets_cannot_lock_out_other_guests() {
+        let registry = TenantRegistry::new();
+        let browser = browser_of(&registry, &["guest_linking", "guest_first", "guest_late"]);
+        let claimed = registry.mint_link("guest_linking").unwrap();
+        let claim = registry.claim_link(&claimed, &browser).unwrap();
+        let first = registry.mint_link("guest_first").unwrap();
+        for i in 0..LINK_LIMITS.rows {
+            registry.mint_link(&format!("guest_burst_{i}")).unwrap();
+        }
+        let late = registry.mint_link("guest_late").expect("room is made");
+        assert_eq!(
+            registry.peek_link(&late, &browser).as_deref(),
+            Ok("guest_late")
+        );
+        assert_eq!(
+            registry.peek_link(&first, &browser),
+            Err(LinkRefused::Unknown),
+            "the oldest went"
+        );
+        claim.commit();
+        assert_eq!(registry.links.lock().unwrap().len(), LINK_LIMITS.rows - 1);
     }
 
     #[test]
@@ -756,15 +1214,216 @@ mod tests {
 
         {
             let _failed = registry.reserve_cli_transaction(&tenant, 10_000).unwrap();
-            assert_eq!(ledger.spent_today("sub_1"), 10_000);
+            assert_eq!(ledger.spent_today(&tenant.ledger_key()), 10_000);
         }
-        assert_eq!(ledger.spent_today("sub_1"), 0);
+        assert_eq!(ledger.spent_today(&tenant.ledger_key()), 0);
 
         registry
             .reserve_cli_transaction(&tenant, 10_000)
             .unwrap()
             .commit();
-        assert_eq!(ledger.spent_today("sub_1"), 10_000);
+        assert_eq!(ledger.spent_today(&tenant.ledger_key()), 10_000);
+    }
+
+    #[test]
+    fn a_prior_day_failed_reservation_does_not_erase_new_day_spend() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let day = Arc::new(AtomicU64::new(100));
+        let clock_day = day.clone();
+        let ledger = Arc::new(MemoryLedger::with_clock(Arc::new(move || {
+            clock_day.load(Ordering::SeqCst)
+        })));
+        let registry = TenantRegistry::with_ledger(ledger.clone());
+        let mut tenant = record("sub_1");
+        tenant.policy = SpendPolicy {
+            per_call_ceiling: Some(100_000),
+            daily_cap: Some(100_000),
+        };
+
+        let failed = registry.reserve_cli_transaction(&tenant, 60_000).unwrap();
+        day.store(101, Ordering::SeqCst);
+        registry
+            .reserve_cli_transaction(&tenant, 60_000)
+            .unwrap()
+            .commit();
+        drop(failed);
+        assert_eq!(ledger.spent_today(&tenant.ledger_key()), 60_000);
+        assert!(
+            registry.reserve_cli_transaction(&tenant, 100_000).is_err(),
+            "the committed day-101 spend still counts against the cap"
+        );
+        registry
+            .reserve_cli_transaction(&tenant, 40_000)
+            .unwrap()
+            .commit();
+    }
+
+    #[tokio::test]
+    async fn a_restarted_registry_counts_what_the_wallet_already_spent() {
+        // Before the restart: the full $5 daily cap is spent.
+        let before = TenantRegistry::new();
+        let tenant = record("sub_1");
+        for _ in 0..5 {
+            before
+                .reserve_cli_transaction(&tenant, 10_000)
+                .unwrap()
+                .commit();
+        }
+        assert!(before.reserve_cli_transaction(&tenant, 1).is_err());
+
+        // After it: the chain says $5 left the wallet today.
+        let after = TenantRegistry::new();
+        assert_eq!(
+            after.seed_spend(&tenant, &FixedHistory(50_000)).await,
+            Seeded::Counted
+        );
+        assert!(after.reserve_cli_transaction(&tenant, 1).is_err());
+        // Seeding happens once; a later login does not double count.
+        let partial = TenantRegistry::new();
+        assert_eq!(
+            partial.seed_spend(&tenant, &FixedHistory(30_000)).await,
+            Seeded::Counted
+        );
+        assert_eq!(
+            partial.seed_spend(&tenant, &FixedHistory(30_000)).await,
+            Seeded::Counted
+        );
+        partial
+            .reserve_cli_transaction(&tenant, 10_000)
+            .unwrap()
+            .commit();
+        partial
+            .reserve_cli_transaction(&tenant, 10_000)
+            .unwrap()
+            .commit();
+        assert!(partial.reserve_cli_transaction(&tenant, 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn an_unknown_history_holds_the_day_and_retries() {
+        struct Down;
+        #[async_trait::async_trait]
+        impl SpendHistory for Down {
+            async fn spent_today(&self, _wallet: &str) -> Result<u64, String> {
+                Err("rpc down".into())
+            }
+        }
+        let registry = TenantRegistry::new();
+        let tenant = record("sub_1");
+        // Unreadable history binds, but nothing can be spent on it.
+        assert!(matches!(
+            registry.seed_spend(&tenant, &Down).await,
+            Seeded::Held { .. }
+        ));
+        assert!(registry.reserve_cli_transaction(&tenant, 1).is_err());
+        assert!(matches!(
+            registry.seed_spend(&tenant, &Down).await,
+            Seeded::Held { .. }
+        ));
+        assert!(registry.reserve_cli_transaction(&tenant, 1).is_err());
+        // A later read replaces the hold with the real count.
+        assert_eq!(
+            registry.seed_spend(&tenant, &FixedHistory(30_000)).await,
+            Seeded::Counted
+        );
+        for _ in 0..2 {
+            registry
+                .reserve_cli_transaction(&tenant, 10_000)
+                .unwrap()
+                .commit();
+        }
+        assert!(registry.reserve_cli_transaction(&tenant, 1).is_err());
+        // Counted once: a later outage changes nothing.
+        assert_eq!(registry.seed_spend(&tenant, &Down).await, Seeded::Counted);
+    }
+
+    #[tokio::test]
+    async fn a_held_wallet_stays_held_across_midnight() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        struct Down;
+        #[async_trait::async_trait]
+        impl SpendHistory for Down {
+            async fn spent_today(&self, _wallet: &str) -> Result<u64, String> {
+                Err("rpc down".into())
+            }
+        }
+        let day = Arc::new(AtomicU64::new(100));
+        let clock_day = day.clone();
+        let ledger = Arc::new(MemoryLedger::with_clock(Arc::new(move || {
+            clock_day.load(Ordering::SeqCst)
+        })));
+        let registry = TenantRegistry::with_ledger(ledger);
+        let mut tenant = record("sub_1");
+        tenant.policy = SpendPolicy {
+            per_call_ceiling: Some(50_000),
+            daily_cap: Some(50_000),
+        };
+        assert!(matches!(
+            registry.seed_spend(&tenant, &Down).await,
+            Seeded::Held { .. }
+        ));
+
+        // A new day does not reset an unknown history into a full allowance.
+        day.store(101, Ordering::SeqCst);
+        assert!(registry.reserve_cli_transaction(&tenant, 1).is_err());
+
+        // Only a read lifts it, and what it counted applies at once.
+        assert_eq!(
+            registry.seed_spend(&tenant, &FixedHistory(40_000)).await,
+            Seeded::Counted
+        );
+        assert!(registry.reserve_cli_transaction(&tenant, 20_000).is_err());
+        registry
+            .reserve_cli_transaction(&tenant, 10_000)
+            .unwrap()
+            .commit();
+    }
+
+    #[test]
+    fn linked_subjects_share_one_wallet_allowance() {
+        let registry = TenantRegistry::new();
+        let stable = record("sub_owner");
+        // What `link_complete` binds: the stable record under a guest subject.
+        let mut guest_one = stable.clone();
+        guest_one.subject = "guest_one".to_string();
+        let mut guest_two = stable.clone();
+        guest_two.subject = "guest_two".to_string();
+
+        // $1 per call, $5 per day, across every alias of the wallet.
+        for tenant in [&stable, &guest_one, &guest_two, &guest_one, &stable] {
+            registry
+                .reserve_cli_transaction(tenant, 10_000)
+                .unwrap()
+                .commit();
+        }
+        for tenant in [&stable, &guest_one, &guest_two] {
+            assert!(registry.reserve_cli_transaction(tenant, 1).is_err());
+        }
+
+        // A different wallet has its own allowance.
+        let mut other = record("guest_three");
+        other.wallet_id = "acc_2".to_string();
+        registry
+            .reserve_cli_transaction(&other, 10_000)
+            .unwrap()
+            .commit();
+    }
+
+    #[test]
+    fn hosted_mcp_approval_shares_the_cli_wallet_allowance() {
+        let ledger = Arc::new(MemoryLedger::new());
+        let registry = Arc::new(TenantRegistry::with_ledger(ledger.clone()));
+        let context = CloudContext::new(registry.clone());
+        let stable = record("sub_owner");
+        let mut guest = stable.clone();
+        guest.subject = "guest_one".to_string();
+        let approval = context.approval(&guest);
+        assert_eq!(approval.subject, stable.ledger_key());
+        registry
+            .reserve_cli_transaction(&stable, 10_000)
+            .unwrap()
+            .commit();
+        assert_eq!(ledger.spent_today(&approval.subject), 10_000);
     }
 
     // ── Through /mcp ───────────────────────────────────────────────────
@@ -774,6 +1433,7 @@ mod tests {
 
     const TOPUP: &str = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"topup","arguments":{"method":"mobile_wallet","amount_usdc":5}}}"#;
     const CURL_FILE: &str = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"curl","arguments":{"url":"https://example.test/x","method":"POST","body_file":"/tmp/x.json"}}}"#;
+    const CURL_PRIVATE: &str = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"curl","arguments":{"url":"http://127.0.0.1:1/private"}}}"#;
 
     async fn session(app: &axum::Router, bearer: &str) -> String {
         let (status, headers, body) = mcp_post(app, Some(bearer), None, INIT).await;
@@ -827,5 +1487,18 @@ mod tests {
         assert_eq!(result["isError"], true, "{body}");
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("not available on this server"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn hosted_curl_rejects_non_public_destinations() {
+        let registry = Arc::new(TenantRegistry::new());
+        registry.bind(record(&crate::mcp::token_fingerprint("tok-alpha")));
+        let app = app_with_tenants(registry);
+        let sid = session(&app, "tok-alpha").await;
+        let (_, _, body) = mcp_post(&app, Some("tok-alpha"), Some(&sid), CURL_PRIVATE).await;
+        let result = &sse_json(&body)[0]["result"];
+        assert_eq!(result["isError"], true, "{body}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("non-public"), "{text}");
     }
 }

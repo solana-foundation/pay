@@ -244,6 +244,8 @@ async fn full_payment_flow_with_surfnet() {
         network: "localnet".to_string(),
         rpc_url: Some(surfnet.rpc_url().to_string()),
         challenge_binding_secret: Some("test-secret-key-do-not-use-32b-pad".to_string()),
+        realm: Some("test-realm".to_string()),
+        store: Some(std::sync::Arc::new(pay_kit::mpp::store::MemoryStore::new())),
         ..Default::default()
     })
     .unwrap();
@@ -364,6 +366,8 @@ async fn replayed_authorization_is_rejected() {
         network: "localnet".to_string(),
         rpc_url: Some(surfnet.rpc_url().to_string()),
         challenge_binding_secret: Some("test-secret-key-do-not-use-32b-pad".to_string()),
+        realm: Some("test-realm".to_string()),
+        store: Some(std::sync::Arc::new(pay_kit::mpp::store::MemoryStore::new())),
         ..Default::default()
     })
     .unwrap();
@@ -605,6 +609,11 @@ async fn push_session_full_flow() {
                 use base64::Engine as _;
                 let result = match body["method"].as_str().unwrap_or_default() {
                     "getSlot" => serde_json::json!(challenged_slot + 1),
+                    // The client checks the challenged blockhash is live.
+                    "isBlockhashValid" => serde_json::json!({
+                        "context": { "slot": challenged_slot },
+                        "value": true
+                    }),
                     "sendTransaction" => serde_json::json!(
                         pay_kit::mpp::program::payment_channels::decode_transaction(
                             body["params"][0].as_str().unwrap()
@@ -613,10 +622,11 @@ async fn push_session_full_flow() {
                         .signatures[0]
                             .to_string()
                     ),
+                    // The open lands after the slot observed at verification.
                     "getSignatureStatuses" => serde_json::json!({
-                        "context": { "slot": 34 },
+                        "context": { "slot": 35 },
                         "value": [{
-                            "slot": 34,
+                            "slot": 35,
                             "confirmations": null,
                             "err": null,
                             "confirmationStatus": "finalized",
@@ -625,9 +635,9 @@ async fn push_session_full_flow() {
                     }),
                     "getMultipleAccounts" => {
                         assert_eq!(body["params"][0].as_array().map(Vec::len), Some(1));
-                        assert_eq!(body["params"][1]["minContextSlot"], 34);
+                        assert_eq!(body["params"][1]["minContextSlot"], 35);
                         serde_json::json!({
-                            "context": { "slot": 34 },
+                            "context": { "slot": 35 },
                             "value": [{
                                 "data": [
                                     base64::engine::general_purpose::STANDARD.encode(&channel_data),
@@ -737,10 +747,15 @@ async fn push_session_full_flow() {
         &challenged_request,
         &payer_signer,
         session_signer,
-        None, // bind to the challenged recentBlockhash
+        pay_kit::mpp::client::OpenBlockhash::verify(
+            &pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient::new(rpc_url.clone()),
+            &challenged_request,
+        )
+        .await
+        .unwrap(),
+        &pay_kit::mpp::client::SessionOpenAuthorization::client_signed(deposit),
         pay_kit::mpp::client::PaymentChannelSessionOpenOptions {
             open: pay_kit::mpp::client::PaymentChannelOpenOptions {
-                deposit: Some(deposit),
                 grace_period: Some(grace_period),
                 salt: Some(salt),
                 ..Default::default()
@@ -779,7 +794,9 @@ async fn push_session_full_flow() {
     );
 
     // ── Step 3: Voucher (subsequent API call) ──────────────────────────────
-    let voucher_action = active.voucher_action(1_000).await.unwrap(); // 0.001 USDC
+    // Each voucher pays the challenged per-request price.
+    let price: u64 = challenged_request.amount.parse().unwrap();
+    let voucher_action = active.voucher_action(price).await.unwrap();
     let auth =
         format_authorization(&PaymentCredential::new(challenge.to_echo(), voucher_action)).unwrap();
 
@@ -799,7 +816,7 @@ async fn push_session_full_flow() {
     );
 
     // Second voucher — watermark advances
-    let voucher_action = active.voucher_action(1_000).await.unwrap();
+    let voucher_action = active.voucher_action(price).await.unwrap();
     let auth =
         format_authorization(&PaymentCredential::new(challenge.to_echo(), voucher_action)).unwrap();
 
@@ -890,6 +907,8 @@ async fn mpp_build_credential_with_surfnet() {
         network: "localnet".to_string(),
         rpc_url: Some(surfnet.rpc_url().to_string()),
         challenge_binding_secret: Some("test-secret-key-do-not-use-32b-pad".to_string()),
+        realm: Some("test-realm".to_string()),
+        store: Some(std::sync::Arc::new(pay_kit::mpp::store::MemoryStore::new())),
         ..Default::default()
     })
     .unwrap();

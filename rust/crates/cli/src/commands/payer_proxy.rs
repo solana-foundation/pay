@@ -1041,6 +1041,7 @@ fn terminal_cached_session_error(body: &[u8]) -> bool {
         || text.contains(terminal_errors::OPERATOR_ONLY)
         || text.contains(terminal_errors::PREDATES_PROOF_BINDING)
         || text.contains(terminal_errors::PROOF_MISMATCH)
+        || text.contains(terminal_errors::CLOSED_ONCHAIN)
 }
 
 /// Hosted providers must challenge successful inference requests, but model
@@ -1561,6 +1562,8 @@ fn build_session_authorization(
             state.network_override.as_deref(),
             state.account_override.as_deref(),
             &state.authorization_url,
+            None,
+            None,
             None,
         )?;
 
@@ -2199,6 +2202,7 @@ mod tests {
                 terminal_errors::PREDATES_PROOF_BINDING
             ),
             &format!("use authentication {}", terminal_errors::PROOF_MISMATCH),
+            &format!("{}; open a new session", terminal_errors::CLOSED_ONCHAIN),
         ] {
             let body = session_failed_body(message);
             assert!(
@@ -2309,7 +2313,7 @@ mod tests {
                 "scheme": "exact",
                 "network": pay_kit::x402::exact::SOLANA_DEVNET,
                 "amount": amount,
-                "asset": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
                 "payTo": payee,
                 "maxTimeoutSeconds": 300,
                 "extra": {
@@ -2362,6 +2366,7 @@ mod tests {
     /// Spawn the payer with an in-memory accounts store so tests never
     /// touch (or create) the user's real `~/.config/pay/accounts.yml`.
     async fn spawn_payer_with(upstream: PayerUpstream, network_override: Option<&str>) -> String {
+        pay_core::test_rpc::install_blockhash_rpc();
         let store: Arc<dyn AccountsStore> = Arc::new(MemoryAccountsStore::new());
         let state = Arc::new(
             PayerState::new(upstream, store, network_override.map(str::to_string), None).unwrap(),

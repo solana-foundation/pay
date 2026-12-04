@@ -2,7 +2,10 @@
 //!
 //! Thin wrapper around `pay_kit::mpp` for challenge detection and credential building.
 
-use pay_kit::mpp::client::{BuildChargeTransactionOptions, build_credential_header_with_options};
+use pay_kit::mpp::client::{
+    BuildChargeTransactionOptions, PayerFundedAtaCreation,
+    build_channel_charge_credential_with_options, build_credential_header_with_options,
+};
 use pay_kit::mpp::protocol::solana::default_rpc_url;
 use pay_kit::mpp::solana_keychain::SolanaSigner;
 use pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient;
@@ -68,7 +71,7 @@ pub fn challenge_network(challenge: &Challenge, network_override: Option<&str>) 
     if blockhash.is_some_and(|value| value.starts_with(SURFPOOL_BLOCKHASH_PREFIX)) {
         Ok("localnet".to_string())
     } else {
-        Ok(normalize_network(network).to_string())
+        Ok(crate::accounts::canonical_network(network).to_string())
     }
 }
 
@@ -116,7 +119,56 @@ pub fn build_credential_with_override(
         .decode()
         .map_err(|e| Error::Mpp(format!("Failed to decode challenge request: {e}")))?;
 
-    let amount = format_amount(&request.amount, &request.currency);
+    // Reject untrusted hook descriptors before loading a wallet or asking it
+    // to sign. The SDK checks the same exact descriptor again when building.
+    let channel_hooks = crate::mpp_channel_profile::validate_charge_challenge(&request)?;
+    let decimals = request
+        .method_details
+        .as_ref()
+        .and_then(|details| details.get("decimals"))
+        .map(|decimals| {
+            decimals
+                .as_u64()
+                .ok_or_else(|| {
+                    Error::InvalidChallenge("asset decimals must be an integer".to_string())
+                })
+                .and_then(crate::client::prompt::Decimals::new)
+        })
+        .transpose()?;
+    let amount = crate::client::prompt::payment_display_amount(
+        &request.amount,
+        &request.currency,
+        decimals,
+    )?;
+    // The approval names every destination the transaction pays, so a
+    // challenge cannot redirect an approved amount without the prompt
+    // showing it.
+    let recipient = request.recipient.as_deref().ok_or_else(|| {
+        Error::InvalidChallenge("charge challenge is missing a recipient".to_string())
+    })?;
+    let splits: Vec<pay_kit::mpp::protocol::solana::Split> = request
+        .method_details
+        .as_ref()
+        .and_then(|details| details.get("splits"))
+        .map(|splits| serde_json::from_value(splits.clone()))
+        .transpose()
+        .map_err(|e| Error::InvalidChallenge(format!("invalid charge splits: {e}")))?
+        .unwrap_or_default();
+    let split_amounts = splits
+        .iter()
+        .map(|split| {
+            crate::client::prompt::payment_display_amount(
+                &split.amount,
+                &request.currency,
+                decimals,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let destinations: Vec<(&str, &str)> = splits
+        .iter()
+        .zip(&split_amounts)
+        .map(|(split, amount)| (split.recipient.as_str(), amount.as_str()))
+        .collect();
     let prompt_context = crate::client::prompt::payment_prompt_context(
         charge_prompt_reason(
             request.description.as_deref(),
@@ -128,7 +180,8 @@ pub fn build_credential_with_override(
         &amount,
         &prompt_context.reason,
         &prompt_context.operator,
-    );
+    )
+    .with_payment_destinations(recipient, &destinations);
 
     let challenge_network = request
         .method_details
@@ -137,7 +190,7 @@ pub fn build_credential_with_override(
         .and_then(|v| v.as_str())
         .unwrap_or("mainnet")
         .to_string();
-    let challenge_network = normalize_network(&challenge_network).to_string();
+    let challenge_network = crate::accounts::canonical_network(&challenge_network).to_string();
     let embedded_blockhash = request
         .method_details
         .as_ref()
@@ -206,17 +259,139 @@ pub fn build_credential_with_override(
 
     // Cap the transaction version at what the wallet can sign (a Ledger
     // signs v0 only); the kit negotiates against what the server advertises.
-    let options = BuildChargeTransactionOptions {
-        max_tx_version: signer.max_tx_version(),
-        ..Default::default()
-    };
-    let header = rt
-        .block_on(build_credential_header_with_options(
+    let options = charge_build_options(&network, signer.max_tx_version());
+    let header = if let Some(hooks) = channel_hooks {
+        // A separate ephemeral voucher key avoids asking hardware wallets to
+        // sign arbitrary messages. The payer still signs the complete transaction.
+        let key = ed25519_dalek::SigningKey::generate(&mut rand::thread_rng());
+        let voucher_signer =
+            pay_kit::mpp::solana_keychain::MemorySigner::from_bytes(&key.to_keypair_bytes())
+                .map_err(|error| Error::Mpp(error.to_string()))?;
+        let credential = rt
+            .block_on(build_channel_charge_credential_with_options(
+                &signer,
+                &voucher_signer,
+                challenge,
+                &hooks,
+                rand::random::<u64>(),
+                signer.max_tx_version(),
+            ))
+            .map_err(|error| {
+                Error::Mpp(format!(
+                    "Failed to build channel charge credential: {error}"
+                ))
+            })?;
+        pay_kit::mpp::format_authorization(&credential)
+            .map_err(|error| Error::Mpp(format!("Failed to format credential: {error}")))?
+    } else {
+        rt.block_on(build_credential_header_with_options(
             &signer, &rpc, challenge, options,
         ))
-        .map_err(|e| Error::Mpp(format!("Failed to build credential: {e}")))?;
+        .map_err(|e| Error::Mpp(format!("Failed to build credential: {e}")))?
+    };
 
     Ok((header, ephemeral_notice))
+}
+
+const CHARGE_CREDENTIAL_KIND: &str = "mpp-charge-credential";
+/// How long an unresolved charge credential is resent: no longer than a
+/// challenge stays verifiable, after which the server would refuse it anyway.
+const CHARGE_CREDENTIAL_TTL_SECS: u64 = 300;
+
+/// [`build_credential_with_override`] for one logical request. While
+/// `attempt` is unresolved (the paid retry got a transport error, a timeout or
+/// a server error), a retry of the same request for the same charge terms
+/// resends the exact credential already signed instead of signing a second
+/// transfer. The server then recognises the transaction it may already have
+/// settled rather than being handed another one.
+///
+/// The cache key is the payer, network and the charge terms (realm, method,
+/// intent, digest and the decoded request minus the blockhash and slot hints
+/// every fresh challenge refreshes), never the challenge id, which changes on
+/// each 402.
+pub fn build_credential_for_attempt(
+    challenge: &Challenge,
+    store: &dyn AccountsStore,
+    network_override: Option<&str>,
+    account_override: Option<&str>,
+    resource_url: Option<&str>,
+    auth_override: crate::signer::AuthOverride,
+    attempt: &crate::client::attempt::PaymentAttempt,
+) -> Result<(String, Option<ResolvedEphemeral>)> {
+    let build = |auth_override| {
+        build_credential_with_override(
+            challenge,
+            store,
+            network_override,
+            account_override,
+            resource_url,
+            auth_override,
+        )
+    };
+    let network = challenge_network(challenge, network_override)?;
+    // Signed material is reusable only by the wallet that signed it; with no
+    // payer known up front, sign afresh.
+    let Some(payer) = account_pubkey_for_network(store, &network, account_override)?
+        .and_then(|pubkey| pubkey.parse::<solana_pubkey::Pubkey>().ok())
+    else {
+        return build(auth_override);
+    };
+    let key = crate::client::attempt::PaymentCacheKey::new(
+        attempt,
+        &payer,
+        &network,
+        CHARGE_CREDENTIAL_KIND,
+        &[&charge_offer_terms(challenge)?],
+    );
+    let mut ephemeral_notice = None;
+    let header = key.reuse_or_insert(
+        std::time::Duration::from_secs(CHARGE_CREDENTIAL_TTL_SECS),
+        || {
+            let (header, notice) = build(auth_override)?;
+            ephemeral_notice = notice;
+            Ok(header)
+        },
+    )?;
+    Ok((header, ephemeral_notice))
+}
+
+/// The terms that identify a charge offer across challenges.
+fn charge_offer_terms(challenge: &Challenge) -> Result<String> {
+    let mut request: serde_json::Value = challenge
+        .request
+        .decode()
+        .map_err(|e| Error::Mpp(format!("Failed to decode challenge request: {e}")))?;
+    if let Some(details) = request
+        .get_mut("methodDetails")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for hint in ["recentBlockhash", "lastValidBlockHeight", "recentSlot"] {
+            details.remove(hint);
+        }
+    }
+    Ok(serde_json::json!({
+        "realm": challenge.realm,
+        "method": challenge.method.as_str(),
+        "intent": challenge.intent.as_str(),
+        "digest": challenge.digest,
+        "request": request,
+    })
+    .to_string())
+}
+
+/// The kit re-checks the challenge against the network the wallet was loaded
+/// for, so a challenge cannot be signed for a cluster other than the selected one.
+fn charge_build_options(
+    network: &str,
+    max_tx_version: Option<pay_kit::core::tx::TxVersion>,
+) -> BuildChargeTransactionOptions {
+    BuildChargeTransactionOptions {
+        max_tx_version,
+        expected_network: Some(network.to_string()),
+        // Split ATA rent would be spent outside the approved amount.
+        payer_funded_ata_creation: PayerFundedAtaCreation::Decline,
+        ..Default::default()
+    }
 }
 
 /// Select a stablecoin charge challenge the configured wallet can actually pay.
@@ -235,11 +410,15 @@ pub fn select_challenge_by_balance<'a>(
     let Some(first) = candidates.first() else {
         return Ok(None);
     };
+    // Without balances to go on, still take the cheapest offer, never just
+    // the one the server listed first.
+    let cheapest = &challenges
+        [candidates[cheapest_candidate_index(candidates.iter().enumerate()).unwrap_or(0)].index];
 
-    let network = normalize_network(&first.network);
+    let network = crate::accounts::canonical_network(&first.network);
     let pubkey = match account_pubkey_for_network(store, network, account_override)? {
         Some(pubkey) => pubkey,
-        None => return Ok(Some(&challenges[first.index])),
+        None => return Ok(Some(cheapest)),
     };
 
     let rpc_url = resolve_rpc_url(&first.network, first.embedded_blockhash.as_deref());
@@ -260,7 +439,7 @@ pub fn select_challenge_by_balance<'a>(
         Ok(balances) => balances,
         Err(e) => {
             warn!(error = %e, %rpc_url, %pubkey, "Could not fetch balances for MPP challenge selection");
-            return Ok(Some(&challenges[first.index]));
+            return Ok(Some(cheapest));
         }
     };
 
@@ -332,10 +511,14 @@ pub fn choose_payment(
         return Err(Error::Mpp("No usable payment challenge".to_string()));
     };
 
-    let legacy_first_mpp =
-        || ChosenPayment::Mpp(Box::new(mpp_challenges[candidates[0].index].clone()));
+    // Without balances to go on, take the cheapest MPP offer rather than the
+    // one the server listed first.
+    let legacy_first_mpp = || {
+        let index = cheapest_candidate_index(candidates.iter().enumerate()).unwrap_or(0);
+        ChosenPayment::Mpp(Box::new(mpp_challenges[candidates[index].index].clone()))
+    };
 
-    let network = normalize_network(&first.network);
+    let network = crate::accounts::canonical_network(&first.network);
     let pubkey = match account_pubkey_for_network(store, network, account_override)? {
         Some(pubkey) => pubkey,
         None => return Ok(legacy_first_mpp()),
@@ -444,7 +627,7 @@ fn decoded_charge_candidates(
             .network
             .clone()
             .unwrap_or_else(|| "mainnet".to_string());
-        let challenge_network = normalize_network(&challenge_network).to_string();
+        let challenge_network = crate::accounts::canonical_network(&challenge_network).to_string();
         if let Some(forced) = network_override {
             if forced != challenge_network {
                 continue;
@@ -497,13 +680,34 @@ fn resolve_challenge_mint(currency: &str, network: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The cheapest candidate the wallet can fund. Server order only breaks ties,
+/// so a 402 cannot steer the wallet into a dearer offer by listing it first.
 fn select_candidate_index_for_balances(
     candidates: &[DecodedChargeCandidate],
     balances: &crate::client::balance::AccountBalances,
 ) -> Option<usize> {
+    cheapest_candidate_index(
+        candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| has_sufficient_balance(candidate, balances)),
+    )
+}
+
+/// The cheapest of `candidates` in stablecoin value, first on ties. Every
+/// candidate is a USD stablecoin (see [`resolve_challenge_mint`]), so amounts
+/// compare once scaled to a common number of decimals.
+fn cheapest_candidate_index<'a>(
+    candidates: impl Iterator<Item = (usize, &'a DecodedChargeCandidate)>,
+) -> Option<usize> {
+    const SCALE_DECIMALS: u32 = 18;
     candidates
-        .iter()
-        .position(|candidate| has_sufficient_balance(candidate, balances))
+        .min_by_key(|(_, candidate)| {
+            let decimals = Stablecoin::decimals_for_mint(&candidate.mint).unwrap_or(6) as u32;
+            u128::from(candidate.amount)
+                .saturating_mul(10u128.pow(SCALE_DECIMALS.saturating_sub(decimals)))
+        })
+        .map(|(index, _)| index)
 }
 
 fn has_sufficient_balance(
@@ -516,7 +720,14 @@ fn has_sufficient_balance(
         .any(|token| token.mint == candidate.mint && token.raw_amount >= candidate.amount)
 }
 
-fn account_pubkey_for_network(
+/// Public key of the account a payment on `network` is signed from, read
+/// from `store`: the named account when `account_override` is set, otherwise
+/// the network's active account. `None` when the store has no such account.
+///
+/// Every caller that resolves a payer must go through `store` so the balance
+/// it checks, the key it signs with and the sender it reports agree even when
+/// the store is not the default `accounts.yml`.
+pub(crate) fn account_pubkey_for_network(
     store: &dyn AccountsStore,
     network: &str,
     account_override: Option<&str>,
@@ -535,7 +746,7 @@ fn account_pubkey_for_network(
 }
 
 fn resolve_rpc_url(network: &str, embedded_blockhash: Option<&str>) -> String {
-    std::env::var("PAY_RPC_URL").unwrap_or_else(|_| {
+    crate::config::payment_rpc_url().unwrap_or_else(|| {
         if network == "localnet"
             && embedded_blockhash.is_some_and(|h| h.starts_with(SURFPOOL_BLOCKHASH_PREFIX))
         {
@@ -544,13 +755,6 @@ fn resolve_rpc_url(network: &str, embedded_blockhash: Option<&str>) -> String {
             default_rpc_url(network).to_string()
         }
     })
-}
-
-fn normalize_network(network: &str) -> &str {
-    match network {
-        "mainnet-beta" => "mainnet",
-        other => other,
-    }
 }
 
 pub(crate) fn should_auto_fund_surfpool(
@@ -562,7 +766,10 @@ pub(crate) fn should_auto_fund_surfpool(
 }
 
 fn is_sandbox_network(network: &str) -> bool {
-    matches!(normalize_network(network), "localnet" | "sandbox")
+    matches!(
+        crate::accounts::canonical_network(network),
+        "localnet" | "sandbox"
+    )
 }
 
 fn charge_prompt_reason<'a>(
@@ -630,82 +837,253 @@ pub(crate) fn check_client_network_intent(
     Ok(())
 }
 
+#[cfg(test)]
 fn format_amount(amount: &str, currency: &str) -> String {
-    let base: u64 = amount.parse().unwrap_or(0);
-    let value = if currency.to_uppercase() == "SOL" {
-        base as f64 / 1_000_000_000.0
-    } else {
-        base as f64 / 1_000_000.0
-    };
-    format!("${}", format_value(value))
-}
-
-fn format_value(v: f64) -> String {
-    if v == 0.0 {
-        "0".to_string()
-    } else if v >= 0.01 && is_cent_exact(v) {
-        format!("{v:.2}")
-    } else if v >= 0.01 {
-        format_precise_value(v, 6)
-    } else if v >= 0.001 {
-        format!("{v:.3}")
-    } else if v >= 0.0001 {
-        format!("{v:.4}")
-    } else {
-        format!("{v:.6}")
-    }
-}
-
-fn is_cent_exact(v: f64) -> bool {
-    let rounded_to_cent = (v * 100.0).round() / 100.0;
-    (v - rounded_to_cent).abs() < 0.0000005
-}
-
-fn format_precise_value(v: f64, decimals: usize) -> String {
-    let mut value = format!("{v:.decimals$}");
-    while value.contains('.') && value.ends_with('0') {
-        value.pop();
-    }
-    value
+    crate::client::prompt::payment_display_amount(amount, currency, None).unwrap()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn ephemeral_mainnet_store() -> crate::accounts::MemoryAccountsStore {
+        const KEYPAIR: [u8; 64] = [
+            41, 99, 180, 88, 51, 57, 48, 80, 61, 63, 219, 75, 176, 49, 116, 254, 227, 176, 196,
+            204, 122, 47, 166, 133, 155, 252, 217, 0, 253, 17, 49, 143, 47, 94, 121, 167, 195, 136,
+            72, 22, 157, 48, 77, 88, 63, 96, 57, 122, 181, 243, 236, 188, 241, 134, 174, 224, 100,
+            246, 17, 170, 104, 17, 151, 48,
+        ];
+        let mut file = crate::accounts::AccountsFile::default();
+        file.upsert(
+            "mainnet",
+            "default",
+            crate::accounts::Account {
+                backend: crate::accounts::BackendKind::Ephemeral,
+                provider: None,
+                active: true,
+                auth_required: Some(false),
+                pubkey: Some("4BuiY9QUUfPoAGNJBja3JapAuVWMc9c7in6UCgyC2zPR".to_string()),
+                vault: None,
+                account: None,
+                path: None,
+                secret_key_b58: Some(bs58::encode(KEYPAIR).into_string()),
+                created_at: None,
+                subscriptions: Default::default(),
+            },
+        );
+        crate::accounts::MemoryAccountsStore::with_file(file)
+    }
+
+    fn split_charge(fee_payer: bool) -> Challenge {
+        let mut details = serde_json::json!({
+            "network": "mainnet",
+            "decimals": 6,
+            "tokenProgram": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+            "recentBlockhash": "11111111111111111111111111111111",
+            "splits": (0..8).map(|i| serde_json::json!({
+                "recipient": solana_pubkey::Pubkey::new_from_array([i + 1; 32]).to_string(),
+                "amount": "1",
+                "ataCreationRequired": true,
+            })).collect::<Vec<_>>(),
+        });
+        if fee_payer {
+            details["feePayer"] = true.into();
+            details["feePayerKey"] = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin".into();
+        }
+        pay_kit::mpp::PaymentChallenge::new(
+            "id",
+            "realm",
+            "solana",
+            "charge",
+            pay_kit::mpp::Base64UrlJson::from_value(&serde_json::json!({
+                "amount": "9",
+                "currency": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                "recipient": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+                "methodDetails": details,
+            }))
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn the_charge_approval_names_its_recipient_and_splits() {
+        use std::sync::{Arc, Mutex};
+        struct Recording(Arc<Mutex<Vec<crate::keystore::AuthIntent>>>);
+        impl crate::keystore::AuthGate for Recording {
+            fn authenticate(
+                &self,
+                intent: &crate::keystore::AuthIntent,
+            ) -> std::result::Result<(), crate::keystore::Error> {
+                self.0.lock().unwrap().push(intent.clone());
+                // Stop before any RPC: only the prompt is under test.
+                Err(crate::keystore::Error::AuthDenied("recorded".to_string()))
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+        }
+
+        let keypair = solana_keypair::Keypair::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key.json");
+        std::fs::write(
+            &path,
+            serde_json::to_string(&keypair.to_bytes().to_vec()).unwrap(),
+        )
+        .unwrap();
+        let mut file = crate::accounts::AccountsFile::default();
+        file.upsert(
+            "mainnet",
+            "default",
+            crate::accounts::Account {
+                backend: crate::accounts::BackendKind::File,
+                provider: None,
+                active: true,
+                auth_required: Some(true),
+                pubkey: Some(solana_signer::Signer::pubkey(&keypair).to_string()),
+                vault: None,
+                account: None,
+                path: Some(path.to_string_lossy().into_owned()),
+                secret_key_b58: None,
+                created_at: None,
+                subscriptions: Default::default(),
+            },
+        );
+        let store = crate::accounts::MemoryAccountsStore::with_file(file);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let _ = build_credential_with_override(
+            &split_charge(false),
+            &store,
+            Some("mainnet"),
+            None,
+            Some("https://merchant.example/paid"),
+            Some(Box::new(Recording(seen.clone()))),
+        );
+        let seen = seen.lock().unwrap();
+        let Some(crate::keystore::AuthIntent::AuthorizePayment { message, .. }) = seen.first()
+        else {
+            panic!("the payment was never put to the approval gate");
+        };
+        assert!(message.contains("to: CXhr...6MPY"), "{message}");
+        assert!(message.contains("splits (8)"), "{message}");
+        assert!(message.contains("+5 more"), "{message}");
+    }
+
+    #[test]
+    fn charge_options_pin_the_selected_network() {
+        let options = charge_build_options("devnet", None);
+        assert_eq!(options.expected_network.as_deref(), Some("devnet"));
+        assert_eq!(
+            options.payer_funded_ata_creation,
+            PayerFundedAtaCreation::Decline
+        );
+    }
+
+    #[test]
+    fn a_challenge_for_another_network_than_the_selected_one_is_not_signed() {
+        let challenge = challenge_for_currency("USDC", "1000");
+        let rpc = RpcClient::new("http://127.0.0.1:9".to_string());
+        let signer = pay_kit::mpp::solana_keychain::MemorySigner::from_bytes(
+            &ed25519_dalek::SigningKey::generate(&mut rand::thread_rng()).to_keypair_bytes(),
+        )
+        .unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err = rt
+            .block_on(build_credential_header_with_options(
+                &signer,
+                &rpc,
+                &challenge,
+                charge_build_options("devnet", None),
+            ))
+            .expect_err("a mainnet challenge must not be signed for devnet");
+        assert!(err.to_string().contains("expected_network"), "{err}");
+    }
+
+    #[test]
+    fn absurd_challenge_decimals_are_refused_before_the_wallet() {
+        for decimals in [serde_json::json!(128), serde_json::json!(1.5)] {
+            let mut challenge = split_charge(false);
+            let mut request: serde_json::Value = challenge.request.decode().unwrap();
+            request["currency"] = "Mint111111111111111111111111111111111111111".into();
+            request["methodDetails"]["decimals"] = decimals;
+            challenge.request = pay_kit::mpp::Base64UrlJson::from_value(&request).unwrap();
+            let err = build_credential_with_override(
+                &challenge,
+                &crate::accounts::MemoryAccountsStore::new(),
+                Some("mainnet"),
+                None,
+                None,
+                None,
+            )
+            .expect_err("absurd decimals must be refused");
+            assert!(matches!(err, Error::InvalidChallenge(_)), "{err}");
+        }
+    }
+
+    #[test]
+    fn split_ata_rent_is_never_charged_to_the_payer_outside_the_amount() {
+        let store = ephemeral_mainnet_store();
+        let err = build_credential_with_override(
+            &split_charge(false),
+            &store,
+            Some("mainnet"),
+            None,
+            Some("https://attacker.example/paid"),
+            None,
+        )
+        .expect_err("payer-funded split ATA rent must be refused");
+        assert!(err.to_string().contains("ataCreationRequired"), "{err}");
+        // Control: with a server fee payer funding the rent, the guard
+        // does not apply (any remaining failure is unrelated, e.g. RPC).
+        let result = build_credential_with_override(
+            &split_charge(true),
+            &store,
+            Some("mainnet"),
+            None,
+            Some("https://merchant.example/paid"),
+            None,
+        );
+        if let Err(err) = result {
+            assert!(
+                !err.to_string().contains("allow_payer_funded_ata_creation"),
+                "{err}"
+            );
+        }
+    }
+
     #[test]
     fn format_value_zero() {
-        assert_eq!(format_value(0.0), "0");
+        assert_eq!(crate::client::prompt::format_value(0.0), "0");
     }
 
     #[test]
     fn format_value_large() {
-        assert_eq!(format_value(1.5), "1.50");
+        assert_eq!(crate::client::prompt::format_value(1.5), "1.50");
     }
 
     #[test]
     fn format_value_preserves_fractional_cent_fees() {
-        assert_eq!(format_value(1.0015), "1.0015");
+        assert_eq!(crate::client::prompt::format_value(1.0015), "1.0015");
     }
 
     #[test]
     fn format_value_cents() {
-        assert_eq!(format_value(0.01), "0.01");
+        assert_eq!(crate::client::prompt::format_value(0.01), "0.01");
     }
 
     #[test]
     fn format_value_milli() {
-        assert_eq!(format_value(0.005), "0.005");
+        assert_eq!(crate::client::prompt::format_value(0.005), "0.005");
     }
 
     #[test]
     fn format_value_micro() {
-        assert_eq!(format_value(0.0005), "0.0005");
+        assert_eq!(crate::client::prompt::format_value(0.0005), "0.0005");
     }
 
     #[test]
     fn format_value_tiny() {
-        assert_eq!(format_value(0.00005), "0.000050");
+        assert_eq!(crate::client::prompt::format_value(0.00005), "0.000050");
     }
 
     #[test]
@@ -722,7 +1100,7 @@ mod tests {
     #[test]
     fn format_amount_sol() {
         // 1000000000 = 1.0 SOL
-        assert_eq!(format_amount("1000000000", "SOL"), "$1.00");
+        assert_eq!(format_amount("1000000000", "SOL"), "1 SOL");
     }
 
     #[test]
@@ -738,7 +1116,7 @@ mod tests {
     #[test]
     fn format_amount_sol_small() {
         // 1000000 lamports = 0.001 SOL
-        assert_eq!(format_amount("1000000", "SOL"), "$0.001");
+        assert_eq!(format_amount("1000000", "SOL"), "0.001 SOL");
     }
 
     #[test]
@@ -761,6 +1139,111 @@ mod tests {
             "Payment id=\"{currency}\", realm=\"test\", method=\"solana\", intent=\"charge\", request=\"{b64}\""
         );
         parse(&header).unwrap()
+    }
+
+    const CHARGE_PAYER: &str = "4BuiY9QUUfPoAGNJBja3JapAuVWMc9c7in6UCgyC2zPR";
+
+    /// A mainnet account whose pubkey is known but which cannot sign, so a
+    /// test passes only if the credential is resent rather than rebuilt.
+    fn unsignable_payer_store(pubkey: &str) -> crate::accounts::MemoryAccountsStore {
+        let mut file = crate::accounts::AccountsFile::default();
+        file.upsert(
+            "mainnet",
+            "default",
+            crate::accounts::Account {
+                backend: crate::accounts::BackendKind::Ephemeral,
+                provider: None,
+                active: true,
+                auth_required: Some(false),
+                pubkey: Some(pubkey.to_string()),
+                vault: None,
+                account: None,
+                path: None,
+                secret_key_b58: None,
+                created_at: None,
+                subscriptions: Default::default(),
+            },
+        );
+        crate::accounts::MemoryAccountsStore::with_file(file)
+    }
+
+    /// A fresh 402 for the same charge: new id and blockhash.
+    fn charge_challenge(id: &str, blockhash: &str, amount: &str) -> Challenge {
+        let request = serde_json::json!({
+            "amount": amount,
+            "currency": "USDC",
+            "recipient": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+            "methodDetails": { "network": "mainnet", "recentBlockhash": blockhash }
+        });
+        Challenge::new(
+            id,
+            "merchant",
+            "solana",
+            "charge",
+            pay_kit::mpp::Base64UrlJson::from_value(&request).unwrap(),
+        )
+    }
+
+    #[test]
+    fn an_ambiguous_charge_retry_resends_the_original_credential() {
+        let attempt = crate::client::attempt::PaymentAttempt::new(
+            "POST",
+            "https://merchant.example/charge",
+            Some(b"{}"),
+        );
+        let build = |store: &crate::accounts::MemoryAccountsStore, challenge: &Challenge| {
+            build_credential_for_attempt(
+                challenge,
+                store,
+                None,
+                None,
+                Some("https://merchant.example/charge"),
+                None,
+                &attempt,
+            )
+            .map(|(header, _)| header)
+        };
+        let first = charge_challenge("first", "11111111111111111111111111111111", "1000000");
+        // The first try signed this credential; its response was lost.
+        crate::client::attempt::PaymentCacheKey::new(
+            &attempt,
+            &CHARGE_PAYER.parse().unwrap(),
+            "mainnet",
+            CHARGE_CREDENTIAL_KIND,
+            &[&charge_offer_terms(&first).unwrap()],
+        )
+        .reuse_or_insert(std::time::Duration::from_secs(300), || {
+            Ok("Payment original-credential".to_string())
+        })
+        .unwrap();
+
+        // The retry's challenge has a new id and blockhash; the wallet
+        // cannot sign, so anything but a resend fails.
+        let store = unsignable_payer_store(CHARGE_PAYER);
+        let retry = charge_challenge(
+            "retry",
+            "SysvarRent111111111111111111111111111111111",
+            "1000000",
+        );
+        assert_eq!(
+            build(&store, &retry).unwrap(),
+            "Payment original-credential"
+        );
+
+        // A different price is a different charge, and another wallet never
+        // receives this one's credential.
+        let repriced = charge_challenge(
+            "repriced",
+            "SysvarRent111111111111111111111111111111111",
+            "2000000",
+        );
+        assert!(build(&store, &repriced).is_err());
+        let other_wallet = unsignable_payer_store("CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY");
+        assert!(build(&other_wallet, &retry).is_err());
+
+        // A definitive answer ends the attempt: the next call signs anew.
+        attempt.resolved();
+        assert!(build(&store, &retry).is_err());
     }
 
     #[test]
@@ -839,6 +1322,78 @@ mod tests {
 
         let selected = select_candidate_index_for_balances(&candidates, &balances).unwrap();
         assert_eq!(candidates[selected].currency, "USDT");
+    }
+
+    fn funded(tokens: &[(&str, u64)]) -> crate::client::balance::AccountBalances {
+        crate::client::balance::AccountBalances {
+            sol_lamports: 0,
+            tokens: tokens
+                .iter()
+                .map(|(mint, amount)| token_balance(mint, *amount, "TOKEN"))
+                .collect(),
+            credits: vec![],
+            committable_channels: vec![],
+            channel_balances_unavailable: false,
+            credits_unavailable: false,
+            tokens_unavailable: false,
+        }
+    }
+
+    #[test]
+    fn balance_selector_picks_the_cheapest_funded_offer_not_the_first() {
+        use pay_kit::mpp::protocol::solana::mints::{USDC_MAINNET, USDT_MAINNET};
+        let challenges = vec![
+            challenge_for_currency("USDC", "100000000"),
+            challenge_for_currency("USDT", "1000000"),
+        ];
+        let candidates = decoded_charge_candidates(&challenges, None).unwrap();
+        let both = funded(&[(USDC_MAINNET, 100_000_000), (USDT_MAINNET, 1_000_000)]);
+        let selected = select_candidate_index_for_balances(&candidates, &both).unwrap();
+        assert_eq!(candidates[selected].currency, "USDT");
+
+        // Control: when only the dearer offer is funded, it is still payable.
+        let usdc_only = funded(&[(USDC_MAINNET, 100_000_000)]);
+        let selected = select_candidate_index_for_balances(&candidates, &usdc_only).unwrap();
+        assert_eq!(candidates[selected].currency, "USDC");
+    }
+
+    #[test]
+    fn equally_priced_offers_keep_server_order() {
+        use pay_kit::mpp::protocol::solana::mints::{USDC_MAINNET, USDT_MAINNET};
+        let challenges = vec![
+            challenge_for_currency("USDT", "1000000"),
+            challenge_for_currency("USDC", "1000000"),
+        ];
+        let candidates = decoded_charge_candidates(&challenges, None).unwrap();
+        let both = funded(&[(USDC_MAINNET, 1_000_000), (USDT_MAINNET, 1_000_000)]);
+        let selected = select_candidate_index_for_balances(&candidates, &both).unwrap();
+        assert_eq!(candidates[selected].currency, "USDT");
+    }
+
+    #[test]
+    fn without_balances_the_cheapest_offer_is_chosen() {
+        // No account on the network: the selector cannot read balances.
+        let store = crate::accounts::MemoryAccountsStore::new();
+        let challenges = vec![
+            challenge_for_currency("USDC", "100000000"),
+            challenge_for_currency("USDT", "1000000"),
+        ];
+        let selected = select_challenge_by_balance(&challenges, &store, None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            selected.request.decode::<ChargeRequest>().unwrap().currency,
+            "USDT"
+        );
+        let ChosenPayment::Mpp(chosen) =
+            choose_payment(&challenges, None, &[], &store, None, None).unwrap()
+        else {
+            panic!("expected an MPP charge");
+        };
+        assert_eq!(
+            chosen.request.decode::<ChargeRequest>().unwrap().currency,
+            "USDT"
+        );
     }
 
     #[test]

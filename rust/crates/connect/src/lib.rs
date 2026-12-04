@@ -22,6 +22,8 @@ use axum::routing::{get, post};
 use serde_json::json;
 
 #[cfg(feature = "mcp")]
+mod capacity;
+#[cfg(feature = "mcp")]
 pub mod cli;
 #[cfg(feature = "mcp")]
 pub mod hosts;
@@ -32,6 +34,8 @@ pub mod oauth;
 #[cfg(feature = "privy")]
 pub mod privy;
 pub mod protocol;
+#[cfg(feature = "mcp")]
+mod resource_context;
 #[cfg(feature = "sell")]
 pub mod sell;
 #[cfg(feature = "mcp")]
@@ -66,6 +70,9 @@ pub struct AppState {
     /// Answers "does this wallet hold anything to pay with" after a sign-in.
     #[cfg(feature = "mcp")]
     wallet_probe: Arc<dyn WalletProbe>,
+    /// What a wallet already spent today, read when it is bound.
+    #[cfg(feature = "mcp")]
+    spend_history: Arc<dyn tenants::SpendHistory>,
     /// `sell_inference` endpoints; `None` until an operator is configured.
     #[cfg(feature = "sell")]
     sell: Option<Arc<sell::Operator>>,
@@ -128,6 +135,30 @@ impl WalletProbe for PayApiProbe {
             }
         }
     }
+}
+
+#[cfg(all(feature = "mcp", feature = "privy"))]
+fn default_spend_history() -> Arc<dyn tenants::SpendHistory> {
+    // The public RPC rate-limits a history scan within a dozen reads.
+    let rpc = pay_core::config::payment_rpc_url().unwrap_or_else(|| {
+        pay_core::client::subscription::default_rpc_url_for_network(
+            pay_core::accounts::MAINNET_NETWORK,
+        )
+    });
+    Arc::new(privy::OnChainSpendHistory::new(rpc))
+}
+
+/// Without Privy no wallet is ever bound, so nothing is read.
+#[cfg(all(feature = "mcp", not(feature = "privy")))]
+fn default_spend_history() -> Arc<dyn tenants::SpendHistory> {
+    struct Unavailable;
+    #[async_trait::async_trait]
+    impl tenants::SpendHistory for Unavailable {
+        async fn spent_today(&self, _wallet: &str) -> Result<u64, String> {
+            Err("no spend history in this build".into())
+        }
+    }
+    Arc::new(Unavailable)
 }
 
 #[cfg(feature = "mcp")]
@@ -209,6 +240,8 @@ impl AppState {
             privy: None,
             #[cfg(feature = "mcp")]
             wallet_probe: Arc::new(PayApiProbe),
+            #[cfg(feature = "mcp")]
+            spend_history: default_spend_history(),
             #[cfg(feature = "sell")]
             sell: None,
         }
@@ -231,6 +264,18 @@ impl AppState {
     #[cfg(feature = "mcp")]
     pub fn wallet_probe(&self) -> &dyn WalletProbe {
         self.wallet_probe.as_ref()
+    }
+
+    /// Read wallets' prior spend differently (tests).
+    #[cfg(feature = "mcp")]
+    pub fn with_spend_history(mut self, history: Arc<dyn tenants::SpendHistory>) -> Self {
+        self.spend_history = history;
+        self
+    }
+
+    #[cfg(feature = "mcp")]
+    pub fn spend_history(&self) -> &dyn tenants::SpendHistory {
+        self.spend_history.as_ref()
     }
 
     /// Offer Privy login on the consent page, with the user's Privy wallet
@@ -334,7 +379,12 @@ pub fn router(state: AppState) -> Router {
             "/.well-known/oauth-protected-resource/mcp",
             get(oauth::protected_resource),
         )
-        .route("/oauth/register", post(oauth::register))
+        .route(
+            "/oauth/register",
+            post(oauth::register).layer(axum::extract::DefaultBodyLimit::max(
+                oauth::MAX_REGISTRATION_BYTES,
+            )),
+        )
         .route("/oauth/authorize", get(oauth::authorize))
         .route("/oauth/token", post(oauth::token))
         .route("/oauth/revoke", post(oauth::revoke))
@@ -368,6 +418,7 @@ pub fn router(state: AppState) -> Router {
             mcp::Auth {
                 cfg,
                 oauth: state.oauth.clone(),
+                pages_url: Some(state.pages_url().to_string()),
             },
             Arc::new(
                 tenants::CloudContext::new(state.tenants.clone())
@@ -383,6 +434,7 @@ pub fn router(state: AppState) -> Router {
             mcp: state.mcp.clone().map(|cfg| mcp::Auth {
                 cfg,
                 oauth: state.oauth.clone(),
+                pages_url: Some(state.pages_url().to_string()),
             }),
         });
         Arc::new(sell::SellState::new(
@@ -430,7 +482,7 @@ pub fn router(state: AppState) -> Router {
 }
 
 /// Who may create a `sell_inference` endpoint: a linked CLI's token, or a
-/// connector bearer. Either way the tenant's wallet is the default payee.
+/// connector bearer, of a tenant with a wallet, its default payee.
 #[cfg(feature = "sell")]
 struct Creators {
     cli: Arc<cli::Store>,
@@ -440,17 +492,22 @@ struct Creators {
 
 #[cfg(feature = "sell")]
 impl sell::routes::CreatorAuth for Creators {
-    fn authenticate(&self, bearer: &str) -> Option<sell::routes::Creator> {
+    fn authenticate(
+        &self,
+        bearer: &str,
+    ) -> Result<sell::routes::Creator, sell::routes::CreatorError> {
         let subject = self
             .cli
             .authenticate(bearer)
-            .or_else(|| self.mcp.as_ref()?.authenticate(bearer).map(|t| t.id))?;
+            .or_else(|| self.mcp.as_ref()?.authenticate(bearer).map(|t| t.id))
+            .ok_or(sell::routes::CreatorError::Unauthenticated)?;
         let wallet = self
             .tenants
             .get(&subject)
-            .filter(|t| !t.pubkey.is_empty())
-            .map(|t| t.pubkey.clone());
-        Some(sell::routes::Creator { subject, wallet })
+            .map(|t| t.pubkey.clone())
+            .filter(|pubkey| !pubkey.is_empty())
+            .ok_or(sell::routes::CreatorError::NoWallet)?;
+        Ok(sell::routes::Creator { subject, wallet })
     }
 }
 

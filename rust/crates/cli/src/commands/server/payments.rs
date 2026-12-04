@@ -623,10 +623,19 @@ pub(crate) fn build_charge_mpps(
     network_slug: &str,
     rpc_url: &str,
     challenge_binding_secret: &str,
+    realm: &str,
+    store: Arc<dyn pay_kit::mpp::store::Store>,
     fee_payer: bool,
     fee_payer_signer: Option<Arc<dyn TransactionSigner>>,
     blockhash_cache: &pay_kit::mpp::blockhash::BlockhashCache,
+    charge_routes_enabled: bool,
 ) -> pay_core::Result<Vec<Mpp>> {
+    // Session-only V2 deployments do not need a charge payee signer.
+    let channel_charge = if charge_routes_enabled {
+        pay_core::mpp_channel_profile::server_charge_config(fee_payer_signer.clone())?
+    } else {
+        None
+    };
     currency_configs
         .iter()
         .map(|(_, mpp_currency, decimals)| {
@@ -637,8 +646,11 @@ pub(crate) fn build_charge_mpps(
                 network: network_slug.to_string(),
                 rpc_url: Some(rpc_url.to_string()),
                 challenge_binding_secret: Some(challenge_binding_secret.to_string()),
+                realm: Some(realm.to_string()),
+                store: Some(store.clone()),
                 fee_payer,
                 fee_payer_signer: fee_payer_signer.clone(),
+                channel_charge: channel_charge.clone(),
                 html: true,
                 ..Default::default()
             })
@@ -695,6 +707,7 @@ pub(crate) fn build_sandbox_upto_backend(
         resource: resource.to_string(),
         description: None,
         max_timeout_seconds: 300,
+        max_channel_lifetime: pay_kit::x402::upto::MaxChannelLifetime::ONE_HOUR,
         program_id: None,
         withdraw_delay: 0,
         fee_payer_signer,

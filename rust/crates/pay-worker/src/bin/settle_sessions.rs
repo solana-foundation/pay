@@ -14,14 +14,17 @@ use axum::Router;
 use axum::routing::get;
 use futures::{StreamExt, stream};
 use pay_api_core::rpc::RpcClient;
+use pay_kit::core::payment_channel::payer_refund::DistributeClearance;
 use pay_kit::core::payment_channels;
 use pay_kit::core::settlement::worker::{RpcBroadcaster, SettlementConfig, spawn};
 use pay_kit::core::store::{
-    ChannelState, ChannelStore, DEFAULT_FINALIZED_CHANNEL_RETENTION, RedisChannelStore, StoreError,
+    ChannelState, ChannelStore, DEFAULT_FINALIZED_CHANNEL_RETENTION, ObservationOutcome,
+    ObservedLifecycle, OnchainObservation, RedisChannelStore, StoreError,
 };
 use pay_kit::core::tx_pipeline::{TxPipeline, TxPipelineConfig, TxPipelineError};
 use pay_kit::mpp::server::session::{
-    SessionConfig, SessionConfigSnapshot, SessionServer, channel_binding, session_open_is_terminal,
+    SealParams, SessionConfig, SessionConfigSnapshot, SessionServer, channel_binding,
+    session_open_is_terminal,
 };
 use pay_kit::mpp::solana_keychain::TransactionSigner;
 use pay_worker::channel::{self, STATUS_CLOSING, STATUS_DISTRIBUTED, STATUS_OPEN, STATUS_SEALED};
@@ -34,10 +37,10 @@ use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 const DEFAULT_REDIS_PREFIX: &str = "pay:session:v1:";
-const DEFAULT_BATCH_REDIS_PREFIX: &str = "pay:batch:v1:";
+const BATCH_REDIS_PREFIX_BASE: &str = "pay:batch:v1:";
 const SESSION_SETTLEMENT_LOCK_KEY: &str = "pay:jobs:settle-sessions:lock";
 const BATCH_SETTLEMENT_LOCK_KEY: &str = "pay:jobs:settle-batch:lock";
 const DEFAULT_RECONCILIATION_INTERVAL_SECONDS: u64 = 10;
@@ -62,6 +65,7 @@ impl LeaseHeartbeat {
         channel_id: String,
         owner: String,
         ttl: Duration,
+        binding: CloseBinding,
     ) -> (Self, CancellationToken) {
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
@@ -75,6 +79,7 @@ impl LeaseHeartbeat {
                     _ = interval.tick() => {
                         if let Err(error) = claim_due_close(
                             &store, &channel_id, unix_now_millis(), unix_now() as u64, &owner, ttl,
+                            Some(&binding),
                         ).await {
                             task_lost.cancel();
                             warn!(%channel_id, %error, "bound close ownership lost; stopping renewal");
@@ -518,7 +523,7 @@ impl SettlementRuntime {
                 .or_else(|| session_redis_url.clone())
                 .ok_or_else(|| JobError::Config("batch Redis URL is missing".into()))?;
             let redis_prefix = optional_env("PAY_X402_REDIS_PREFIX")
-                .unwrap_or_else(|| DEFAULT_BATCH_REDIS_PREFIX.to_string());
+                .unwrap_or_else(|| default_batch_redis_prefix(&network));
             let store = RedisChannelStore::connect_with_finalized_retention(
                 &redis_url,
                 redis_prefix,
@@ -584,7 +589,43 @@ impl SettlementRuntime {
 }
 
 fn binding_error(error: impl std::fmt::Display) -> JobError {
-    JobError::Config(format!("deployment session binding: {error}"))
+    JobError::Config(format!("session binding: {error}"))
+}
+
+/// Pin recovery's complete immutable binding through every atomic lease renewal.
+/// Deletion or replacement must never downgrade a close to the unbound V1 path.
+#[derive(Clone)]
+struct CloseBinding {
+    policy: serde_json::Value,
+    snapshot: SessionConfigSnapshot,
+}
+
+impl CloseBinding {
+    fn new(state: &ChannelState, config: &SessionConfig) -> Result<Self, JobError> {
+        let policy = channel_binding(state)
+            .map_err(binding_error)?
+            .ok_or_else(|| binding_error("missing session binding"))?;
+        let operator = config.operator.parse().map_err(binding_error)?;
+        validate_session_binding(&policy, config, &config.network, &operator)?;
+        let binding = Self {
+            policy,
+            snapshot: SessionConfigSnapshot::capture(config),
+        };
+        binding.require(state)?;
+        Ok(binding)
+    }
+
+    fn require(&self, state: &ChannelState) -> Result<(), JobError> {
+        if channel_binding(state).map_err(binding_error)?.as_ref() != Some(&self.policy)
+            || SessionConfigSnapshot::from_channel(state)
+                .map_err(binding_error)?
+                .as_ref()
+                != Some(&self.snapshot)
+        {
+            return Err(binding_error("session binding changed during close"));
+        }
+        Ok(())
+    }
 }
 
 async fn restore_bound_session(
@@ -592,23 +633,16 @@ async fn restore_bound_session(
     session: &ChannelRuntime,
     mut state: ChannelState,
 ) -> Result<(ChannelState, Option<SessionConfig>), JobError> {
-    let Some(value) = channel_binding(&state).map_err(binding_error)? else {
+    let Some((value, config)) = restore_session_config(
+        &state,
+        &runtime.rpc_url,
+        Some(runtime.signer.clone()),
+        &runtime.network,
+        &runtime.operator,
+    )?
+    else {
         return Ok((state, None));
     };
-    let binding = pay_types::deployment_policy::DeploymentSessionBinding::from_value(value.clone())
-        .map_err(binding_error)?;
-    let snapshot = SessionConfigSnapshot::from_channel(&state)
-        .map_err(binding_error)?
-        .ok_or_else(|| binding_error("missing configuration snapshot"))?;
-    let mut config = SessionConfig {
-        rpc_url: Some(runtime.rpc_url.clone()),
-        fee_payer_signer: snapshot
-            .requires_fee_payer()
-            .then(|| runtime.signer.clone()),
-        ..SessionConfig::default()
-    };
-    snapshot.apply_to(&mut config).map_err(binding_error)?;
-    validate_bound_config(&binding, &config, &runtime.network, &runtime.operator)?;
     let server = SessionServer::new(config.clone(), Arc::new(session.store.clone()))
         .with_channel_binding(value);
     if resume_scanned_pending_open(&state, runtime.dry_run, |id| {
@@ -634,6 +668,60 @@ async fn restore_bound_session(
         .require_channel_binding(&state)
         .map_err(binding_error)?;
     Ok((state, Some(config)))
+}
+
+fn restore_session_config(
+    state: &ChannelState,
+    rpc_url: &str,
+    signer: Option<Arc<dyn TransactionSigner>>,
+    network: &str,
+    operator: &Pubkey,
+) -> Result<Option<(serde_json::Value, SessionConfig)>, JobError> {
+    let Some(policy) = channel_binding(state).map_err(binding_error)? else {
+        return Ok(None);
+    };
+    let snapshot = SessionConfigSnapshot::from_channel(state)
+        .map_err(binding_error)?
+        .ok_or_else(|| binding_error("missing configuration snapshot"))?;
+    let mut config = SessionConfig {
+        rpc_url: Some(rpc_url.into()),
+        fee_payer_signer: if snapshot.requires_fee_payer() {
+            signer
+        } else {
+            None
+        },
+        ..SessionConfig::default()
+    };
+    snapshot.apply_to(&mut config).map_err(binding_error)?;
+    validate_session_binding(&policy, &config, network, operator)?;
+    Ok(Some((policy, config)))
+}
+
+/// Ordinary V2 sessions carry a snapshot with a null host policy. That is a
+/// binding, not an unbound V1 channel, and must retain its original profile.
+fn validate_session_binding(
+    policy: &serde_json::Value,
+    config: &SessionConfig,
+    network: &str,
+    operator: &Pubkey,
+) -> Result<(), JobError> {
+    if policy.is_null() {
+        let deployment = channel::session_deployment(config)?;
+        if deployment.version != 2
+            || config.network != network
+            || config.operator != operator.to_string()
+        {
+            return Err(binding_error(
+                "ordinary snapshot differs from V2 deployment or worker identity",
+            ));
+        }
+        Ok(())
+    } else {
+        let binding =
+            pay_types::deployment_policy::DeploymentSessionBinding::from_value(policy.clone())
+                .map_err(binding_error)?;
+        validate_bound_config(&binding, config, network, operator)
+    }
 }
 
 /// Recovery is driven by durable enumeration, not by another opening request.
@@ -670,6 +758,7 @@ fn validate_bound_config(
     network: &str,
     operator: &Pubkey,
 ) -> Result<(), JobError> {
+    channel::session_deployment(config)?;
     let payout = binding
         .effective_payout(&config.operator)
         .map_err(binding_error)?;
@@ -705,6 +794,39 @@ fn bound_preimage(
         })
         .collect::<Vec<_>>();
     channel::distribution_preimage_from_snapshot(&recipients, &onchain.channel.distribution_hash)
+}
+
+/// One distribution builder for all bound closes, including zero-value cleanup.
+fn bound_distribution_instruction(
+    config: &SessionConfig,
+    onchain: &channel::DecodedChannel,
+    treasury_owner: &Pubkey,
+    token_program: &Pubkey,
+    clearance: &DistributeClearance,
+) -> Result<solana_instruction::Instruction, JobError> {
+    let deployment = channel::session_deployment(config)?;
+    if onchain.channel.version != deployment.version {
+        return Err(binding_error("channel ABI differs from snapshot"));
+    }
+    bound_preimage(config, onchain)?;
+    SealParams {
+        channel_id: onchain.address,
+        authorized_signer: None,
+        payer: Some(onchain.payer()),
+        rent_payer: Some(onchain.rent_payer()),
+        mint: Some(onchain.mint()),
+        program_id: deployment.program_id,
+        channel_version: config.channel_version,
+        channel_hooks: config.channel_hooks.clone(),
+        settled: onchain.channel.settlement.settled,
+        voucher_signature: None,
+        voucher_expires_at: None,
+        recipient: onchain.payee(),
+        splits: config.splits.clone(),
+        distribution_hash: onchain.channel.distribution_hash,
+    }
+    .distribute_instruction(treasury_owner, token_program, clearance)
+    .map_err(binding_error)
 }
 
 fn verify_bound_channel(
@@ -788,6 +910,7 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
     let mut finalized = 0_usize;
     let mut inventory = LifecycleInventory::default();
     let mut bound_configs = HashMap::new();
+    let mut close_bindings = HashMap::new();
     let mut bound_close_heartbeats = Vec::new();
     let mut bound_close_ownership = HashMap::new();
     for scanned_state in channels {
@@ -807,6 +930,10 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
             };
         if let Some(config) = bound_config.as_ref() {
             bound_configs.insert(scanned_state.channel_id.clone(), config.clone());
+            close_bindings.insert(
+                scanned_state.channel_id.clone(),
+                CloseBinding::new(&scanned_state, config)?,
+            );
         }
         let now = unix_now();
         let now_ms = unix_now_millis();
@@ -832,6 +959,7 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
                 now as u64,
                 &lock.owner,
                 Duration::from_secs(runtime.lock_ttl),
+                close_bindings.get(&scanned_state.channel_id),
             ) {
                 Ok(state) => state,
                 Err(error) => {
@@ -849,6 +977,7 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
                 now as u64,
                 &lock.owner,
                 Duration::from_secs(runtime.lock_ttl),
+                close_bindings.get(&scanned_state.channel_id),
             )
             .await
             {
@@ -874,24 +1003,15 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
                 state.channel_id.clone(),
                 lock.owner.clone(),
                 Duration::from_secs(runtime.lock_ttl),
+                close_bindings
+                    .get(&state.channel_id)
+                    .expect("bound close binding")
+                    .clone(),
             );
             bound_close_heartbeats.push(heartbeat);
             bound_close_ownership.insert(state.channel_id.clone(), lost);
         }
         let resource_state = state.clone();
-        let cleanup_ready =
-            match ensure_resource_cleanup(runtime, &session.store, &state, false).await {
-                Ok(ready) => ready,
-                Err(error) => {
-                    failures += 1;
-                    warn!(
-                        channel_id = %state.channel_id,
-                        %error,
-                        "failed to garbage-collect channel-funded resources; will retry"
-                    );
-                    false
-                }
-            };
 
         match reconcile_channel(
             &runtime.rpc,
@@ -925,8 +1045,37 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
                     );
                 }
                 inventory.record(result.snapshot);
+                // Leased resources outlive a close intent: only a terminal
+                // channel, or one proven absent, releases them.
+                let cleanup_ready = if result.store_disposition == StoreDisposition::Delete
+                    || resource_cleanup_terminal(&resource_state, result.onchain_status)
+                {
+                    match ensure_resource_cleanup(runtime, &session.store, &resource_state).await {
+                        Ok(ready) => ready,
+                        Err(error) => {
+                            failures += 1;
+                            warn!(
+                                channel_id = %result.channel_id,
+                                %error,
+                                "failed to garbage-collect channel-funded resources; will retry"
+                            );
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
                 match result.store_disposition {
                     StoreDisposition::Keep => {}
+                    StoreDisposition::Seal => {
+                        if !runtime.dry_run
+                            && let Err(error) =
+                                retain_sealed_record(&session.store, &result.channel_id).await
+                        {
+                            failures += 1;
+                            warn!(channel_id = %result.channel_id, %error, "failed to retain sealed bound record");
+                        }
+                    }
                     StoreDisposition::Expire { newly_finalized } => {
                         finalized += usize::from(newly_finalized);
                         if !runtime.dry_run
@@ -943,42 +1092,20 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
                     }
                     StoreDisposition::Delete => {
                         finalized += 1;
-                        let cleanup_ready = if resource_cleanup_required(
-                            &resource_state,
-                            unix_now_millis(),
-                        ) {
-                            cleanup_ready
-                        } else {
-                            match ensure_resource_cleanup(
-                                runtime,
-                                &session.store,
-                                &resource_state,
-                                true,
-                            )
-                            .await
-                            {
-                                Ok(ready) => ready,
-                                Err(error) => {
-                                    failures += 1;
-                                    warn!(
-                                        channel_id = %result.channel_id,
-                                        %error,
-                                        "failed to garbage-collect resources for absent channel; will retry"
-                                    );
-                                    false
-                                }
-                            }
-                        };
                         if runtime.dry_run {
                             info!(
                                 channel_id = %result.channel_id,
                                 "would delete Redis session for absent on-chain channel"
                             );
                         } else if cleanup_ready {
-                            match session.store.delete_channel(&result.channel_id).await {
-                                Ok(()) => info!(
+                            match delete_fenced_channel(&session.store, &result.channel_id).await {
+                                Ok(FencedDelete::Deleted) => info!(
                                     channel_id = %result.channel_id,
                                     "deleted Redis session for absent on-chain channel"
+                                ),
+                                Ok(FencedDelete::InFlight) => info!(
+                                    channel_id = %result.channel_id,
+                                    "retaining Redis session while new work is in flight"
                                 ),
                                 Err(error) => {
                                     failures += 1;
@@ -1053,8 +1180,11 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
         .filter(|candidate| candidate.kind == CandidateKind::IdleClose)
         .count();
     let watermark_planned = planned.saturating_sub(idle_close_planned);
+    // A V1 cluster must not be held to V0's size: a V2 close with hooks and
+    // splits does not fit 1232 bytes.
+    let accepted_versions = accepted_tx_versions(&runtime.rpc_url).await;
     let handle = spawn(
-        SettlementConfig::new(runtime.operator, Arc::clone(&runtime.signer)),
+        settlement_config(runtime, pay_kit::core::tx::highest(&accepted_versions)),
         Arc::new(RpcBroadcaster::new(runtime.rpc_url.clone())),
     );
     let mut submissions = JoinSet::new();
@@ -1078,6 +1208,7 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
                     unix_now() as u64,
                     &lock.owner,
                     Duration::from_secs(runtime.lock_ttl),
+                    close_bindings.get(&candidate.channel_id),
                 )
                 .await
                 .map_err(|_| TxPipelineError::SubmissionGuardRejected)
@@ -1118,6 +1249,7 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
                     unix_now() as u64,
                     &lock.owner,
                     Duration::from_secs(runtime.lock_ttl),
+                    close_bindings.get(&candidate.channel_id),
                 )
                 .await
                 .map_err(|_| TxPipelineError::SubmissionGuardRejected)?;
@@ -1153,6 +1285,7 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
                     unix_now() as u64,
                     &lock.owner,
                     Duration::from_secs(runtime.lock_ttl),
+                    close_bindings.get(&candidate.channel_id),
                 )
                 .await
                 .map_err(|_| TxPipelineError::SubmissionGuardRejected)?;
@@ -1169,8 +1302,8 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
                     .latest_blockhash()
                     .await
                     .map_err(|e| e.to_string())?;
-                let mut transaction = pay_kit::core::tx::build_unsigned(
-                    pay_kit::core::tx::TxVersion::V0,
+                let mut transaction = pay_kit::core::tx::build_unsigned_fitting(
+                    &accepted_versions,
                     &runtime.operator,
                     &candidate.instructions,
                     blockhash,
@@ -1203,6 +1336,17 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
                 )
             });
             continue;
+        }
+        if candidate.kind == CandidateKind::IdleClose
+            && channel::defer_oversized_distribution(
+                &mut candidate.instructions,
+                &runtime.operator,
+                pay_kit::core::tx::highest(&accepted_versions),
+            )
+        {
+            // Without its distribution this is no longer the terminal step.
+            info!(channel_id = %candidate.channel_id, "close submitted alone; distribution follows on the next pass");
+            candidate.kind = CandidateKind::Watermark;
         }
         let handle = handle.clone();
         submissions.spawn(async move {
@@ -1261,6 +1405,27 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
             continue;
         }
         transactions += 1;
+        // A close is persisted as terminal only once it can no longer be
+        // rolled back; otherwise the next pass finishes it from a finalized read.
+        let finalized = !submitted
+            .iter()
+            .any(|(_, kind, ..)| *kind == CandidateKind::IdleClose)
+            || match runtime
+                .rpc
+                .confirm_signature_at(
+                    &runtime.rpc_url,
+                    signature,
+                    runtime.confirm_timeout,
+                    pay_api_core::rpc::Commitment::Finalized,
+                )
+                .await
+            {
+                Ok(()) => true,
+                Err(error) => {
+                    warn!(%signature, %error, "close confirmed but not finalized; finishing it on a later pass");
+                    false
+                }
+            };
 
         for (channel_id, kind, before, after) in submitted {
             inventory.replace(*before, *after);
@@ -1276,23 +1441,11 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
                 channel_id,
                 !after.rent_unclaimed,
             );
-            if *kind != CandidateKind::IdleClose {
+            if *kind != CandidateKind::IdleClose || !finalized {
                 continue;
             }
             if bound_configs.contains_key(channel_id) {
-                match session
-                    .store
-                    .update_channel(
-                        channel_id,
-                        Box::new(|current| {
-                            let mut state = current
-                                .ok_or_else(|| StoreError::Internal("Channel not found".into()))?;
-                            state.sealed = true;
-                            Ok(state)
-                        }),
-                    )
-                    .await
-                {
+                match retain_sealed_record(&session.store, channel_id).await {
                     Ok(_) => idle_closed += 1,
                     Err(error) => {
                         failures += 1;
@@ -1430,6 +1583,12 @@ async fn run_batch(runtime: &SettlementRuntime) -> Result<SettleSessionsMetrics,
             warn!(channel_id = %state.channel_id, "bound or malformed session in batch namespace; refusing static batch settlement");
             continue;
         }
+        if let Err(error) = state.check_binding(&batch_worker_binding()) {
+            metrics.failures += 1;
+            metrics.skipped += 1;
+            warn!(channel_id = %state.channel_id, %error, "batch record belongs to another deployment; keeping it untouched");
+            continue;
+        }
         if !batch_reconciliation_due(
             &state,
             now,
@@ -1457,9 +1616,9 @@ async fn run_batch(runtime: &SettlementRuntime) -> Result<SettleSessionsMetrics,
                         .map_err(|_| JobError::InvalidAddress(state.channel_id.clone()))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let channels =
-                channel::fetch_channels(&runtime.rpc, &runtime.rpc_url, &addresses).await?;
-            Ok::<_, JobError>(states.into_iter().zip(channels).collect::<Vec<_>>())
+            let (slot, channels) =
+                channel::fetch_channels_each_at(&runtime.rpc, &runtime.rpc_url, &addresses).await?;
+            Ok::<_, JobError>((slot, states.into_iter().zip(channels).collect::<Vec<_>>()))
         }
         .await;
         (count, fetched)
@@ -1470,9 +1629,23 @@ async fn run_batch(runtime: &SettlementRuntime) -> Result<SettleSessionsMetrics,
     .collect::<Vec<_>>()
     .await;
     let mut fetched_channels = Vec::with_capacity(metrics.channels_scanned);
+    // The slot each channel was read at, fencing its recorded observation.
+    let mut read_slots = HashMap::new();
     for (batch_size, fetched_batch) in fetched_batches {
         match fetched_batch {
-            Ok(channels) => fetched_channels.extend(channels),
+            Ok((slot, channels)) => {
+                for (state, fetched) in channels {
+                    read_slots.insert(state.channel_id.clone(), slot);
+                    match fetched {
+                        Ok(onchain) => fetched_channels.push((state, onchain)),
+                        Err(error) => {
+                            metrics.failures += 1;
+                            metrics.skipped += 1;
+                            warn!(channel_id = %state.channel_id, %error, "batch channel account is not this worker's; keeping record");
+                        }
+                    }
+                }
+            }
             Err(error) => {
                 metrics.failures += batch_size;
                 metrics.skipped += batch_size;
@@ -1504,7 +1677,29 @@ async fn run_batch(runtime: &SettlementRuntime) -> Result<SettleSessionsMetrics,
         }
     }
 
-    let reconciliations = stream::iter(fetched_channels.into_iter().map(|(state, onchain)| {
+    // A payer close is recorded and its amount chosen atomically before any
+    // terminal transaction is planned from the record.
+    let mut reconcilable = Vec::with_capacity(fetched_channels.len());
+    for (state, onchain) in fetched_channels {
+        let state = match onchain.as_ref() {
+            Some(onchain) if onchain.channel.status == STATUS_CLOSING => {
+                let channel_id = state.channel_id.clone();
+                match fence_batch_close(&batch.store, state, onchain, now, runtime.dry_run).await {
+                    Ok(state) => state,
+                    Err(error) => {
+                        metrics.failures += 1;
+                        metrics.skipped += 1;
+                        warn!(%channel_id, %error, "failed to record batch channel close");
+                        continue;
+                    }
+                }
+            }
+            _ => state,
+        };
+        reconcilable.push((state, onchain));
+    }
+
+    let reconciliations = stream::iter(reconcilable.into_iter().map(|(state, onchain)| {
         reconcile_batch_channel(
             &runtime.rpc,
             &runtime.rpc_url,
@@ -1524,17 +1719,25 @@ async fn run_batch(runtime: &SettlementRuntime) -> Result<SettleSessionsMetrics,
     for reconciliation in reconciliations {
         match reconciliation {
             Ok(result) => {
-                if let Some(settled_on_chain) = result.observed_settled_on_chain
-                    && let Err(error) = update_batch_settled_watermark(
+                if let Some(observed) = result.observed {
+                    match update_batch_settled_watermark(
                         &batch.store,
                         &result.channel_id,
-                        settled_on_chain,
+                        observed,
+                        read_slots.get(&result.channel_id).copied(),
                         now.max(0) as u64,
                     )
                     .await
-                {
-                    metrics.failures += 1;
-                    warn!(channel_id = %result.channel_id, %error, "failed to persist observed batch settlement watermark");
+                    {
+                        Ok(ObservationOutcome::Fresh) => {}
+                        Ok(ObservationOutcome::Behind { recorded }) => {
+                            debug!(channel_id = %result.channel_id, recorded, "batch channel read lagged the recorded slot; snapshot not renewed");
+                        }
+                        Err(error) => {
+                            metrics.failures += 1;
+                            warn!(channel_id = %result.channel_id, %error, "failed to persist observed batch settlement watermark");
+                        }
+                    }
                 }
                 if let Some(settled) = result.stablecoin_settled_base_units {
                     telemetry::record_channel_settled("x402/batch", &result.channel_id, settled);
@@ -1559,12 +1762,17 @@ async fn run_batch(runtime: &SettlementRuntime) -> Result<SettleSessionsMetrics,
                 } else {
                     metrics.skipped += 1;
                 }
-                if result.delete_absent
-                    && !runtime.dry_run
-                    && let Err(error) = batch.store.delete_channel(&result.channel_id).await
-                {
-                    metrics.failures += 1;
-                    warn!(channel_id = %result.channel_id, %error, "failed to delete absent batch channel");
+                if result.delete_absent && !runtime.dry_run {
+                    match delete_fenced_channel(&batch.store, &result.channel_id).await {
+                        Ok(FencedDelete::Deleted) => {}
+                        Ok(FencedDelete::InFlight) => {
+                            info!(channel_id = %result.channel_id, "retaining absent batch channel while new work is in flight");
+                        }
+                        Err(error) => {
+                            metrics.failures += 1;
+                            warn!(channel_id = %result.channel_id, %error, "failed to delete absent batch channel");
+                        }
+                    }
                 }
             }
             Err(error) => {
@@ -1612,33 +1820,22 @@ async fn run_batch(runtime: &SettlementRuntime) -> Result<SettleSessionsMetrics,
     let pipeline = TxPipeline::new(runtime.rpc_url.clone(), TxPipelineConfig::default());
     // Version 1 when the cluster gate is active: 18 voucher settlements per
     // flush transaction instead of 4.
-    let tx_version = {
-        let rpc_url = runtime.rpc_url.clone();
-        tokio::task::spawn_blocking(move || {
-            pay_kit::core::tx::highest(
-                &pay_kit::core::tx::TxV1Mode::Auto
-                    .resolve(&pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient::new(rpc_url)),
-            )
-        })
-        .await
-        .unwrap_or(pay_kit::core::tx::TxVersion::V0)
-    };
-    let mut settlement_config =
-        SettlementConfig::new(runtime.operator, Arc::clone(&runtime.signer))
-            .with_tx_version(tx_version);
-    if tx_version == pay_kit::core::tx::TxVersion::V1 {
-        // Fifteen distribution settlements can introduce 67 distinct static
-        // accounts. Keep V1 enabled, but cap this heterogeneous workload below
-        // its 64-account ceiling until pay-kit packs against compiled messages.
-        settlement_config.max_voucher_settlements_per_tx =
-            settlement_config.max_voucher_settlements_per_tx.min(14);
-    }
+    let tx_version = pay_kit::core::tx::highest(&accepted_tx_versions(&runtime.rpc_url).await);
+    let settlement_config = settlement_config(runtime, tx_version);
     let handle = spawn(
         settlement_config,
         Arc::new(RpcBroadcaster::with_pipeline(pipeline.clone())),
     );
     let mut submissions = JoinSet::new();
-    for candidate in candidates {
+    for mut candidate in candidates {
+        if channel::defer_oversized_distribution(
+            &mut candidate.instructions,
+            &runtime.operator,
+            tx_version,
+        ) {
+            info!(channel_id = %candidate.channel_id, "batch close or claim submitted alone; distribution follows on the next pass");
+            candidate.store_action = BatchStoreAction::Keep;
+        }
         let handle = handle.clone();
         submissions.spawn(async move {
             let result = handle
@@ -1713,10 +1910,18 @@ async fn run_batch(runtime: &SettlementRuntime) -> Result<SettleSessionsMetrics,
                 &candidate.channel_id,
                 candidate.after.unsealed,
             );
+            // A confirmed settlement proves the watermark, and a sealing
+            // one the terminal state; neither is a read of an open channel,
+            // so an unsealed one never renews the snapshot.
             if let Err(error) = update_batch_settled_watermark(
                 &batch.store,
                 &candidate.channel_id,
-                candidate.settled_on_chain,
+                ChainObservation {
+                    settled: candidate.settled_on_chain,
+                    lifecycle: (!candidate.after.unsealed)
+                        .then_some(ObservedLifecycle::Terminal { started_at: None }),
+                },
+                None,
                 unix_now().max(0) as u64,
             )
             .await
@@ -1724,7 +1929,26 @@ async fn run_batch(runtime: &SettlementRuntime) -> Result<SettleSessionsMetrics,
                 metrics.failures += 1;
                 warn!(channel_id = %candidate.channel_id, %error, "failed to persist confirmed batch settlement watermark");
             }
-            match candidate.store_action {
+            let store_action = match candidate.store_action {
+                BatchStoreAction::Keep => BatchStoreAction::Keep,
+                terminal => match runtime
+                    .rpc
+                    .confirm_signature_at(
+                        &runtime.rpc_url,
+                        &signature,
+                        runtime.confirm_timeout,
+                        pay_api_core::rpc::Commitment::Finalized,
+                    )
+                    .await
+                {
+                    Ok(()) => terminal,
+                    Err(error) => {
+                        warn!(channel_id = %candidate.channel_id, %signature, %error, "batch lifecycle confirmed but not finalized; finishing it on a later pass");
+                        BatchStoreAction::Keep
+                    }
+                },
+            };
+            match store_action {
                 BatchStoreAction::Keep => {}
                 BatchStoreAction::MarkFinalized => {
                     if let Err(error) = batch.store.mark_finalized(&candidate.channel_id).await {
@@ -1733,11 +1957,27 @@ async fn run_batch(runtime: &SettlementRuntime) -> Result<SettleSessionsMetrics,
                     }
                 }
                 BatchStoreAction::Delete => {
-                    if let Err(error) = batch.store.delete_channel(&candidate.channel_id).await {
-                        metrics.failures += 1;
-                        warn!(channel_id = %candidate.channel_id, %error, "failed to delete reclaimed batch channel");
+                    match delete_fenced_channel(&batch.store, &candidate.channel_id).await {
+                        Ok(FencedDelete::Deleted) => {}
+                        Ok(FencedDelete::InFlight) => {
+                            info!(channel_id = %candidate.channel_id, "retaining reclaimed batch channel while new work is in flight");
+                        }
+                        Err(error) => {
+                            metrics.failures += 1;
+                            warn!(channel_id = %candidate.channel_id, %error, "failed to delete reclaimed batch channel");
+                        }
                     }
                 }
+            }
+            if candidate.forfeited_accepted > 0 {
+                error!(
+                    scheme = "x402/batch",
+                    channel_id = %candidate.channel_id,
+                    %signature,
+                    settled = candidate.settled_on_chain,
+                    forfeited = candidate.forfeited_accepted,
+                    "batch channel sealed below its accepted cumulative was distributed; the accepted delta above settled is forfeited"
+                );
             }
             info!(
                 scheme = "x402/batch",
@@ -1765,6 +2005,85 @@ async fn run_batch(runtime: &SettlementRuntime) -> Result<SettleSessionsMetrics,
     metrics.duration_seconds = started_at.elapsed().as_secs_f64();
     lock.release().await;
     Ok(metrics)
+}
+
+/// Transaction versions the cluster accepts (`enable_tx_v1` probed once).
+async fn accepted_tx_versions(rpc_url: &str) -> Vec<pay_kit::core::tx::TxVersion> {
+    let rpc_url = rpc_url.to_owned();
+    tokio::task::spawn_blocking(move || {
+        pay_kit::core::tx::TxV1Mode::Auto
+            .resolve(&pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient::new(rpc_url))
+    })
+    .await
+    .unwrap_or_else(|_| vec![pay_kit::core::tx::TxVersion::V0])
+}
+
+fn settlement_config(
+    runtime: &SettlementRuntime,
+    tx_version: pay_kit::core::tx::TxVersion,
+) -> SettlementConfig {
+    let mut config = SettlementConfig::new(runtime.operator, Arc::clone(&runtime.signer))
+        .with_tx_version(tx_version);
+    if tx_version == pay_kit::core::tx::TxVersion::V1 {
+        // Fifteen distribution settlements can introduce 67 distinct static
+        // accounts. Keep V1 enabled, but cap this heterogeneous workload below
+        // its 64-account ceiling until pay-kit packs against compiled messages.
+        config.max_voucher_settlements_per_tx = config.max_voucher_settlements_per_tx.min(14);
+    }
+    config
+}
+
+/// Outcome of [`delete_fenced_channel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FencedDelete {
+    Deleted,
+    /// A reservation or setup admitted after the caller's snapshot is still
+    /// in flight, or the record changed under the delete; it is kept for a
+    /// later pass.
+    InFlight,
+}
+
+/// Delete the record of a channel whose account is gone, without trusting
+/// the snapshot that proved it: the kit's [`ChannelStore::delete_channel_if`]
+/// rechecks, against the record it actually removes, that no reservation or
+/// setup is in flight. A request admitted after the snapshot either keeps its
+/// record or, once the record is gone, is refused as an unknown channel.
+async fn delete_fenced_channel(
+    store: &impl ChannelStore,
+    channel_id: &str,
+) -> Result<FencedDelete, StoreError> {
+    if store
+        .delete_channel_if(
+            channel_id,
+            Box::new(|state| !state.has_in_flight_authorization()),
+        )
+        .await?
+    {
+        return Ok(FencedDelete::Deleted);
+    }
+    // Refused, changed concurrently, or already gone.
+    Ok(match store.get_channel(channel_id).await? {
+        None => FencedDelete::Deleted,
+        Some(_) => FencedDelete::InFlight,
+    })
+}
+
+async fn retain_sealed_record(
+    store: &impl ChannelStore,
+    channel_id: &str,
+) -> Result<(), StoreError> {
+    store
+        .update_channel(
+            channel_id,
+            Box::new(|current| {
+                let mut state =
+                    current.ok_or_else(|| StoreError::Internal("Channel not found".into()))?;
+                state.sealed = true;
+                Ok(state)
+            }),
+        )
+        .await
+        .map(|_| ())
 }
 
 fn log_summary(metrics: &SettleSessionsMetrics) {
@@ -1801,16 +2120,11 @@ fn log_summary(metrics: &SettleSessionsMetrics) {
     );
 }
 
-fn resource_cleanup_required(state: &ChannelState, now_ms: u64) -> bool {
-    state.sealed
-        || state.close_requested_at.is_some()
-        || state.final_cumulative.is_some()
-        || (state.deposit > 0
-            && state.cumulative >= state.deposit
-            && state
-                .lifecycle
-                .as_ref()
-                .is_some_and(|lifecycle| lifecycle.close_after <= now_ms))
+/// Whether the channel is past every lifecycle transaction, by the durable
+/// record (sealed only after a confirmed close) or the account just read.
+/// A close request alone is not terminal: its transaction may still fail.
+fn resource_cleanup_terminal(state: &ChannelState, onchain_status: Option<u8>) -> bool {
+    state.sealed || matches!(onchain_status, Some(STATUS_SEALED | STATUS_DISTRIBUTED))
 }
 
 fn cleanup_timestamp(state: &ChannelState, key: &str) -> Option<u64> {
@@ -1840,29 +2154,30 @@ fn record_resource_cleanup(
             );
         }
     } else {
+        // A late resource reopens cleanup; completion is never permanent.
         state.extra.remove(RESOURCE_CLEANUP_EMPTY_SINCE);
+        state.extra.remove(RESOURCE_CLEANUP_COMPLETED_AT);
     }
     state.extra.contains_key(RESOURCE_CLEANUP_COMPLETED_AT)
 }
 
+/// Release resources leased to a terminal channel. Returns whether the record
+/// may be dropped. Callers establish terminality first.
 async fn ensure_resource_cleanup(
     runtime: &SettlementRuntime,
     store: &RedisChannelStore,
     state: &ChannelState,
-    force: bool,
 ) -> Result<bool, JobError> {
     // Deployment sessions fund invocation service, not fleet-owned resources.
     if !channel::is_recorded_legacy(Some(state))? {
         return Ok(false);
     }
-    if (!force && !resource_cleanup_required(state, unix_now_millis()))
-        || !runtime.resource_cleaner.is_enabled()
-    {
+    // Only an explicit `PAY_RESOURCE_CLEANUP_DRIVERS=none` disables cleanup.
+    if !runtime.resource_cleaner.is_enabled() {
         return Ok(true);
     }
-    if state.extra.contains_key(RESOURCE_CLEANUP_COMPLETED_AT) {
-        return Ok(true);
-    }
+    // A recorded completion is revalidated by a fresh provider scan before
+    // the caller may drop the channel record.
     if runtime.dry_run {
         info!(
             channel_id = %state.channel_id,
@@ -1982,6 +2297,8 @@ struct ChannelInventorySnapshot {
 
 struct ReconcileResult {
     channel_id: String,
+    /// Status of the channel account this pass read, when it decoded one.
+    onchain_status: Option<u8>,
     candidate: Option<SettlementCandidate>,
     store_disposition: StoreDisposition,
     snapshot: ChannelInventorySnapshot,
@@ -1993,7 +2310,11 @@ struct ReconcileResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StoreDisposition {
     Keep,
-    Expire { newly_finalized: bool },
+    /// Retain the bound ownership record, marked sealed.
+    Seal,
+    Expire {
+        newly_finalized: bool,
+    },
     Delete,
 }
 
@@ -2019,7 +2340,7 @@ struct BatchReconcileResult {
     stablecoin_settled_base_units: Option<u64>,
     stablecoin_distributed_base_units: Option<u64>,
     escrow_active: Option<bool>,
-    observed_settled_on_chain: Option<u64>,
+    observed: Option<ChainObservation>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2058,6 +2379,9 @@ struct BatchCandidate {
     before: ChannelInventorySnapshot,
     after: ChannelInventorySnapshot,
     settled_on_chain: u64,
+    /// Accepted cumulative above what a sealed channel settled. Sealing is
+    /// terminal, so this payout forfeits it; reported once it lands.
+    forfeited_accepted: u64,
 }
 
 fn batch_reconciliation_due(
@@ -2090,25 +2414,141 @@ fn batch_reconciliation_due(
             || now_seconds.saturating_sub(state.last_activity_at) >= max_idle.as_secs())
 }
 
+/// What one chain read (or confirmed transaction) established about a
+/// batch channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChainObservation {
+    settled: u64,
+    /// The lifecycle the read showed; `None` when nothing was read beyond the
+    /// settlement watermark.
+    lifecycle: Option<ObservedLifecycle>,
+}
+
+impl ChainObservation {
+    /// The channel as read at `now` (unix seconds), fenced the way the
+    /// gateway fences its own reads.
+    fn of(onchain: &channel::DecodedChannel, now: i64) -> Self {
+        let status = onchain.channel.status;
+        let started_at =
+            (onchain.channel.closure_started_at != 0 || status != STATUS_OPEN).then(|| {
+                u64::try_from(onchain.channel.closure_started_at)
+                    .ok()
+                    .filter(|started| *started > 0)
+                    .unwrap_or(now.max(1) as u64)
+            });
+        let lifecycle = match (status, started_at) {
+            (STATUS_OPEN | STATUS_CLOSING, Some(started_at)) => {
+                ObservedLifecycle::Closing { started_at }
+            }
+            (STATUS_OPEN | STATUS_CLOSING, None) => ObservedLifecycle::Open,
+            _ => ObservedLifecycle::Terminal { started_at },
+        };
+        Self {
+            settled: onchain.channel.settlement.settled,
+            lifecycle: Some(lifecycle),
+        }
+    }
+}
+
+/// Persist a chain observation through the kit's
+/// [`ChannelState::record_onchain_observation`]: the lifecycle fences it
+/// carries (a close, a seal) land in the same write that renews the
+/// gateway's admission snapshot, and a read from a bank behind `slot`'s
+/// recorded predecessor applies its fences without renewing it.
 async fn update_batch_settled_watermark(
-    store: &RedisChannelStore,
+    store: &impl ChannelStore,
     channel_id: &str,
-    settled_on_chain: u64,
-    checked_at: u64,
-) -> Result<(), StoreError> {
+    observed: ChainObservation,
+    slot: Option<u64>,
+    now: u64,
+) -> Result<ObservationOutcome, StoreError> {
+    let outcome = Arc::new(std::sync::Mutex::new(ObservationOutcome::Fresh));
+    let out = Arc::clone(&outcome);
     store
         .update_channel(
             channel_id,
             Box::new(move |current| {
                 let mut state = current
                     .ok_or_else(|| StoreError::Internal("batch channel not found".into()))?;
-                state.settled_on_chain = state.settled_on_chain.max(settled_on_chain);
-                state.onchain_checked_at = state.onchain_checked_at.max(checked_at);
+                state.settled_on_chain = state.settled_on_chain.max(observed.settled);
+                if let Some(lifecycle) = observed.lifecycle {
+                    *out.lock().unwrap_or_else(|e| e.into_inner()) = state
+                        .record_onchain_observation(OnchainObservation { slot, lifecycle }, now);
+                }
                 Ok(state)
             }),
         )
+        .await?;
+    Ok(*outcome.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The deployment this worker settles: canonical-program batch channels. A
+/// record bound to another program is never reconciled, settled or deleted
+/// here, since its channel account would read as foreign or absent.
+fn batch_worker_binding() -> pay_kit::core::store::ChannelBinding {
+    pay_kit::core::store::ChannelBinding {
+        scheme: pay_kit::x402::batch_settlement::BATCH_SETTLEMENT_SCHEME.to_string(),
+        pay_to: None,
+        network: None,
+        program_id: Some(payment_channels::pubkey_string(
+            &payment_channels::default_program_id(),
+        )),
+    }
+}
+
+/// Record the payer's close on the batch record and, unless a live
+/// reservation must finish first, freeze the amount the seal will carry.
+///
+/// Inside the grace period that is the accepted cumulative, which
+/// `settle_and_seal` redeems. Past it the program accepts no voucher, so the
+/// record is frozen only when nothing accepted is above the onchain
+/// watermark; otherwise it stays open and reconciliation refuses to seal.
+fn batch_close_transition(
+    current: Option<ChannelState>,
+    closed_at: u64,
+    onchain_settled: u64,
+    past_deadline: bool,
+    now: i64,
+) -> Result<ChannelState, StoreError> {
+    let mut state =
+        current.ok_or_else(|| StoreError::Internal("batch channel not found".into()))?;
+    state.close_requested_at.get_or_insert(closed_at);
+    if state.final_cumulative.is_none() && !state.has_blocking_authorization(now) {
+        if !past_deadline {
+            state.freeze_watermark_at(state.cumulative.max(onchain_settled));
+        } else if state.cumulative <= onchain_settled {
+            state.freeze_watermark_at(onchain_settled);
+        }
+    }
+    Ok(state)
+}
+
+async fn fence_batch_close(
+    store: &impl ChannelStore,
+    state: ChannelState,
+    onchain: &channel::DecodedChannel,
+    now: i64,
+    dry_run: bool,
+) -> Result<ChannelState, JobError> {
+    let closed_at = u64::try_from(onchain.channel.closure_started_at)
+        .ok()
+        .filter(|closed_at| *closed_at > 0)
+        .unwrap_or(now.max(0) as u64);
+    let settled = onchain.channel.settlement.settled;
+    let past_deadline = now >= onchain.close_deadline();
+    if dry_run {
+        return batch_close_transition(Some(state), closed_at, settled, past_deadline, now)
+            .map_err(|error| JobError::Config(error.to_string()));
+    }
+    store
+        .update_channel(
+            &state.channel_id,
+            Box::new(move |current| {
+                batch_close_transition(current, closed_at, settled, past_deadline, now)
+            }),
+        )
         .await
-        .map(|_| ())
+        .map_err(|error| JobError::Config(format!("record batch close: {error}")))
 }
 
 fn inventory_snapshot(
@@ -2203,15 +2643,30 @@ async fn reconcile_batch_channel(
 ) -> Result<BatchReconcileResult, JobError> {
     let state_channel_id = state.channel_id.clone();
     let Some(onchain) = onchain else {
+        let delete_absent = match state.open_slot {
+            Some(open_slot) if !state.has_in_flight_authorization() => {
+                let address = Pubkey::from_str(&state.channel_id)
+                    .map_err(|_| JobError::InvalidAddress(state.channel_id.clone()))?;
+                channel::channel_absence_proven(
+                    rpc,
+                    rpc_url,
+                    &address,
+                    &payment_channels::default_program_id(),
+                    open_slot,
+                )
+                .await?
+            }
+            _ => false,
+        };
         return Ok(BatchReconcileResult {
             channel_id: state_channel_id,
             candidate: None,
-            delete_absent: state.open_slot.is_some() && !state.has_in_flight_authorization(),
+            delete_absent,
             snapshot: ChannelInventorySnapshot::default(),
             stablecoin_settled_base_units: None,
             stablecoin_distributed_base_units: None,
             escrow_active: Some(false),
-            observed_settled_on_chain: None,
+            observed: None,
         });
     };
     let channel_id = onchain.address;
@@ -2239,6 +2694,7 @@ async fn reconcile_batch_channel(
     );
     let distributed_metric = stablecoin_base_units_option(&onchain.mint(), distributed);
     let mut instructions = Vec::new();
+    let mut forfeited_accepted = 0;
     let (kind, store_action, after, confirmed_settled) = match onchain.channel.status {
         STATUS_OPEN => {
             let mut target_settled = onchain.channel.settlement.settled;
@@ -2295,8 +2751,22 @@ async fn reconcile_batch_channel(
                     onchain.channel.settlement.payout_watermark,
                     threshold,
                 )
-            });
-            if !should_distribute {
+            }) && target_settled
+                > onchain.channel.settlement.payout_watermark;
+            let distribution = if should_distribute {
+                batch_distribution(
+                    rpc,
+                    rpc_url,
+                    &onchain,
+                    treasury_owner,
+                    token_programs,
+                    channel::DistributeStage::Open,
+                )
+                .await?
+            } else {
+                None
+            };
+            let Some(distribution) = distribution else {
                 if kind == BatchCandidateKind::Payout {
                     return Ok(BatchReconcileResult {
                         channel_id: state_channel_id,
@@ -2306,7 +2776,7 @@ async fn reconcile_batch_channel(
                         stablecoin_settled_base_units: settled_metric,
                         stablecoin_distributed_base_units: distributed_metric,
                         escrow_active: Some(true),
-                        observed_settled_on_chain: Some(onchain.channel.settlement.settled),
+                        observed: Some(ChainObservation::of(&onchain, now)),
                     });
                 }
                 return Ok(BatchReconcileResult {
@@ -2314,7 +2784,7 @@ async fn reconcile_batch_channel(
                     candidate: Some(BatchCandidate {
                         channel_id: state_channel_id,
                         instructions,
-                        kind,
+                        kind: BatchCandidateKind::Claim,
                         store_action: BatchStoreAction::Keep,
                         before: snapshot,
                         after: inventory_snapshot(
@@ -2326,40 +2796,17 @@ async fn reconcile_batch_channel(
                             &onchain.mint(),
                         ),
                         settled_on_chain: target_settled,
+                        forfeited_accepted: 0,
                     }),
                     delete_absent: false,
                     snapshot,
                     stablecoin_settled_base_units: settled_metric,
                     stablecoin_distributed_base_units: distributed_metric,
                     escrow_active: Some(true),
-                    observed_settled_on_chain: Some(onchain.channel.settlement.settled),
+                    observed: Some(ChainObservation::of(&onchain, now)),
                 });
-            }
-            if target_settled <= onchain.channel.settlement.payout_watermark {
-                return Ok(BatchReconcileResult {
-                    channel_id: state_channel_id,
-                    candidate: None,
-                    delete_absent: false,
-                    snapshot,
-                    stablecoin_settled_base_units: settled_metric,
-                    stablecoin_distributed_base_units: distributed_metric,
-                    escrow_active: Some(true),
-                    observed_settled_on_chain: Some(onchain.channel.settlement.settled),
-                });
-            }
-            let token_program = token_programs
-                .get(&onchain.mint())
-                .copied()
-                .ok_or_else(|| {
-                    JobError::TxBuild(format!(
-                        "token program unavailable for batch channel mint {}",
-                        onchain.mint()
-                    ))
-                })?;
-            let preimage = channel::recover_distribution_preimage(rpc, rpc_url, &onchain).await?;
-            instructions.push(
-                channel::build_distribute_ix(&onchain, treasury_owner, &token_program, &preimage).0,
-            );
+            };
+            instructions.push(distribution);
             (
                 kind,
                 BatchStoreAction::Keep,
@@ -2373,6 +2820,22 @@ async fn reconcile_batch_channel(
                 ),
                 target_settled,
             )
+        }
+        STATUS_CLOSING if state.final_cumulative.is_none() => {
+            if now >= onchain.close_deadline() {
+                require_settled_covers_accepted(&state, &onchain, "seal")?;
+            }
+            // A live reservation defers the seal on both sides of the deadline.
+            return Ok(BatchReconcileResult {
+                channel_id: state_channel_id,
+                candidate: None,
+                delete_absent: false,
+                snapshot,
+                stablecoin_settled_base_units: settled_metric,
+                stablecoin_distributed_base_units: distributed_metric,
+                escrow_active: Some(true),
+                observed: Some(ChainObservation::of(&onchain, now)),
+            });
         }
         STATUS_CLOSING if now < onchain.close_deadline() => {
             let onchain_signer = Pubkey::from(onchain.channel.authorized_signer.to_bytes());
@@ -2396,76 +2859,81 @@ async fn reconcile_batch_channel(
                     JobError::TxBuild(format!("settle-and-seal instruction: {error}"))
                 })?,
             );
-            let token_program = token_programs
-                .get(&onchain.mint())
-                .copied()
-                .ok_or_else(|| {
-                    JobError::TxBuild(format!(
-                        "token program unavailable for batch channel mint {}",
-                        onchain.mint()
-                    ))
-                })?;
-            let preimage = channel::recover_distribution_preimage(rpc, rpc_url, &onchain).await?;
-            instructions.push(
-                channel::build_distribute_ix(&onchain, treasury_owner, &token_program, &preimage).0,
-            );
-            (
-                BatchCandidateKind::FinalizeClose,
-                BatchStoreAction::MarkFinalized,
-                inventory_snapshot(
-                    true,
-                    STATUS_DISTRIBUTED,
-                    target_settled,
-                    target_settled,
-                    state.cumulative,
-                    &onchain.mint(),
-                ),
+            sealed_close(
+                &mut instructions,
+                batch_distribution(
+                    rpc,
+                    rpc_url,
+                    &onchain,
+                    treasury_owner,
+                    token_programs,
+                    channel::DistributeStage::Sealed {
+                        settled: target_settled,
+                    },
+                )
+                .await?,
                 target_settled,
+                onchain.channel.settlement.payout_watermark,
+                state.cumulative,
+                &onchain.mint(),
             )
         }
         STATUS_CLOSING if now >= onchain.close_deadline() => {
+            require_settled_covers_accepted(&state, &onchain, "seal")?;
             instructions.push(channel::build_seal_ix(&channel_id));
-            let token_program = token_programs
-                .get(&onchain.mint())
-                .copied()
-                .ok_or_else(|| {
-                    JobError::TxBuild(format!(
-                        "token program unavailable for batch channel mint {}",
-                        onchain.mint()
-                    ))
-                })?;
-            let preimage = channel::recover_distribution_preimage(rpc, rpc_url, &onchain).await?;
-            instructions.push(
-                channel::build_distribute_ix(&onchain, treasury_owner, &token_program, &preimage).0,
-            );
-            (
-                BatchCandidateKind::FinalizeClose,
-                BatchStoreAction::MarkFinalized,
-                inventory_snapshot(
-                    true,
-                    STATUS_DISTRIBUTED,
-                    onchain.channel.settlement.settled,
-                    onchain.channel.settlement.settled,
-                    state.cumulative,
-                    &onchain.mint(),
-                ),
+            sealed_close(
+                &mut instructions,
+                batch_distribution(
+                    rpc,
+                    rpc_url,
+                    &onchain,
+                    treasury_owner,
+                    token_programs,
+                    channel::DistributeStage::Sealed {
+                        settled: onchain.channel.settlement.settled,
+                    },
+                )
+                .await?,
                 onchain.channel.settlement.settled,
+                onchain.channel.settlement.payout_watermark,
+                state.cumulative,
+                &onchain.mint(),
             )
         }
         STATUS_SEALED => {
-            let token_program = token_programs
-                .get(&onchain.mint())
-                .copied()
-                .ok_or_else(|| {
-                    JobError::TxBuild(format!(
-                        "token program unavailable for batch channel mint {}",
-                        onchain.mint()
-                    ))
-                })?;
-            let preimage = channel::recover_distribution_preimage(rpc, rpc_url, &onchain).await?;
-            instructions.push(
-                channel::build_distribute_ix(&onchain, treasury_owner, &token_program, &preimage).0,
-            );
+            // A permissionless seal can land before this worker ever reads
+            // Closing, below the accepted cumulative. Sealing is terminal: no
+            // settle can raise it any more, and holding the channel would only
+            // strand the settled payout (anyone can still crank `distribute`).
+            // So it is distributed, and the forfeited delta reported once the
+            // payout lands rather than dropped silently.
+            forfeited_accepted = state
+                .cumulative
+                .saturating_sub(onchain.channel.settlement.settled);
+            let Some(distribution) = batch_distribution(
+                rpc,
+                rpc_url,
+                &onchain,
+                treasury_owner,
+                token_programs,
+                channel::DistributeStage::Sealed {
+                    settled: onchain.channel.settlement.settled,
+                },
+            )
+            .await?
+            else {
+                return Ok(BatchReconcileResult {
+                    channel_id: state_channel_id,
+                    candidate: None,
+                    delete_absent: false,
+                    snapshot,
+                    stablecoin_settled_base_units: settled_metric,
+                    stablecoin_distributed_base_units: distributed_metric,
+                    escrow_active: Some(true),
+                    observed: Some(ChainObservation::of(&onchain, now)),
+                });
+            };
+            instructions.push(distribution);
             (
                 BatchCandidateKind::Payout,
                 BatchStoreAction::MarkFinalized,
@@ -2503,7 +2971,7 @@ async fn reconcile_batch_channel(
                 stablecoin_settled_base_units: settled_metric,
                 stablecoin_distributed_base_units: distributed_metric,
                 escrow_active: Some(onchain.channel.status != STATUS_DISTRIBUTED),
-                observed_settled_on_chain: Some(onchain.channel.settlement.settled),
+                observed: Some(ChainObservation::of(&onchain, now)),
             });
         }
         status => {
@@ -2524,14 +2992,124 @@ async fn reconcile_batch_channel(
             before: snapshot,
             after,
             settled_on_chain: confirmed_settled,
+            forfeited_accepted,
         }),
         delete_absent: false,
         snapshot,
         stablecoin_settled_base_units: settled_metric,
         stablecoin_distributed_base_units: distributed_metric,
         escrow_active: Some(onchain.channel.status != STATUS_DISTRIBUTED),
-        observed_settled_on_chain: Some(onchain.channel.settlement.settled),
+        observed: Some(ChainObservation::of(&onchain, now)),
     })
+}
+
+/// Refuse to `action` (seal) a batch channel whose on-chain settlement is
+/// below the cumulative this service accepted and served: sealing it would
+/// forfeit the delta for good. The record stays, and the error surfaces every
+/// pass until an operator resolves it.
+fn require_settled_covers_accepted(
+    state: &ChannelState,
+    onchain: &channel::DecodedChannel,
+    action: &str,
+) -> Result<(), JobError> {
+    let settled = onchain.channel.settlement.settled;
+    if state.cumulative > settled {
+        return Err(JobError::Config(format!(
+            "batch channel {} closed with {} accepted above the settled {settled}; refusing to \
+             {action} below it",
+            state.channel_id,
+            state.cumulative - settled,
+        )));
+    }
+    Ok(())
+}
+
+/// The batch `distribute` for `onchain` at `stage`, or `None` while a refund
+/// is due and the payer's refund account is closed. The worker never
+/// recreates that account itself: its rent would return to the payer on the
+/// next close, so recreating it on every payout lets a payer drain the
+/// operator. The claim or seal lands alone and the payout follows once the
+/// payer recreates the account. A payout that refunds nothing never waits.
+async fn batch_distribution(
+    rpc: &RpcClient,
+    rpc_url: &str,
+    onchain: &channel::DecodedChannel,
+    treasury_owner: &Pubkey,
+    token_programs: &HashMap<Pubkey, Pubkey>,
+    stage: channel::DistributeStage,
+) -> Result<Option<solana_instruction::Instruction>, JobError> {
+    let token_program = token_programs
+        .get(&onchain.mint())
+        .copied()
+        .ok_or_else(|| {
+            JobError::TxBuild(format!(
+                "token program unavailable for batch channel mint {}",
+                onchain.mint()
+            ))
+        })?;
+    if let channel::RefundAccount::Unpayable { reason, .. } = channel::payer_refund_account(
+        rpc,
+        rpc_url,
+        onchain,
+        &token_program,
+        &payment_channels::default_program_id(),
+        stage,
+    )
+    .await?
+    {
+        warn!(
+            channel_id = %onchain.address,
+            reason,
+            "payer refund account cannot take the refund; deferring distribution"
+        );
+        return Ok(None);
+    }
+    let preimage = channel::recover_distribution_preimage(rpc, rpc_url, onchain).await?;
+    Ok(Some(
+        channel::build_distribute_ix(onchain, treasury_owner, &token_program, &preimage).0,
+    ))
+}
+
+/// Finish a batch close that seals `settled`: with its distribution it is
+/// terminal, without it only the seal lands and the record stays for the
+/// sealed-channel payout.
+fn sealed_close(
+    instructions: &mut Vec<solana_instruction::Instruction>,
+    distribution: Option<solana_instruction::Instruction>,
+    settled: u64,
+    payout_watermark: u64,
+    cumulative: u64,
+    mint: &Pubkey,
+) -> (
+    BatchCandidateKind,
+    BatchStoreAction,
+    ChannelInventorySnapshot,
+    u64,
+) {
+    match distribution {
+        Some(distribution) => {
+            instructions.push(distribution);
+            (
+                BatchCandidateKind::FinalizeClose,
+                BatchStoreAction::MarkFinalized,
+                inventory_snapshot(true, STATUS_DISTRIBUTED, settled, settled, cumulative, mint),
+                settled,
+            )
+        }
+        None => (
+            BatchCandidateKind::FinalizeClose,
+            BatchStoreAction::Keep,
+            inventory_snapshot(
+                true,
+                STATUS_SEALED,
+                settled,
+                payout_watermark,
+                cumulative,
+                mint,
+            ),
+            settled,
+        ),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2549,6 +3127,7 @@ async fn reconcile_channel(
     let absent_disposition = absent_onchain_store_disposition(&state);
     if absent_disposition == StoreDisposition::Keep {
         return Ok(ReconcileResult {
+            onchain_status: None,
             channel_id: state_channel_id,
             candidate: None,
             store_disposition: StoreDisposition::Keep,
@@ -2561,29 +3140,49 @@ async fn reconcile_channel(
 
     let channel_id = Pubkey::from_str(&state.channel_id)
         .map_err(|_| JobError::InvalidAddress(state.channel_id.clone()))?;
-    let program = bound_config
-        .and_then(|config| config.channel_program)
-        .unwrap_or_else(payment_channels::default_program_id);
-    let onchain =
-        match channel::fetch_channel_for_program(rpc, rpc_url, &channel_id, &program).await {
-            Ok(Some(onchain)) => onchain,
-            Ok(None) => {
-                return Ok(ReconcileResult {
-                    channel_id: state_channel_id,
-                    candidate: None,
-                    store_disposition: if bound_config.is_some() {
-                        StoreDisposition::Keep
-                    } else {
-                        absent_disposition
-                    },
-                    snapshot: ChannelInventorySnapshot::default(),
-                    stablecoin_settled_base_units: None,
-                    stablecoin_distributed_base_units: None,
-                    escrow_active: Some(false),
-                });
-            }
-            Err(error) => return Err(error),
-        };
+    let program = match bound_config {
+        Some(config) => channel::session_deployment(config)?.program_id,
+        None => payment_channels::default_program_id(),
+    };
+    let fetched = match bound_config {
+        Some(config) => channel::fetch_session_channel(rpc, rpc_url, &channel_id, config).await,
+        None => channel::fetch_channel_for_program(rpc, rpc_url, &channel_id, &program).await,
+    };
+    let onchain = match fetched {
+        Ok(Some(onchain)) => onchain,
+        Ok(None) => {
+            let store_disposition = if bound_config.is_some() {
+                StoreDisposition::Keep
+            } else if channel::channel_absence_proven(
+                rpc,
+                rpc_url,
+                &channel_id,
+                &program,
+                state.open_slot.unwrap_or_default(),
+            )
+            .await?
+            {
+                absent_disposition
+            } else {
+                warn!(
+                    channel_id = %state.channel_id,
+                    "channel absent at confirmed commitment but not proven gone; keeping record"
+                );
+                StoreDisposition::Keep
+            };
+            return Ok(ReconcileResult {
+                onchain_status: None,
+                channel_id: state_channel_id,
+                candidate: None,
+                store_disposition,
+                snapshot: ChannelInventorySnapshot::default(),
+                stablecoin_settled_base_units: None,
+                stablecoin_distributed_base_units: None,
+                escrow_active: Some(false),
+            });
+        }
+        Err(error) => return Err(error),
+    };
 
     if let Some(config) = bound_config {
         verify_bound_channel(config, &state, &onchain)?;
@@ -2608,13 +3207,24 @@ async fn reconcile_channel(
     let escrow_active = Some(onchain.channel.status != STATUS_DISTRIBUTED);
 
     if onchain.channel.status == STATUS_DISTRIBUTED {
+        // Finish the durable record only on a finalized read: a confirmed
+        // distribution can still be dropped by a fork.
+        let finished = state.sealed
+            || channel::finalized_distributed(rpc, rpc_url, &channel_id, &program).await?;
         return Ok(ReconcileResult {
+            onchain_status: Some(onchain.channel.status),
             channel_id: state_channel_id,
             candidate: None,
-            store_disposition: if bound_config.is_some() {
+            store_disposition: if !finished {
+                StoreDisposition::Keep
+            } else if bound_config.is_some() {
                 // Keep the ownership record: expiring it would permit the
                 // fleet reclamation job to mistake it for a legacy channel.
-                StoreDisposition::Keep
+                if state.sealed {
+                    StoreDisposition::Keep
+                } else {
+                    StoreDisposition::Seal
+                }
             } else {
                 StoreDisposition::Expire {
                     newly_finalized: !state.sealed,
@@ -2629,6 +3239,7 @@ async fn reconcile_channel(
 
     if state.sealed {
         return Ok(ReconcileResult {
+            onchain_status: Some(onchain.channel.status),
             channel_id: state_channel_id,
             candidate: None,
             store_disposition: StoreDisposition::Keep,
@@ -2662,6 +3273,7 @@ async fn reconcile_channel(
         )
         .await?;
         return Ok(ReconcileResult {
+            onchain_status: Some(onchain.channel.status),
             channel_id: state_channel_id,
             candidate,
             store_disposition: StoreDisposition::Keep,
@@ -2674,6 +3286,7 @@ async fn reconcile_channel(
 
     if state.cumulative == 0 {
         return Ok(ReconcileResult {
+            onchain_status: Some(onchain.channel.status),
             channel_id: state_channel_id,
             candidate: None,
             store_disposition: StoreDisposition::Keep,
@@ -2688,6 +3301,7 @@ async fn reconcile_channel(
         state.highest_voucher_expires_at,
     ) else {
         return Ok(ReconcileResult {
+            onchain_status: Some(onchain.channel.status),
             channel_id: state_channel_id,
             candidate: None,
             store_disposition: StoreDisposition::Keep,
@@ -2704,6 +3318,7 @@ async fn reconcile_channel(
             "latest unsettled voucher expired"
         );
         return Ok(ReconcileResult {
+            onchain_status: Some(onchain.channel.status),
             channel_id: state_channel_id,
             candidate: None,
             store_disposition: StoreDisposition::Keep,
@@ -2718,6 +3333,7 @@ async fn reconcile_channel(
         || onchain.channel.settlement.settled >= state.cumulative
     {
         return Ok(ReconcileResult {
+            onchain_status: Some(onchain.channel.status),
             channel_id: state_channel_id,
             candidate: None,
             store_disposition: StoreDisposition::Keep,
@@ -2756,6 +3372,7 @@ async fn reconcile_channel(
         &onchain.mint(),
     );
     Ok(ReconcileResult {
+        onchain_status: Some(onchain.channel.status),
         channel_id: state_channel_id,
         candidate: Some(SettlementCandidate {
             channel_id: state.channel_id,
@@ -2791,12 +3408,8 @@ async fn observe_bound_close(
 ) -> Result<ChannelState, JobError> {
     let channel_id = Pubkey::from_str(&state.channel_id)
         .map_err(|_| JobError::InvalidAddress(state.channel_id.clone()))?;
-    let program = config
-        .channel_program
-        .unwrap_or_else(payment_channels::default_program_id);
     let Some(onchain) =
-        channel::fetch_channel_for_program(&runtime.rpc, &runtime.rpc_url, &channel_id, &program)
-            .await?
+        channel::fetch_session_channel(&runtime.rpc, &runtime.rpc_url, &channel_id, config).await?
     else {
         return Ok(state);
     };
@@ -2846,16 +3459,25 @@ async fn claim_due_close(
     now_seconds: u64,
     owner: &str,
     ttl: Duration,
+    binding: Option<&CloseBinding>,
 ) -> Result<ChannelState, JobError> {
     const MAX_ATTEMPTS: usize = 3;
     let mut last_error = None;
     for _ in 0..MAX_ATTEMPTS {
         let owner = owner.to_owned();
+        let binding = binding.cloned();
         let updated = store
             .update_channel(
                 channel_id,
                 Box::new(move |current| {
-                    transition_due_close(current, now_ms, now_seconds, &owner, ttl)
+                    transition_due_close(
+                        current,
+                        now_ms,
+                        now_seconds,
+                        &owner,
+                        ttl,
+                        binding.as_ref(),
+                    )
                 }),
             )
             .await;
@@ -2878,13 +3500,16 @@ fn transition_due_close(
     now_seconds: u64,
     owner: &str,
     ttl: Duration,
+    binding: Option<&CloseBinding>,
 ) -> Result<ChannelState, StoreError> {
     let mut state = current.ok_or_else(|| StoreError::Internal("Channel not found".into()))?;
     if session_open_is_terminal(&state) {
         return Err(StoreError::Internal("session open is terminal".into()));
     }
-    if let Some(value) = channel_binding(&state).map_err(|e| StoreError::Internal(e.to_string()))? {
-        pay_types::deployment_policy::DeploymentSessionBinding::from_value(value)
+    let policy = channel_binding(&state).map_err(|e| StoreError::Internal(e.to_string()))?;
+    if let Some(binding) = binding {
+        binding
+            .require(&state)
             .map_err(|e| StoreError::Internal(e.to_string()))?;
         if !pay_types::deployment_policy::claim_close(
             &mut state,
@@ -2898,8 +3523,16 @@ fn transition_due_close(
                 "bound close lease or reservation contended".into(),
             ));
         }
+        if state.final_cumulative.is_none() {
+            state.freeze_watermark_at(state.cumulative);
+        }
         Ok(state)
     } else {
+        if policy.is_some() {
+            return Err(StoreError::Internal(
+                "bound close requires restored configuration".into(),
+            ));
+        }
         claim_channel_close(Some(state), now_ms, now_seconds)
     }
 }
@@ -2911,6 +3544,16 @@ fn claim_channel_close(
 ) -> Result<ChannelState, StoreError> {
     let mut state = current.ok_or_else(|| StoreError::Internal("Channel not found".to_string()))?;
     if channel_close_due(&state, now_ms) {
+        // Choose the close amount in the same transition that fences commits:
+        // a live reservation may still commit, so defer until it settles.
+        if state.final_cumulative.is_none() {
+            if state.has_blocking_authorization(now_seconds as i64) {
+                return Err(StoreError::Internal(
+                    "live reservation defers session close".into(),
+                ));
+            }
+            state.freeze_watermark_at(state.cumulative);
+        }
         state.close_requested_at.get_or_insert(now_seconds);
     }
     Ok(state)
@@ -2927,9 +3570,10 @@ async fn build_idle_close_candidate(
     treasury_owner: &Pubkey,
     bound_config: Option<&SessionConfig>,
 ) -> Result<Option<SettlementCandidate>, JobError> {
-    let program = bound_config
-        .and_then(|config| config.channel_program)
-        .unwrap_or_else(payment_channels::default_program_id);
+    let program = match bound_config {
+        Some(config) => channel::session_deployment(config)?.program_id,
+        None => payment_channels::default_program_id(),
+    };
     if onchain.payee() != *operator {
         return Err(JobError::Config(format!(
             "channel {} payee {} differs from lifecycle operator {operator}",
@@ -2938,25 +3582,79 @@ async fn build_idle_close_candidate(
         )));
     }
 
-    let Some(mut instructions) =
-        close_settlement_instructions(state, onchain, now, operator, &program)?
+    let Some(CloseSettlement {
+        mut instructions,
+        settled: close_settled,
+    }) = close_settlement_instructions(state, onchain, now, operator, &program)?
     else {
         return Ok(None);
     };
 
-    let (token_program, preimage) = if let Some(config) = bound_config {
-        let token_program = config
-            .token_program
-            .ok_or_else(|| binding_error("missing token program"))?;
-        channel::require_token_program(rpc, rpc_url, &onchain.mint(), &token_program).await?;
-        (token_program, bound_preimage(config, onchain)?)
-    } else {
-        (
-            channel::resolve_token_program(rpc, rpc_url, &onchain.mint()).await?,
-            channel::recover_distribution_preimage(rpc, rpc_url, onchain).await?,
-        )
+    let token_program = match bound_config {
+        Some(config) => {
+            let token_program = config
+                .token_program
+                .ok_or_else(|| binding_error("missing token program"))?;
+            channel::require_token_program(rpc, rpc_url, &onchain.mint(), &token_program).await?;
+            token_program
+        }
+        None => channel::resolve_token_program(rpc, rpc_url, &onchain.mint()).await?,
     };
-    instructions.push(
+    // Never recreated at the operator's expense (see `batch_distribution`):
+    // with a refund due and the payer's refund account unpayable only the
+    // close lands, and the sealed channel is distributed once the payer
+    // repairs it.
+    let refund = channel::payer_refund_account(
+        rpc,
+        rpc_url,
+        onchain,
+        &token_program,
+        &program,
+        channel::DistributeStage::Sealed {
+            settled: close_settled,
+        },
+    )
+    .await?;
+    let clearance = match refund {
+        channel::RefundAccount::Payable(clearance) => clearance,
+        channel::RefundAccount::Unpayable { reason, .. } => {
+            warn!(
+                channel_id = %state.channel_id,
+                reason,
+                "payer refund account cannot take the refund; closing without distributing"
+            );
+            if instructions.is_empty() {
+                return Ok(None);
+            }
+            let before = inventory_snapshot(
+                state.sealed,
+                onchain.channel.status,
+                onchain.channel.settlement.settled,
+                onchain.channel.settlement.payout_watermark,
+                state.cumulative,
+                &onchain.mint(),
+            );
+            let after = inventory_snapshot(
+                true,
+                STATUS_SEALED,
+                onchain.channel.settlement.settled.max(state.cumulative),
+                onchain.channel.settlement.payout_watermark,
+                state.cumulative,
+                &onchain.mint(),
+            );
+            return Ok(Some(SettlementCandidate {
+                channel_id: state.channel_id.clone(),
+                instructions,
+                kind: CandidateKind::Watermark,
+                before,
+                after,
+            }));
+        }
+    };
+    let distribution = if let Some(config) = bound_config {
+        bound_distribution_instruction(config, onchain, treasury_owner, &token_program, &clearance)?
+    } else {
+        let preimage = channel::recover_distribution_preimage(rpc, rpc_url, onchain).await?;
         channel::build_distribute_ix_for_program(
             onchain,
             treasury_owner,
@@ -2964,8 +3662,9 @@ async fn build_idle_close_candidate(
             &preimage,
             &program,
         )
-        .0,
-    );
+        .0
+    };
+    instructions.push(distribution);
     let before = inventory_snapshot(
         state.sealed,
         onchain.channel.status,
@@ -2992,14 +3691,23 @@ async fn build_idle_close_candidate(
     }))
 }
 
+/// The instructions that seal a channel for an idle close, and the settled
+/// amount the sealed channel carries once they land.
+#[derive(Debug)]
+struct CloseSettlement {
+    instructions: Vec<solana_instruction::Instruction>,
+    settled: u64,
+}
+
 fn close_settlement_instructions(
     state: &ChannelState,
     onchain: &channel::DecodedChannel,
     now: i64,
     operator: &Pubkey,
     program: &Pubkey,
-) -> Result<Option<Vec<solana_instruction::Instruction>>, JobError> {
-    let instructions = match onchain.channel.status {
+) -> Result<Option<CloseSettlement>, JobError> {
+    let settled = onchain.channel.settlement.settled;
+    let (instructions, settled) = match onchain.channel.status {
         status
             if status == STATUS_OPEN
                 || (status == STATUS_CLOSING && now < onchain.close_deadline()) =>
@@ -3011,7 +3719,7 @@ fn close_settlement_instructions(
                 &onchain_signer,
                 now,
             )?;
-            payment_channels::build_settle_and_seal_instructions(
+            let instructions = payment_channels::build_settle_and_seal_instructions(
                 operator,
                 &onchain.address,
                 &onchain_signer,
@@ -3020,15 +3728,17 @@ fn close_settlement_instructions(
                 expires_at,
                 program,
             )
-            .map_err(|error| JobError::TxBuild(format!("settle-and-seal instruction: {error}")))?
+            .map_err(|error| JobError::TxBuild(format!("settle-and-seal instruction: {error}")))?;
+            (instructions, cumulative)
         }
-        STATUS_SEALED => Vec::new(),
-        STATUS_CLOSING if now >= onchain.close_deadline() => {
+        STATUS_SEALED => (Vec::new(), settled),
+        STATUS_CLOSING if now >= onchain.close_deadline() => (
             vec![channel::build_seal_ix_for_program(
                 &onchain.address,
                 program,
-            )]
-        }
+            )],
+            settled,
+        ),
         STATUS_DISTRIBUTED => return Ok(None),
         status => {
             return Err(JobError::TxBuild(format!(
@@ -3038,7 +3748,10 @@ fn close_settlement_instructions(
         }
     };
 
-    Ok(Some(instructions))
+    Ok(Some(CloseSettlement {
+        instructions,
+        settled,
+    }))
 }
 
 fn close_voucher(
@@ -3222,10 +3935,52 @@ fn unix_nanos() -> u128 {
         .as_nanos()
 }
 
+/// Mirrors the gateway's per-network batch store namespace: mainnet keeps the
+/// original prefix, every other cluster gets its own.
+fn default_batch_redis_prefix(network: &str) -> String {
+    match network.trim() {
+        "mainnet" | "mainnet-beta" => BATCH_REDIS_PREFIX_BASE.to_string(),
+        "localnet" | "sandbox" => format!("{BATCH_REDIS_PREFIX_BASE}localnet:"),
+        other => format!("{BATCH_REDIS_PREFIX_BASE}{other}:"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pay_kit::core::store::ChannelLifecycle;
+    use pay_kit::core::store::{AuthorizationRequest, BatchReservation, ChannelLifecycle};
+
+    #[test]
+    fn default_batch_prefix_matches_the_gateway_per_network_namespace() {
+        assert_eq!(default_batch_redis_prefix("mainnet"), "pay:batch:v1:");
+        assert_eq!(default_batch_redis_prefix("mainnet-beta"), "pay:batch:v1:");
+        assert_eq!(default_batch_redis_prefix("devnet"), "pay:batch:v1:devnet:");
+        assert_eq!(
+            default_batch_redis_prefix("localnet"),
+            "pay:batch:v1:localnet:"
+        );
+        assert_eq!(
+            default_batch_redis_prefix("sandbox"),
+            "pay:batch:v1:localnet:"
+        );
+    }
+
+    /// `state`, confirmed open onchain just now, so the kit admits charges
+    /// on it without an RPC read.
+    fn freshly_observed(mut state: ChannelState) -> ChannelState {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        state.record_onchain_observation(
+            pay_kit::core::store::OnchainObservation {
+                slot: None,
+                lifecycle: pay_kit::core::store::ObservedLifecycle::Open,
+            },
+            now,
+        );
+        state
+    }
 
     fn channel_state() -> ChannelState {
         ChannelState {
@@ -3316,6 +4071,99 @@ mod tests {
             }),
         );
         (state, config)
+    }
+
+    fn ordinary_v2_fixture() -> (ChannelState, SessionConfig) {
+        let (mut state, mut config) = bound_fixture();
+        config.channel_program = Some(
+            pay_kit::core::payment_channels_v2::PAYMENT_CHANNELS_PROGRAM_ID
+                .parse()
+                .unwrap(),
+        );
+        config.channel_version = Some(2);
+        config.channel_hooks = Some(Default::default());
+        state.extra.insert(
+            "mppSessionBinding".into(),
+            serde_json::json!({
+                "version": 1,
+                "policy": null,
+                "snapshot": SessionConfigSnapshot::capture(&config),
+            }),
+        );
+        (state, config)
+    }
+
+    fn assert_ordinary_v2_recovery(state: &ChannelState, original: &SessionConfig) {
+        let (policy, config) = restore_session_config(
+            state,
+            "http://restarted.invalid",
+            None,
+            "devnet",
+            &original.operator.parse().unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(policy.is_null());
+        assert_eq!(
+            SessionConfigSnapshot::capture(&config),
+            SessionConfigSnapshot::capture(original)
+        );
+        let server = SessionServer::new(config, pay_kit::core::store::MemoryChannelStore::new());
+        server.require_channel_binding(state).unwrap();
+        let mut missing = state.clone();
+        missing.extra.remove("mppSessionBinding");
+        assert!(server.require_channel_binding(&missing).is_err());
+    }
+
+    #[test]
+    fn ordinary_v2_snapshot_recovery_requires_valid_binding() {
+        let (state, original) = ordinary_v2_fixture();
+        let restored: ChannelState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_ordinary_v2_recovery(&restored, &original);
+        let operator = original.operator.parse().unwrap();
+        for malformed in [
+            serde_json::Value::Null,
+            serde_json::json!({"version": 1, "policy": null}),
+            serde_json::json!({"version": 99, "policy": null, "snapshot": SessionConfigSnapshot::capture(&original)}),
+        ] {
+            let mut state = state.clone();
+            state.extra.insert("mppSessionBinding".into(), malformed);
+            assert!(restore_session_config(&state, "", None, "devnet", &operator).is_err());
+        }
+        assert!(restore_session_config(&state, "", None, "mainnet", &operator).is_err());
+        assert!(restore_session_config(&state, "", None, "devnet", &Pubkey::new_unique()).is_err());
+        // Truly unbound records remain the legacy V1 path.
+        assert!(
+            restore_session_config(&channel_state(), "", None, "devnet", &operator)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PAY_WORKER_TEST_REDIS_URL"]
+    async fn ordinary_v2_restart_recreates_redis_store_and_server() {
+        let url = std::env::var("PAY_WORKER_TEST_REDIS_URL").unwrap();
+        let prefix = format!("pay-worker-v2-restart:{}:", unix_nanos());
+        let (state, original) = ordinary_v2_fixture();
+        let store = RedisChannelStore::connect(&url, prefix.clone())
+            .await
+            .unwrap();
+        store
+            .put_channel(&state.channel_id, state.clone())
+            .await
+            .unwrap();
+        drop(store);
+        let restarted = RedisChannelStore::connect(&url, prefix).await.unwrap();
+        let recovered = restarted
+            .get_channel(&state.channel_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.cumulative, state.cumulative);
+        assert_ordinary_v2_recovery(&recovered, &original);
+        restarted.delete_channel(&state.channel_id).await.unwrap();
     }
 
     #[test]
@@ -3477,7 +4325,8 @@ mod tests {
                 1000,
                 1,
                 "worker",
-                Duration::from_secs(1)
+                Duration::from_secs(1),
+                None,
             )
             .await
             .is_err()
@@ -3584,6 +4433,438 @@ mod tests {
         assert!(verify_bound_channel(&config, &state, &onchain).is_err());
     }
 
+    #[test]
+    fn restarted_v2_zero_value_cleanup_keeps_both_distribution_hooks() {
+        use pay_kit::core::payment_channels_v2::{ChannelHooks, HookAccount, HookDescriptor};
+        let (_, mut config, mut onchain) = closing_fixture();
+        config.channel_program = Some(
+            pay_kit::core::payment_channels_v2::PAYMENT_CHANNELS_PROGRAM_ID
+                .parse()
+                .unwrap(),
+        );
+        config.channel_version = Some(2);
+        config.network = "devnet".into();
+        let hook = HookDescriptor {
+            program_id: Pubkey::new_unique().to_string(),
+            entrypoint: *b"refund!!",
+            accounts: vec![HookAccount {
+                address: Pubkey::new_unique().to_string(),
+                writable: true,
+            }],
+            static_data: vec![9],
+        };
+        config.channel_hooks = Some(ChannelHooks {
+            pre_distribute: Some(hook.clone()),
+            post_distribute: Some(hook),
+            ..Default::default()
+        });
+        // Simulate a durable snapshot round trip instead of reconstructing from
+        // current deployment configuration at worker restart.
+        let snapshot: SessionConfigSnapshot = serde_json::from_value(
+            serde_json::to_value(SessionConfigSnapshot::capture(&config)).unwrap(),
+        )
+        .unwrap();
+        let mut restored = SessionConfig::default();
+        snapshot.apply_to(&mut restored).unwrap();
+        assert_eq!(restored.channel_hooks, config.channel_hooks);
+        onchain.channel.version = 2;
+        onchain.channel.status = STATUS_SEALED;
+        onchain.channel.settlement.settled = 0;
+        onchain.channel.settlement.payout_watermark = 0;
+        let treasury = Pubkey::new_unique();
+        let token = config.token_program.unwrap();
+        let preimage = bound_preimage(&restored, &onchain).unwrap();
+        let (base, _) = channel::build_distribute_ix_for_program(
+            &onchain,
+            &treasury,
+            &token,
+            &preimage,
+            &config.channel_program.unwrap(),
+        );
+        let ix = bound_distribution_instruction(
+            &restored,
+            &onchain,
+            &treasury,
+            &token,
+            &clearance(&onchain),
+        )
+        .unwrap();
+        assert_eq!(ix.program_id, base.program_id);
+        assert_eq!(
+            ix.data[0],
+            pay_kit::core::payment_channels_v2::DISTRIBUTE_WITH_HOOKS_DISCRIMINATOR
+        );
+        assert_eq!(&ix.data[1..], &base.data[1..]);
+        assert_eq!(&ix.accounts[..base.accounts.len()], &base.accounts);
+        assert_eq!(ix.accounts.len(), base.accounts.len() + 6);
+        assert!(
+            ix.accounts[base.accounts.len()..]
+                .iter()
+                .all(|meta| !meta.is_signer)
+        );
+        // Distinct phase capabilities even when the target program is shared.
+        assert_ne!(
+            ix.accounts[base.accounts.len() + 1],
+            ix.accounts[base.accounts.len() + 4]
+        );
+        restored.channel_version = Some(1);
+        assert!(
+            bound_distribution_instruction(
+                &restored,
+                &onchain,
+                &treasury,
+                &token,
+                &clearance(&onchain)
+            )
+            .is_err()
+        );
+    }
+
+    /// A distribute clearance for `onchain`, as for a channel that owes no
+    /// refund.
+    fn clearance(onchain: &channel::DecodedChannel) -> DistributeClearance {
+        use pay_kit::core::payment_channel::payer_refund::{
+            RefundDeadline, SealedRefundTerms, payer_refund,
+        };
+        let terms = SealedRefundTerms {
+            channel: onchain.address,
+            payer: onchain.payer(),
+            mint: onchain.mint(),
+            token_program: Pubkey::new_unique(),
+            deposit: 0,
+            settled: 0,
+            payer_withdrawn_at: 0,
+        };
+        let deadline = RefundDeadline {
+            sealed_at: 0,
+            grace_period: 0,
+        };
+        payer_refund(&terms, None, deadline, 0).clearance().unwrap()
+    }
+
+    #[test]
+    fn a_bound_distribution_refuses_another_channels_clearance() {
+        let (_, config, onchain) = closing_fixture();
+        let mut other = onchain.clone();
+        other.address = Pubkey::new_unique();
+        let treasury = Pubkey::new_unique();
+        let token = config.token_program.unwrap();
+        assert!(
+            bound_distribution_instruction(
+                &config,
+                &onchain,
+                &treasury,
+                &token,
+                &clearance(&other)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn bound_v1_distribution_matches_v1_builder() {
+        let (_, config, onchain) = closing_fixture();
+        let treasury = Pubkey::new_unique();
+        let token = config.token_program.unwrap();
+        let preimage = bound_preimage(&config, &onchain).unwrap();
+        let v1 = channel::build_distribute_ix(&onchain, &treasury, &token, &preimage).0;
+        assert_eq!(
+            bound_distribution_instruction(
+                &config,
+                &onchain,
+                &treasury,
+                &token,
+                &clearance(&onchain)
+            )
+            .unwrap(),
+            v1
+        );
+    }
+
+    async fn assert_ordinary_v2_due_close(store: &impl ChannelStore) {
+        use pay_kit::core::payment_channels_v2::{ChannelHooks, HookAccount, HookDescriptor};
+        let (mut state, mut config, mut onchain) = closing_fixture();
+        config.channel_program = Some(
+            pay_kit::core::payment_channels_v2::PAYMENT_CHANNELS_PROGRAM_ID
+                .parse()
+                .unwrap(),
+        );
+        config.channel_version = Some(2);
+        let hook = HookDescriptor {
+            program_id: Pubkey::new_unique().to_string(),
+            entrypoint: *b"refund!!",
+            accounts: vec![HookAccount {
+                address: Pubkey::new_unique().to_string(),
+                writable: true,
+            }],
+            static_data: vec![9],
+        };
+        config.channel_hooks = Some(ChannelHooks {
+            pre_distribute: Some(hook.clone()),
+            post_distribute: Some(hook),
+            ..Default::default()
+        });
+        state.lifecycle.as_mut().unwrap().close_after = 120_000;
+        state.extra.insert(
+            "mppSessionBinding".into(),
+            serde_json::json!({
+                "version": 1,
+                "policy": null,
+                "snapshot": SessionConfigSnapshot::capture(&config),
+            }),
+        );
+        let id = state.channel_id.clone();
+        // Exercise a complete durable record, not just snapshot.apply_to.
+        let persisted: ChannelState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        store.put_channel(&id, persisted).await.unwrap();
+        let recovered = store.get_channel(&id).await.unwrap().unwrap();
+        let (_, restored) = restore_session_config(
+            &recovered,
+            "",
+            None,
+            "devnet",
+            &config.operator.parse().unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        let binding = CloseBinding::new(&recovered, &restored).unwrap();
+        let claimed = claim_due_close(
+            store,
+            &id,
+            120_000,
+            120,
+            "worker",
+            Duration::from_secs(10),
+            Some(&binding),
+        )
+        .await
+        .unwrap();
+        assert_eq!(claimed.close_requested_at, Some(120));
+        assert_eq!(
+            store
+                .get_channel(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .close_requested_at,
+            Some(120),
+        );
+
+        // The real candidate builder must verify mint ownership and retain the
+        // V2 program and both mandatory distribution-hook account groups.
+        let token = restored.token_program.unwrap();
+        // Served for both the mint and the payer's refund account reads.
+        let refund_data = live_refund_account_data(&onchain);
+        let app = Router::new().route(
+            "/",
+            axum::routing::post(
+                move |axum::Json(request): axum::Json<serde_json::Value>| async move {
+                    assert_eq!(request["method"], "getMultipleAccounts");
+                    axum::Json(serde_json::json!({
+                        "jsonrpc": "2.0", "id": request["id"],
+                        "result": {"context": {"slot": 42}, "value": [{
+                            "owner": token.to_string(), "data": [refund_data, "base64"],
+                            "lamports": 1, "executable": false, "rentEpoch": 0
+                        }]}
+                    }))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let rpc = RpcClient::new(Duration::from_secs(5)).unwrap();
+        onchain.channel.version = 2;
+        onchain.channel.status = STATUS_OPEN;
+        onchain.channel.closure_started_at = 0;
+        verify_bound_channel(&restored, &claimed, &onchain).unwrap();
+        let operator = restored.operator.parse().unwrap();
+        let treasury = Pubkey::new_unique();
+        let candidate = build_idle_close_candidate(
+            &rpc,
+            &url,
+            &claimed,
+            &onchain,
+            120,
+            &operator,
+            &treasury,
+            Some(&restored),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let program = restored.channel_program.unwrap();
+        let close = close_settlement_instructions(&claimed, &onchain, 120, &operator, &program)
+            .unwrap()
+            .unwrap()
+            .instructions;
+        assert_eq!(&candidate.instructions[..close.len()], &close);
+        assert!(close.iter().any(|ix| ix.program_id == program));
+        let preimage = bound_preimage(&restored, &onchain).unwrap();
+        let base = channel::build_distribute_ix_for_program(
+            &onchain, &treasury, &token, &preimage, &program,
+        )
+        .0;
+        let distribution = candidate.instructions.last().unwrap();
+        assert_operator_funds_no_account(&candidate.instructions, &operator);
+        assert_eq!(distribution.program_id, program);
+        assert_eq!(
+            distribution.data[0],
+            pay_kit::core::payment_channels_v2::DISTRIBUTE_WITH_HOOKS_DISCRIMINATOR
+        );
+        assert_eq!(&distribution.data[1..], &base.data[1..]);
+        assert_eq!(
+            &distribution.accounts[..base.accounts.len()],
+            &base.accounts
+        );
+        assert_eq!(distribution.accounts.len(), base.accounts.len() + 6);
+        assert_ne!(
+            distribution.accounts[base.accounts.len() + 1],
+            distribution.accounts[base.accounts.len() + 4]
+        );
+        server.abort();
+        let _ = server.await;
+        store.delete_channel(&id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ordinary_v2_persisted_due_close_builds_hooked_candidate() {
+        assert_ordinary_v2_due_close(&pay_kit::core::store::MemoryChannelStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn ordinary_v2_delivery_and_close_share_atomic_admission() {
+        use pay_kit::mpp::server::session::DeliveryRequest;
+        let (state, config) = ordinary_v2_fixture();
+        let binding = CloseBinding::new(&state, &config).unwrap();
+        let store = Arc::new(pay_kit::core::store::MemoryChannelStore::new());
+        let id = state.channel_id.clone();
+        store
+            .put_channel(&id, freshly_observed(state))
+            .await
+            .unwrap();
+        let server = SessionServer::new(config, store.clone());
+        let mut delivery = DeliveryRequest::new(&id, 1);
+        delivery.expires_at = Some(2);
+        server.begin_delivery(delivery).await.unwrap();
+        assert!(
+            claim_due_close(
+                &store,
+                &id,
+                1000,
+                1,
+                "worker",
+                Duration::from_secs(1),
+                Some(&binding),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            store
+                .get_channel(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .close_requested_at
+                .is_none()
+        );
+        let claimed = claim_due_close(
+            &store,
+            &id,
+            2000,
+            2,
+            "worker",
+            Duration::from_secs(1),
+            Some(&binding),
+        )
+        .await
+        .unwrap();
+        // The claim fixes the sealed amount, so an expired reservation that
+        // later tries to commit is refused rather than charged behind the seal.
+        assert_eq!(claimed.final_cumulative, Some(claimed.cumulative));
+        // Once close wins the CAS, ordinary SDK admission cannot add work,
+        // even after the close lease expires: the close marker is permanent.
+        let mut delivery = DeliveryRequest::new(&id, 1);
+        delivery.expires_at = Some(100);
+        assert!(server.begin_delivery(delivery).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn close_claim_rejects_missing_malformed_or_replaced_binding() {
+        let store = pay_kit::core::store::MemoryChannelStore::new();
+        for (original, config) in [ordinary_v2_fixture(), bound_fixture()] {
+            let binding = CloseBinding::new(&original, &config).unwrap();
+            for mutation in 0..5 {
+                let mut state = original.clone();
+                match mutation {
+                    0 => {
+                        state.extra.remove("mppSessionBinding");
+                    }
+                    1 => {
+                        state
+                            .extra
+                            .insert("mppSessionBinding".into(), serde_json::Value::Null);
+                    }
+                    2 => {
+                        state.extra.get_mut("mppSessionBinding").unwrap()["snapshot"] =
+                            serde_json::Value::Null;
+                    }
+                    3 => {
+                        state.extra.get_mut("mppSessionBinding").unwrap()["snapshot"]["amount"] =
+                            serde_json::json!(999);
+                    }
+                    _ => {
+                        state.extra.get_mut("mppSessionBinding").unwrap()["policy"] =
+                            channel_binding(&bound_fixture().0).unwrap().unwrap();
+                    }
+                }
+                let id = state.channel_id.clone();
+                store.put_channel(&id, state.clone()).await.unwrap();
+                assert!(
+                    claim_due_close(
+                        &store,
+                        &id,
+                        1000,
+                        1,
+                        "worker",
+                        Duration::from_secs(10),
+                        Some(&binding),
+                    )
+                    .await
+                    .is_err()
+                );
+                assert_eq!(
+                    serde_json::to_value(store.get_channel(&id).await.unwrap().unwrap()).unwrap(),
+                    serde_json::to_value(state).unwrap(),
+                );
+                store.delete_channel(&id).await.unwrap();
+            }
+            assert!(
+                transition_due_close(
+                    Some(original),
+                    1000,
+                    1,
+                    "worker",
+                    Duration::from_secs(10),
+                    None,
+                )
+                .is_err()
+            );
+        }
+        let mut v1 = channel_state();
+        v1.lifecycle = Some(ChannelLifecycle {
+            owner: "v1".into(),
+            close_after: 1000,
+        });
+        let claimed =
+            transition_due_close(Some(v1), 1000, 1, "worker", Duration::from_secs(10), None)
+                .unwrap();
+        assert_eq!(claimed.close_requested_at, Some(1));
+        assert!(!claimed.extra.contains_key("payDeploymentLifecycle"));
+    }
+
     fn closing_fixture() -> (ChannelState, SessionConfig, channel::DecodedChannel) {
         use pay_kit::generated::payment_channels::generated::{
             accounts::Channel, types::SettlementWatermarks,
@@ -3636,6 +4917,7 @@ mod tests {
     #[tokio::test]
     async fn dry_run_due_open_plans_close_without_persisting() {
         let (mut state, config, mut onchain) = closing_fixture();
+        let binding = CloseBinding::new(&state, &config).unwrap();
         state.lifecycle.as_mut().unwrap().close_after = 120_000;
         onchain.channel.status = STATUS_OPEN;
         onchain.channel.closure_started_at = 0;
@@ -3650,6 +4932,7 @@ mod tests {
             120,
             "worker",
             Duration::from_secs(10),
+            Some(&binding),
         )
         .unwrap();
         assert_eq!(planned.close_requested_at, Some(120));
@@ -3673,7 +4956,8 @@ mod tests {
 
     #[tokio::test]
     async fn dry_run_due_open_with_active_reservation_remains_unplanned() {
-        let (mut state, _, _) = closing_fixture();
+        let (mut state, config, _) = closing_fixture();
+        let binding = CloseBinding::new(&state, &config).unwrap();
         pay_types::deployment_policy::reserve(&mut state, "request", 1, 120_000, 130_000).unwrap();
         state.lifecycle.as_mut().unwrap().close_after = 120_000;
         assert!(state.close_requested_at.is_none());
@@ -3687,6 +4971,7 @@ mod tests {
                 120,
                 "worker",
                 Duration::from_secs(10),
+                Some(&binding),
             )
             .is_err()
         );
@@ -3699,6 +4984,7 @@ mod tests {
     #[tokio::test]
     async fn external_close_before_idle_deadline_settles_latest_voucher_in_grace() {
         let (state, config, onchain) = closing_fixture();
+        let binding = CloseBinding::new(&state, &config).unwrap();
         let store = pay_kit::core::store::MemoryChannelStore::new();
         let id = state.channel_id.clone();
         assert!(!channel_close_due(&state, 120_000));
@@ -3719,9 +5005,17 @@ mod tests {
         record_bound_close(&store, &id, &config, onchain.clone(), 120)
             .await
             .unwrap();
-        let state = claim_due_close(&store, &id, 120_000, 120, "worker", Duration::from_secs(10))
-            .await
-            .unwrap();
+        let state = claim_due_close(
+            &store,
+            &id,
+            120_000,
+            120,
+            "worker",
+            Duration::from_secs(10),
+            Some(&binding),
+        )
+        .await
+        .unwrap();
         let program = config.channel_program.unwrap();
         let actual = close_settlement_instructions(
             &state,
@@ -3731,7 +5025,8 @@ mod tests {
             &program,
         )
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .instructions;
         let expected = payment_channels::build_settle_and_seal_instructions(
             &config.operator.parse().unwrap(),
             &onchain.address,
@@ -3749,6 +5044,7 @@ mod tests {
     #[tokio::test]
     async fn external_close_preserves_marker_while_reservation_defers_and_expiry_allows_takeover() {
         let (mut state, config, onchain) = closing_fixture();
+        let binding = CloseBinding::new(&state, &config).unwrap();
         pay_types::deployment_policy::reserve(&mut state, "request", 1, 120_000, 130_000).unwrap();
         let store = pay_kit::core::store::MemoryChannelStore::new();
         let id = state.channel_id.clone();
@@ -3757,9 +5053,17 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            claim_due_close(&store, &id, 120_000, 120, "a", Duration::from_secs(10))
-                .await
-                .is_err()
+            claim_due_close(
+                &store,
+                &id,
+                120_000,
+                120,
+                "a",
+                Duration::from_secs(10),
+                Some(&binding)
+            )
+            .await
+            .is_err()
         );
         assert_eq!(
             store
@@ -3770,21 +5074,53 @@ mod tests {
                 .close_requested_at,
             Some(120)
         );
-        claim_due_close(&store, &id, 130_000, 130, "a", Duration::from_secs(10))
-            .await
-            .unwrap();
+        claim_due_close(
+            &store,
+            &id,
+            130_000,
+            130,
+            "a",
+            Duration::from_secs(10),
+            Some(&binding),
+        )
+        .await
+        .unwrap();
         assert!(
-            claim_due_close(&store, &id, 130_001, 130, "b", Duration::from_secs(10))
-                .await
-                .is_err()
+            claim_due_close(
+                &store,
+                &id,
+                130_001,
+                130,
+                "b",
+                Duration::from_secs(10),
+                Some(&binding)
+            )
+            .await
+            .is_err()
         );
-        claim_due_close(&store, &id, 140_000, 140, "b", Duration::from_secs(10))
-            .await
-            .unwrap();
+        claim_due_close(
+            &store,
+            &id,
+            140_000,
+            140,
+            "b",
+            Duration::from_secs(10),
+            Some(&binding),
+        )
+        .await
+        .unwrap();
         assert!(
-            claim_due_close(&store, &id, 140_001, 140, "a", Duration::from_secs(10))
-                .await
-                .is_err()
+            claim_due_close(
+                &store,
+                &id,
+                140_001,
+                140,
+                "a",
+                Duration::from_secs(10),
+                Some(&binding)
+            )
+            .await
+            .is_err()
         );
     }
 
@@ -3821,6 +5157,7 @@ mod tests {
     #[tokio::test]
     async fn external_sealed_close_and_terminal_tombstone_fail_closed() {
         let (mut state, config, mut onchain) = closing_fixture();
+        let binding = CloseBinding::new(&state, &config).unwrap();
         onchain.channel.status = STATUS_SEALED;
         let store = pay_kit::core::store::MemoryChannelStore::new();
         let id = state.channel_id.clone();
@@ -3845,9 +5182,17 @@ mod tests {
                 .is_err()
         );
         assert!(
-            claim_due_close(&store, &id, 120_000, 120, "a", Duration::from_secs(10))
-                .await
-                .is_err()
+            claim_due_close(
+                &store,
+                &id,
+                120_000,
+                120,
+                "a",
+                Duration::from_secs(10),
+                Some(&binding)
+            )
+            .await
+            .is_err()
         );
         assert_eq!(
             serde_json::to_value(store.get_channel(&id).await.unwrap().unwrap()).unwrap(),
@@ -3859,6 +5204,7 @@ mod tests {
     async fn external_close_waits_for_pending_setup_and_authorization() {
         use pay_kit::core::store::{PendingDelivery, PendingSetup};
         let (mut state, config, onchain) = closing_fixture();
+        let binding = CloseBinding::new(&state, &config).unwrap();
         state.pending_setup = Some(PendingSetup {
             payer_signature: "pending".into(),
             deposit: 1,
@@ -3872,9 +5218,17 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            claim_due_close(&store, &id, 120_000, 120, "a", Duration::from_secs(10))
-                .await
-                .is_err()
+            claim_due_close(
+                &store,
+                &id,
+                120_000,
+                120,
+                "a",
+                Duration::from_secs(10),
+                Some(&binding)
+            )
+            .await
+            .is_err()
         );
         assert_eq!(
             store
@@ -3905,63 +5259,133 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            claim_due_close(&store, &id, 120_000, 120, "a", Duration::from_secs(10))
-                .await
-                .is_err()
-        );
-        claim_due_close(&store, &id, 130_000, 130, "a", Duration::from_secs(10))
+            claim_due_close(
+                &store,
+                &id,
+                120_000,
+                120,
+                "a",
+                Duration::from_secs(10),
+                Some(&binding)
+            )
             .await
-            .unwrap();
+            .is_err()
+        );
+        claim_due_close(
+            &store,
+            &id,
+            130_000,
+            130,
+            "a",
+            Duration::from_secs(10),
+            Some(&binding),
+        )
+        .await
+        .unwrap();
     }
 
     async fn assert_reservation_close_exclusion(store: &impl ChannelStore) {
-        for _ in 0..20 {
-            let (state, _) = bound_fixture();
-            let id = state.channel_id.clone();
-            store.put_channel(&id, state).await.unwrap();
-            let (closed, reserved) = tokio::join!(
-                claim_due_close(store, &id, 1000, 1, "worker-a", Duration::from_secs(1)),
-                store.update_channel(
+        for ordinary in [false, true] {
+            for _ in 0..20 {
+                let (state, config) = if ordinary {
+                    ordinary_v2_fixture()
+                } else {
+                    bound_fixture()
+                };
+                let binding = CloseBinding::new(&state, &config).unwrap();
+                let id = state.channel_id.clone();
+                store.put_channel(&id, state).await.unwrap();
+                let (closed, reserved) = tokio::join!(
+                    claim_due_close(
+                        store,
+                        &id,
+                        1000,
+                        1,
+                        "worker-a",
+                        Duration::from_secs(1),
+                        Some(&binding)
+                    ),
+                    store.update_channel(
+                        &id,
+                        Box::new(|current| {
+                            let mut state = current.unwrap();
+                            pay_types::deployment_policy::reserve(
+                                &mut state, "request", 50_000, 1000, 2000,
+                            )
+                            .map_err(|error| StoreError::Internal(error.to_string()))?;
+                            Ok(state)
+                        })
+                    ),
+                );
+                assert_ne!(
+                    closed.is_ok(),
+                    reserved.is_ok(),
+                    "only one CAS contender may own lifecycle"
+                );
+                // A crash/expired reservation is recoverable; a live close owner
+                // excludes another external job even when the global job lock differs.
+                let recovered = claim_due_close(
+                    store,
                     &id,
-                    Box::new(|current| {
-                        let mut state = current.unwrap();
-                        pay_types::deployment_policy::reserve(
-                            &mut state, "request", 50_000, 1000, 2000,
-                        )
-                        .map_err(|error| StoreError::Internal(error.to_string()))?;
-                        Ok(state)
-                    })
-                ),
-            );
-            assert_ne!(
-                closed.is_ok(),
-                reserved.is_ok(),
-                "only one CAS contender may own lifecycle"
-            );
-            // A crash/expired reservation is recoverable; a live close owner
-            // excludes another external job even when the global job lock differs.
-            let recovered =
-                claim_due_close(store, &id, 2001, 2, "worker-b", Duration::from_secs(1))
-                    .await
-                    .unwrap();
-            assert!(recovered.close_requested_at.is_some());
-            assert!(
-                claim_due_close(store, &id, 2002, 2, "worker-c", Duration::from_secs(1))
-                    .await
-                    .is_err()
-            );
-            claim_due_close(store, &id, 2500, 2, "worker-b", Duration::from_secs(1))
+                    2001,
+                    2,
+                    "worker-b",
+                    Duration::from_secs(1),
+                    Some(&binding),
+                )
                 .await
                 .unwrap();
-            assert!(
-                claim_due_close(store, &id, 3002, 3, "worker-c", Duration::from_secs(1))
+                assert!(recovered.close_requested_at.is_some());
+                assert!(
+                    claim_due_close(
+                        store,
+                        &id,
+                        2002,
+                        2,
+                        "worker-c",
+                        Duration::from_secs(1),
+                        Some(&binding)
+                    )
                     .await
                     .is_err()
-            );
-            claim_due_close(store, &id, 3501, 3, "worker-c", Duration::from_secs(1))
+                );
+                claim_due_close(
+                    store,
+                    &id,
+                    2500,
+                    2,
+                    "worker-b",
+                    Duration::from_secs(1),
+                    Some(&binding),
+                )
                 .await
                 .unwrap();
-            store.delete_channel(&id).await.unwrap();
+                assert!(
+                    claim_due_close(
+                        store,
+                        &id,
+                        3002,
+                        3,
+                        "worker-c",
+                        Duration::from_secs(1),
+                        Some(&binding)
+                    )
+                    .await
+                    .is_err()
+                );
+                claim_due_close(
+                    store,
+                    &id,
+                    3501,
+                    3,
+                    "worker-c",
+                    Duration::from_secs(1),
+                    Some(&binding),
+                )
+                .await
+                .unwrap();
+                store.delete_channel(&id).await.unwrap();
+            }
         }
     }
 
@@ -3982,32 +5406,29 @@ mod tests {
         .await
         .unwrap();
         assert_reservation_close_exclusion(&store).await;
+        assert_ordinary_v2_due_close(&store).await;
     }
 
     #[test]
-    fn resource_cleanup_is_due_when_channel_is_spent_or_terminal() {
+    fn resource_cleanup_waits_for_a_terminal_channel() {
         let mut state = channel_state();
-        assert!(!resource_cleanup_required(&state, 1_000));
-
+        // An idle close intent, a frozen close amount and a spent deposit are
+        // all reversible until the close transaction lands.
         state.deposit = 10;
         state.cumulative = 10;
         state.lifecycle = Some(ChannelLifecycle {
             owner: "worker".into(),
             close_after: 1_250,
         });
-        assert!(!resource_cleanup_required(&state, 1_000));
-        assert!(resource_cleanup_required(&state, 1_250));
-
-        state.extra.insert(
-            RESOURCE_CLEANUP_COMPLETED_AT.into(),
-            serde_json::Value::from(1),
-        );
-        assert!(resource_cleanup_required(&state, 1_250));
-
-        state.extra.clear();
-        state.cumulative = 0;
         state.close_requested_at = Some(1);
-        assert!(resource_cleanup_required(&state, 1_000));
+        state.final_cumulative = Some(10);
+        for status in [None, Some(STATUS_OPEN), Some(STATUS_CLOSING)] {
+            assert!(!resource_cleanup_terminal(&state, status), "{status:?}");
+        }
+        assert!(resource_cleanup_terminal(&state, Some(STATUS_SEALED)));
+        assert!(resource_cleanup_terminal(&state, Some(STATUS_DISTRIBUTED)));
+        state.sealed = true;
+        assert!(resource_cleanup_terminal(&state, None));
     }
 
     #[test]
@@ -4021,6 +5442,27 @@ mod tests {
 
         assert!(!record_resource_cleanup(&mut state, 2_000, 500, 0));
         assert!(record_resource_cleanup(&mut state, 2_500, 500, 0));
+    }
+
+    #[test]
+    fn completed_cleanup_reopens_when_a_late_resource_is_observed() {
+        let mut state = channel_state();
+        state.close_requested_at = Some(1);
+        assert!(!record_resource_cleanup(&mut state, 1_000, 500, 0));
+        assert!(record_resource_cleanup(&mut state, 1_500, 500, 0));
+        assert!(state.extra.contains_key(RESOURCE_CLEANUP_COMPLETED_AT));
+
+        // A resource that became visible after completion must block deletion
+        // and restart the quiet window.
+        assert!(!record_resource_cleanup(&mut state, 1_600, 500, 1));
+        assert!(!state.extra.contains_key(RESOURCE_CLEANUP_COMPLETED_AT));
+        assert!(!state.extra.contains_key(RESOURCE_CLEANUP_EMPTY_SINCE));
+
+        assert!(!record_resource_cleanup(&mut state, 1_700, 500, 0));
+        assert!(!record_resource_cleanup(&mut state, 2_199, 500, 0));
+        assert!(record_resource_cleanup(&mut state, 2_200, 500, 0));
+        // A further empty scan keeps the completion.
+        assert!(record_resource_cleanup(&mut state, 2_300, 500, 0));
     }
 
     #[test]
@@ -4287,6 +5729,970 @@ mod tests {
         );
     }
 
+    /// Serve JSON-RPC from `respond`, which maps a request to its `result`.
+    async fn spawn_rpc(
+        respond: impl Fn(&serde_json::Value) -> serde_json::Value + Clone + Send + Sync + 'static,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let app = Router::new().route(
+            "/",
+            axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+                let respond = respond.clone();
+                async move {
+                    axum::Json(serde_json::json!({
+                        "jsonrpc": "2.0", "id": request["id"], "result": respond(&request)
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, server)
+    }
+
+    /// Every account read returns null; finalized reads answer at `finalized_slot`.
+    async fn absent_everywhere(finalized_slot: u64) -> (String, tokio::task::JoinHandle<()>) {
+        spawn_rpc(move |request| {
+            assert_eq!(request["method"], "getMultipleAccounts");
+            let slot = if request["params"][1]["commitment"] == "finalized" {
+                finalized_slot
+            } else {
+                u64::MAX
+            };
+            serde_json::json!({"context": {"slot": slot}, "value": [null]})
+        })
+        .await
+    }
+
+    fn authorization(id: &str, amount: u64, cumulative: u64) -> AuthorizationRequest {
+        AuthorizationRequest {
+            authorization_id: id.into(),
+            request_fingerprint: format!("{id}-fingerprint"),
+            amount,
+            cumulative,
+            lease: Duration::from_secs(300),
+            now: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn absent_channel_cleanup_keeps_work_admitted_after_the_snapshot() {
+        let store = pay_kit::core::store::MemoryChannelStore::new();
+        let state = channel_state();
+        let id = state.channel_id.clone();
+        store.put_channel(&id, state).await.unwrap();
+
+        // The reconciliation snapshot sees nothing in flight, then a request
+        // is admitted before the cleanup runs.
+        let snapshot = store.get_channel(&id).await.unwrap().unwrap();
+        assert!(!snapshot.has_in_flight_authorization());
+        let reserved = store
+            .reserve_authorization(
+                &id,
+                None,
+                authorization("late", 100, 100),
+                Box::new(|_| Ok(None)),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(reserved, BatchReservation::Reserved(_)));
+        assert_eq!(
+            delete_fenced_channel(&store, &id).await.unwrap(),
+            FencedDelete::InFlight
+        );
+        let kept = store.get_channel(&id).await.unwrap().unwrap();
+        assert_eq!(kept.pending_deliveries.len(), 1);
+        assert!(!kept.sealed && kept.close_requested_at.is_none());
+
+        // With nothing in flight the record goes, and is fenced on the way:
+        // a request racing the delete is refused, never admitted.
+        let quiet = channel_state();
+        let quiet_id = quiet.channel_id.clone();
+        store.put_channel(&quiet_id, quiet).await.unwrap();
+        let fenced = retain_sealed_record(&store, &quiet_id).await;
+        assert!(fenced.is_ok());
+        let refused = store
+            .reserve_authorization(
+                &quiet_id,
+                None,
+                authorization("racing", 100, 100),
+                Box::new(|_| Ok(None)),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(refused, BatchReservation::Closing));
+        assert_eq!(
+            delete_fenced_channel(&store, &quiet_id).await.unwrap(),
+            FencedDelete::Deleted
+        );
+        assert!(store.get_channel(&quiet_id).await.unwrap().is_none());
+        assert_eq!(
+            delete_fenced_channel(&store, &quiet_id).await.unwrap(),
+            FencedDelete::Deleted
+        );
+    }
+
+    #[tokio::test]
+    async fn one_absent_read_never_deletes_a_live_v1_session() {
+        let rpc = RpcClient::new(Duration::from_secs(5)).unwrap();
+        let mut state = channel_state();
+        state.open_slot = Some(1_000);
+        let window = payment_channels::OPEN_SLOT_WINDOW;
+        for (finalized_slot, expected) in [
+            // A stale or lagging node cannot prove the channel is gone.
+            (1_000 + window, StoreDisposition::Keep),
+            // Past the open window a finalized null is a reclaimed channel.
+            (1_001 + window, StoreDisposition::Delete),
+        ] {
+            let (url, server) = absent_everywhere(finalized_slot).await;
+            let result = reconcile_channel(
+                &rpc,
+                &url,
+                state.clone(),
+                0,
+                0,
+                &Pubkey::new_unique(),
+                &Pubkey::new_unique(),
+                None,
+            )
+            .await
+            .unwrap();
+            server.abort();
+            assert_eq!(result.store_disposition, expected, "slot {finalized_slot}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_close_is_finished_only_once_finalized() {
+        use base64::Engine;
+        let program = payment_channels::default_program_id();
+        let account = move |status: u8| {
+            let mut data = vec![0; channel::CHANNEL_ACCOUNT_SIZE];
+            data[0] = 1;
+            data[1] = 1;
+            data[3] = status;
+            serde_json::json!({
+                "owner": program.to_string(),
+                "data": [base64::engine::general_purpose::STANDARD.encode(data), "base64"]
+            })
+        };
+        let rpc = RpcClient::new(Duration::from_secs(5)).unwrap();
+        for (finalized_status, expected) in [
+            // The distribution is not final yet, or a fork dropped it.
+            (STATUS_CLOSING, StoreDisposition::Keep),
+            (STATUS_OPEN, StoreDisposition::Keep),
+            (
+                STATUS_DISTRIBUTED,
+                StoreDisposition::Expire {
+                    newly_finalized: true,
+                },
+            ),
+        ] {
+            let (url, server) = spawn_rpc(move |request| {
+                let status = if request["params"][1]["commitment"] == "finalized" {
+                    finalized_status
+                } else {
+                    STATUS_DISTRIBUTED
+                };
+                serde_json::json!({"context": {"slot": 1}, "value": [account(status)]})
+            })
+            .await;
+            let result = reconcile_channel(
+                &rpc,
+                &url,
+                channel_state(),
+                0,
+                0,
+                &Pubkey::new_unique(),
+                &Pubkey::new_unique(),
+                None,
+            )
+            .await
+            .unwrap();
+            server.abort();
+            assert_eq!(result.store_disposition, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn one_absent_read_never_deletes_a_batch_ledger() {
+        let rpc = RpcClient::new(Duration::from_secs(5)).unwrap();
+        let mut state = channel_state();
+        state.open_slot = Some(1_000);
+        let window = payment_channels::OPEN_SLOT_WINDOW;
+        for (finalized_slot, expected) in [(1_000 + window, false), (1_001 + window, true)] {
+            let (url, server) = absent_everywhere(finalized_slot).await;
+            let result = reconcile_batch_channel(
+                &rpc,
+                &url,
+                state.clone(),
+                None,
+                0,
+                0,
+                &Pubkey::new_unique(),
+                &Pubkey::new_unique(),
+                &HashMap::new(),
+                None,
+            )
+            .await
+            .unwrap();
+            server.abort();
+            assert_eq!(result.delete_absent, expected, "slot {finalized_slot}");
+        }
+    }
+
+    /// A batch record and its payer-closed V1 channel with an empty payout plan.
+    fn batch_closing_fixture() -> (ChannelState, channel::DecodedChannel, Pubkey) {
+        use pay_kit::generated::payment_channels::generated::{
+            accounts::Channel, types::SettlementWatermarks,
+        };
+        let operator = Pubkey::new_unique();
+        let mut state = channel_state();
+        state.cumulative = 300;
+        state.highest_voucher_signature = Some(bs58::encode([5_u8; 64]).into_string());
+        state.highest_voucher_expires_at = Some(10_000);
+        let address = |key: &Pubkey| payment_channels::to_address(key);
+        let onchain = channel::DecodedChannel {
+            address: state.channel_id.parse().unwrap(),
+            channel: Channel {
+                discriminator: 1,
+                version: 1,
+                bump: 1,
+                status: STATUS_CLOSING,
+                salt: 0,
+                deposit: 1_000,
+                settlement: SettlementWatermarks {
+                    settled: 100,
+                    payout_watermark: 0,
+                },
+                closure_started_at: 1_000,
+                payer_withdrawn_at: 0,
+                grace_period: 100,
+                distribution_hash: payment_channels::distribution_hash(&[]),
+                payer: address(&state.payer.parse().unwrap()),
+                payee: address(&operator),
+                authorized_signer: address(&state.authorized_signer.parse().unwrap()),
+                mint: address(&Pubkey::new_unique()),
+                rent_payer: address(&operator),
+                open_slot: state.open_slot.unwrap(),
+            },
+        };
+        (state, onchain, operator)
+    }
+
+    async fn reconcile_closing_batch(
+        state: ChannelState,
+        onchain: &channel::DecodedChannel,
+        operator: &Pubkey,
+        now: i64,
+    ) -> Result<BatchReconcileResult, JobError> {
+        reconcile_batch_with_refund_account(state, onchain, operator, now, None, true).await
+    }
+
+    /// Base64 of an initialized token account the payer of `onchain` holds
+    /// for its mint: a refund account the kit's check finds payable.
+    fn live_refund_account_data(onchain: &channel::DecodedChannel) -> String {
+        use base64::Engine as _;
+        let mut data = vec![0u8; 165];
+        data[..32].copy_from_slice(onchain.mint().as_ref());
+        data[32..64].copy_from_slice(onchain.payer().as_ref());
+        data[108] = 1;
+        base64::engine::general_purpose::STANDARD.encode(data)
+    }
+
+    /// Reconcile against an RPC whose only account read is the payer's
+    /// refund account, live or closed.
+    async fn reconcile_batch_with_refund_account(
+        state: ChannelState,
+        onchain: &channel::DecodedChannel,
+        operator: &Pubkey,
+        now: i64,
+        distribution_threshold_base_units: Option<u64>,
+        refund_live: bool,
+    ) -> Result<BatchReconcileResult, JobError> {
+        let token = pay_api_core::ata::SPL_TOKEN_PROGRAM_ID;
+        let refund =
+            pay_api_core::ata::associated_token_address(&onchain.payer(), &onchain.mint(), &token);
+        let refund_data = live_refund_account_data(onchain);
+        let (url, server) = spawn_rpc(move |request| {
+            assert_eq!(request["method"], "getMultipleAccounts");
+            assert_eq!(request["params"][0][0], refund.to_string());
+            let account = refund_live.then(
+                || serde_json::json!({"owner": token.to_string(), "data": [refund_data, "base64"]}),
+            );
+            serde_json::json!({"context": {"slot": 1}, "value": [account]})
+        })
+        .await;
+        let rpc = RpcClient::new(Duration::from_secs(5)).unwrap();
+        let token_programs = HashMap::from([(onchain.mint(), token)]);
+        let result = reconcile_batch_channel(
+            &rpc,
+            &url,
+            state,
+            Some(onchain.clone()),
+            now,
+            0,
+            operator,
+            &Pubkey::new_unique(),
+            &token_programs,
+            distribution_threshold_base_units,
+        )
+        .await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn payer_close_waits_for_in_flight_batch_work_and_seals_the_frozen_watermark() {
+        let (mut state, onchain, operator) = batch_closing_fixture();
+        state
+            .pending_deliveries
+            .push(pay_kit::core::store::PendingDelivery {
+                delivery_id: "in-flight".into(),
+                amount: 50,
+                sequence: 0,
+                expires_at: 1_050,
+                request_fingerprint: None,
+                handler_succeeded: false,
+            });
+        let store = pay_kit::core::store::MemoryChannelStore::new();
+        store
+            .put_channel(&state.channel_id, state.clone())
+            .await
+            .unwrap();
+
+        // In grace with a live reservation: the close is recorded so no new
+        // work is admitted, but nothing is frozen or sealed yet.
+        let fenced = fence_batch_close(&store, state.clone(), &onchain, 1_010, false)
+            .await
+            .unwrap();
+        assert_eq!(fenced.close_requested_at, Some(1_000));
+        assert_eq!(fenced.final_cumulative, None);
+        let deferred = reconcile_closing_batch(fenced, &onchain, &operator, 1_010)
+            .await
+            .unwrap();
+        assert!(deferred.candidate.is_none());
+
+        // The handler commits its charge, then the next pass freezes and seals it.
+        store
+            .update_channel(
+                &state.channel_id,
+                Box::new(|current| {
+                    let mut state = current.unwrap();
+                    state.pending_deliveries.clear();
+                    state.cumulative = 350;
+                    Ok(state)
+                }),
+            )
+            .await
+            .unwrap();
+        let current = store.get_channel(&state.channel_id).await.unwrap().unwrap();
+        let fenced = fence_batch_close(&store, current, &onchain, 1_020, false)
+            .await
+            .unwrap();
+        assert_eq!(fenced.final_cumulative, Some(350));
+        let candidate = reconcile_closing_batch(fenced, &onchain, &operator, 1_020)
+            .await
+            .unwrap()
+            .candidate
+            .unwrap();
+        assert_eq!(candidate.kind, BatchCandidateKind::FinalizeClose);
+        assert_eq!(candidate.settled_on_chain, 350);
+    }
+
+    /// The worker never funds an account creation: every ATA create it
+    /// would pay for is rent a payer can reclaim by closing the account.
+    fn assert_operator_funds_no_account(
+        instructions: &[solana_instruction::Instruction],
+        operator: &Pubkey,
+    ) {
+        let ata_program = payment_channels::to_address(&pay_api_core::ata::ATA_PROGRAM_ID);
+        assert!(
+            !instructions.iter().any(|ix| ix.program_id == ata_program
+                && ix.accounts.first().map(|meta| meta.pubkey)
+                    == Some(payment_channels::to_address(operator))),
+            "operator-funded account create"
+        );
+    }
+
+    fn distributes(instructions: &[solana_instruction::Instruction]) -> bool {
+        use pay_kit::generated::payment_channels::generated::instructions::DISTRIBUTE_DISCRIMINATOR;
+        instructions
+            .iter()
+            .any(|ix| ix.data.first() == Some(&DISTRIBUTE_DISCRIMINATOR) && ix.accounts.len() >= 11)
+    }
+
+    #[tokio::test]
+    async fn batch_distribution_never_funds_the_payer_refund_account() {
+        let (state, mut onchain, operator) = batch_closing_fixture();
+        let mut frozen = state.clone();
+        frozen.freeze_watermark_at(frozen.cumulative);
+        let mut settled = state.clone();
+        settled.cumulative = 100;
+        settled.freeze_watermark_at(100);
+        let past = onchain.close_deadline();
+        // Every case refunds the payer (deposit 1000 above what settles), so
+        // the payout reads its refund account.
+        let cases = [
+            (STATUS_SEALED, settled.clone(), 0),
+            (STATUS_CLOSING, frozen, 1_010),
+            (STATUS_CLOSING, settled, past),
+        ];
+        for (status, state, now) in cases {
+            onchain.channel.status = status;
+            // Live refund account: the payout rides along, with no create.
+            let live = reconcile_batch_with_refund_account(
+                state.clone(),
+                &onchain,
+                &operator,
+                now,
+                Some(1),
+                true,
+            )
+            .await
+            .unwrap()
+            .candidate
+            .unwrap();
+            assert!(distributes(&live.instructions), "status {status}");
+            assert_operator_funds_no_account(&live.instructions, &operator);
+
+            // Closed by the payer: the claim or seal lands alone and the
+            // record stays for the payout once the payer recreates it.
+            let closed = reconcile_batch_with_refund_account(
+                state,
+                &onchain,
+                &operator,
+                now,
+                Some(1),
+                false,
+            )
+            .await
+            .unwrap();
+            assert_operator_funds_no_account(
+                closed
+                    .candidate
+                    .as_ref()
+                    .map_or(&[][..], |candidate| &candidate.instructions),
+                &operator,
+            );
+            match closed.candidate {
+                None => assert_eq!(status, STATUS_SEALED),
+                Some(candidate) => {
+                    assert!(!distributes(&candidate.instructions), "status {status}");
+                    assert!(!candidate.instructions.is_empty());
+                    assert!(matches!(candidate.store_action, BatchStoreAction::Keep));
+                    assert_ne!(candidate.kind, BatchCandidateKind::ClaimAndPayout);
+                    assert!(!candidate.after.rent_unclaimed, "not distributed");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_payout_that_refunds_nothing_never_waits_for_the_refund_account() {
+        let (state, onchain, operator) = batch_closing_fixture();
+        let mut open = onchain.clone();
+        open.channel.status = STATUS_OPEN;
+        // Exactly the deposit settles at the seal: nothing to refund.
+        let mut exact = onchain.clone();
+        exact.channel.deposit = state.cumulative;
+        let mut sealed_exact = exact.clone();
+        sealed_exact.channel.status = STATUS_SEALED;
+        sealed_exact.channel.settlement.settled = state.cumulative;
+        // The payer already withdrew its headroom.
+        let mut withdrawn = sealed_exact.clone();
+        withdrawn.channel.deposit = 1_000;
+        withdrawn.channel.payer_withdrawn_at = 1;
+        // A payer close in grace settles the frozen watermark.
+        let mut frozen = state.clone();
+        frozen.freeze_watermark_at(frozen.cumulative);
+        let cases = [
+            ("open claim and payout", &state, open, 0),
+            ("exact settle and seal", &frozen, exact, 1_010),
+            ("sealed at its deposit", &state, sealed_exact, 0),
+            ("sealed after withdrawal", &state, withdrawn, 0),
+        ];
+        for (case, state, onchain, now) in cases {
+            let candidate = reconcile_batch_with_refund_account(
+                state.clone(),
+                &onchain,
+                &operator,
+                now,
+                Some(1),
+                false,
+            )
+            .await
+            .unwrap()
+            .candidate
+            .unwrap_or_else(|| panic!("{case}: no candidate"));
+            assert!(distributes(&candidate.instructions), "{case}");
+            assert_operator_funds_no_account(&candidate.instructions, &operator);
+        }
+
+        // Positive control: with a refund due the same sealed payout waits.
+        let mut refunding = onchain;
+        refunding.channel.status = STATUS_SEALED;
+        refunding.channel.settlement.settled = state.cumulative;
+        let deferred =
+            reconcile_batch_with_refund_account(state, &refunding, &operator, 0, Some(1), false)
+                .await
+                .unwrap();
+        assert!(deferred.candidate.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_idle_close_that_refunds_nothing_distributes_past_a_closed_refund_account() {
+        let (state, mut onchain, operator) = batch_closing_fixture();
+        onchain.channel.status = STATUS_OPEN;
+        onchain.channel.closure_started_at = 0;
+        let rpc = RpcClient::new(Duration::from_secs(5)).unwrap();
+        // Every account read is null: the payer's refund account is closed.
+        let (url, server) = absent_everywhere(0).await;
+        let treasury = Pubkey::new_unique();
+        let close = |onchain: channel::DecodedChannel| {
+            let (rpc, url, state) = (&rpc, url.clone(), state.clone());
+            async move {
+                build_idle_close_candidate(
+                    rpc, &url, &state, &onchain, 120, &operator, &treasury, None,
+                )
+                .await
+                .unwrap()
+                .unwrap()
+            }
+        };
+
+        // The close settles exactly the deposit, so distribute refunds
+        // nothing and rides along.
+        let mut exact = onchain.clone();
+        exact.channel.deposit = state.cumulative;
+        let candidate = close(exact).await;
+        assert!(distributes(&candidate.instructions));
+        assert_eq!(candidate.kind, CandidateKind::IdleClose);
+
+        // Positive control: headroom is refunded, so only the close lands.
+        let candidate = close(onchain).await;
+        assert!(!distributes(&candidate.instructions));
+        assert_eq!(candidate.kind, CandidateKind::Watermark);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_channel_sealed_below_its_accepted_cumulative_is_distributed_and_reports_the_loss() {
+        let (state, mut onchain, operator) = batch_closing_fixture();
+        // A permissionless seal landed before the worker read Closing: 300
+        // was accepted and served, only 100 is settled on chain, and a sealed
+        // channel can never settle more.
+        onchain.channel.status = STATUS_SEALED;
+        assert!(state.cumulative > onchain.channel.settlement.settled);
+        let candidate = reconcile_closing_batch(state.clone(), &onchain, &operator, 0)
+            .await
+            .unwrap()
+            .candidate
+            .unwrap();
+        assert_eq!(candidate.kind, BatchCandidateKind::Payout);
+        assert!(distributes(&candidate.instructions));
+        assert_eq!(candidate.settled_on_chain, 100);
+        assert_eq!(candidate.forfeited_accepted, 200);
+        assert!(candidate.after.rent_unclaimed, "distributed");
+
+        // Positive control: fully settled, the same payout forfeits nothing.
+        let mut settled = state;
+        settled.cumulative = onchain.channel.settlement.settled;
+        let candidate = reconcile_closing_batch(settled, &onchain, &operator, 0)
+            .await
+            .unwrap()
+            .candidate
+            .unwrap();
+        assert_eq!(candidate.kind, BatchCandidateKind::Payout);
+        assert_eq!(candidate.forfeited_accepted, 0);
+        assert!(matches!(
+            candidate.store_action,
+            BatchStoreAction::MarkFinalized
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_distributed_observation_fences_the_record_it_refreshes() {
+        let (mut state, mut onchain, operator) = batch_closing_fixture();
+        state.cumulative = 100;
+        let store = pay_kit::core::store::MemoryChannelStore::new();
+        let id = state.channel_id.clone();
+        let reserve = |id: String, cumulative| {
+            let store = &store;
+            async move {
+                store
+                    .reserve_authorization(
+                        &id,
+                        None,
+                        authorization(&format!("voucher-{cumulative}"), 50, cumulative),
+                        Box::new(|_| Ok(None)),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        store.put_channel(&id, state.clone()).await.unwrap();
+
+        // The worker missed Closing and first reads the channel distributed.
+        onchain.channel.status = STATUS_DISTRIBUTED;
+        let observed = reconcile_closing_batch(state.clone(), &onchain, &operator, 0)
+            .await
+            .unwrap()
+            .observed
+            .unwrap();
+        update_batch_settled_watermark(&store, &id, observed, Some(40), 5)
+            .await
+            .unwrap();
+        let fenced = store.get_channel(&id).await.unwrap().unwrap();
+        assert_eq!(fenced.onchain_observed_at(), 5);
+        assert!(fenced.sealed, "a fresh snapshot of a distributed channel");
+        assert!(matches!(
+            reserve(id.clone(), 150).await,
+            BatchReservation::Closing
+        ));
+
+        // An open observation refreshes the snapshot and keeps admitting.
+        let open = channel_state();
+        let open_id = open.channel_id.clone();
+        store.put_channel(&open_id, open).await.unwrap();
+        onchain.channel.status = STATUS_OPEN;
+        onchain.channel.closure_started_at = 0;
+        update_batch_settled_watermark(
+            &store,
+            &open_id,
+            ChainObservation::of(&onchain, 5),
+            Some(40),
+            5,
+        )
+        .await
+        .unwrap();
+        assert!(!store.get_channel(&open_id).await.unwrap().unwrap().sealed);
+        assert!(matches!(
+            reserve(open_id, 50).await,
+            BatchReservation::Reserved(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn observations_go_through_the_kit_admission_snapshot() {
+        let (_, mut onchain, _) = batch_closing_fixture();
+        let store = pay_kit::core::store::MemoryChannelStore::new();
+        let state = channel_state();
+        let id = state.channel_id.clone();
+        store.put_channel(&id, state).await.unwrap();
+        let read = || {
+            let (store, id) = (&store, id.clone());
+            async move { store.get_channel(&id).await.unwrap().unwrap() }
+        };
+
+        // An open read renews the snapshot the gateway admits on, not just
+        // `onchain_checked_at`.
+        onchain.channel.status = STATUS_OPEN;
+        onchain.channel.closure_started_at = 0;
+        let outcome = update_batch_settled_watermark(
+            &store,
+            &id,
+            ChainObservation::of(&onchain, 100),
+            Some(50),
+            100,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, ObservationOutcome::Fresh);
+        let recorded = read().await;
+        assert_eq!(recorded.onchain_observed_at(), 100);
+        assert_eq!(recorded.onchain_observed_slot(), 50);
+        assert!(recorded.close_requested_at.is_none());
+
+        // A lagging node's open read never renews it.
+        let outcome = update_batch_settled_watermark(
+            &store,
+            &id,
+            ChainObservation::of(&onchain, 200),
+            Some(49),
+            200,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, ObservationOutcome::Behind { recorded: 50 });
+        assert_eq!(read().await.onchain_observed_at(), 100);
+
+        // A closing read records the close even from a lagging node.
+        onchain.channel.status = STATUS_CLOSING;
+        onchain.channel.closure_started_at = 150;
+        update_batch_settled_watermark(
+            &store,
+            &id,
+            ChainObservation::of(&onchain, 300),
+            Some(48),
+            300,
+        )
+        .await
+        .unwrap();
+        let closing = read().await;
+        assert_eq!(closing.close_requested_at, Some(150));
+        assert!(!closing.sealed);
+
+        // A settlement-only update moves the watermark and nothing else.
+        update_batch_settled_watermark(
+            &store,
+            &id,
+            ChainObservation {
+                settled: 7,
+                lifecycle: None,
+            },
+            None,
+            400,
+        )
+        .await
+        .unwrap();
+        let settled = read().await;
+        assert!(settled.settled_on_chain >= 7);
+        assert_eq!(settled.onchain_observed_at(), 100);
+    }
+
+    #[tokio::test]
+    async fn a_seal_landed_by_another_crank_leaves_only_the_payout() {
+        use pay_kit::generated::payment_channels::generated::instructions::{
+            DISTRIBUTE_DISCRIMINATOR, SEAL_DISCRIMINATOR,
+        };
+        let (mut state, mut onchain, operator) = batch_closing_fixture();
+        state.cumulative = 100;
+        state.freeze_watermark_at(100);
+        let past = onchain.close_deadline();
+        let kinds = |instructions: &[solana_instruction::Instruction]| {
+            instructions
+                .iter()
+                .filter(|ix| {
+                    ix.program_id
+                        == payment_channels::to_address(&payment_channels::default_program_id())
+                })
+                .map(|ix| ix.data[0])
+                .collect::<Vec<_>>()
+        };
+
+        // The pass that reads Closing past grace pairs seal with distribute.
+        let first = reconcile_closing_batch(state.clone(), &onchain, &operator, past)
+            .await
+            .unwrap()
+            .candidate
+            .unwrap();
+        assert_eq!(
+            kinds(&first.instructions),
+            vec![SEAL_DISCRIMINATOR, DISTRIBUTE_DISCRIMINATOR]
+        );
+
+        // A permissionless seal lands first, so that transaction fails. The
+        // next pass reads Sealed and submits distribute alone, finishing the
+        // record only once it confirms.
+        onchain.channel.status = STATUS_SEALED;
+        let retry = reconcile_closing_batch(state.clone(), &onchain, &operator, past)
+            .await
+            .unwrap()
+            .candidate
+            .unwrap();
+        assert_eq!(kinds(&retry.instructions), vec![DISTRIBUTE_DISCRIMINATOR]);
+        assert!(matches!(
+            retry.store_action,
+            BatchStoreAction::MarkFinalized
+        ));
+        // Session closes plan the same way: nothing precedes the distribute.
+        assert!(
+            close_settlement_instructions(
+                &state,
+                &onchain,
+                past,
+                &operator,
+                &payment_channels::default_program_id()
+            )
+            .unwrap()
+            .unwrap()
+            .instructions
+            .is_empty()
+        );
+
+        // Distributed but not yet reclaimable: nothing to send.
+        onchain.channel.status = STATUS_DISTRIBUTED;
+        let done = reconcile_closing_batch(state, &onchain, &operator, past)
+            .await
+            .unwrap();
+        assert!(done.candidate.is_none());
+        assert!(!done.delete_absent);
+    }
+
+    #[test]
+    fn batch_records_bound_to_another_program_are_never_reconciled() {
+        let worker = batch_worker_binding();
+        let mut state = channel_state();
+        // Records that predate bindings, and canonical-program records, are ours.
+        assert!(state.check_binding(&worker).is_ok());
+        state.set_binding(&pay_kit::core::store::ChannelBinding {
+            pay_to: Some(Pubkey::new_unique().to_string()),
+            ..worker.clone()
+        });
+        assert!(state.check_binding(&worker).is_ok());
+        state.set_binding(&pay_kit::core::store::ChannelBinding {
+            program_id: Some(Pubkey::new_unique().to_string()),
+            ..worker.clone()
+        });
+        assert!(state.check_binding(&worker).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_custom_program_channel_never_reads_as_absent() {
+        let custom = Pubkey::new_unique();
+        let mut data = vec![0; channel::CHANNEL_ACCOUNT_SIZE];
+        data[0] = 1;
+        data[1] = 1;
+        let encoded = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(&data)
+        };
+        let (url, server) = spawn_rpc(move |_| {
+            serde_json::json!({
+                "context": {"slot": u64::MAX},
+                "value": [null, {"owner": custom.to_string(), "data": [encoded, "base64"]}]
+            })
+        })
+        .await;
+        let rpc = RpcClient::new(Duration::from_secs(5)).unwrap();
+        let fetched =
+            channel::fetch_channels_each(&rpc, &url, &[Pubkey::new_unique(), Pubkey::new_unique()])
+                .await
+                .unwrap();
+        server.abort();
+        assert!(matches!(fetched[0], Ok(None)));
+        assert!(fetched[1].is_err());
+    }
+
+    #[tokio::test]
+    async fn post_grace_batch_seal_refuses_to_drop_accepted_vouchers() {
+        let (state, onchain, operator) = batch_closing_fixture();
+        let store = pay_kit::core::store::MemoryChannelStore::new();
+        store
+            .put_channel(&state.channel_id, state.clone())
+            .await
+            .unwrap();
+        let past = onchain.close_deadline();
+        let fenced = fence_batch_close(&store, state.clone(), &onchain, past, false)
+            .await
+            .unwrap();
+        assert_eq!(fenced.final_cumulative, None);
+        let error = reconcile_closing_batch(fenced.clone(), &onchain, &operator, past)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("refusing to seal below"),
+            "{error}"
+        );
+        // Even a record frozen earlier in grace is never sealed below its amount.
+        let mut frozen = fenced;
+        frozen.freeze_watermark_at(300);
+        assert!(
+            reconcile_closing_batch(frozen, &onchain, &operator, past)
+                .await
+                .is_err()
+        );
+
+        // Nothing accepted above the onchain watermark: seal and distribute.
+        let mut settled = state;
+        settled.cumulative = 100;
+        let store = pay_kit::core::store::MemoryChannelStore::new();
+        store
+            .put_channel(&settled.channel_id, settled.clone())
+            .await
+            .unwrap();
+        let fenced = fence_batch_close(&store, settled, &onchain, past, false)
+            .await
+            .unwrap();
+        assert_eq!(fenced.final_cumulative, Some(100));
+        let candidate = reconcile_closing_batch(fenced, &onchain, &operator, past)
+            .await
+            .unwrap()
+            .candidate
+            .unwrap();
+        assert_eq!(candidate.kind, BatchCandidateKind::FinalizeClose);
+        assert_eq!(candidate.settled_on_chain, 100);
+        // Seal then distribute; the worker never funds a refund account.
+        assert_eq!(candidate.instructions.len(), 2);
+    }
+
+    fn test_runtime() -> SettlementRuntime {
+        let signer: Arc<dyn TransactionSigner> = Arc::new(
+            pay_kit::mpp::solana_keychain::MemorySigner::from_bytes(&[
+                7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+                7, 7, 7, 7, 234, 74, 108, 99, 226, 156, 82, 10, 190, 245, 80, 123, 19, 46, 197,
+                249, 149, 71, 118, 174, 190, 190, 123, 146, 66, 30, 234, 105, 20, 70, 210, 44,
+            ])
+            .unwrap(),
+        );
+        SettlementRuntime {
+            session: None,
+            batch: None,
+            dry_run: false,
+            lock_ttl: 300,
+            network: "localnet".into(),
+            rpc_url: "http://127.0.0.1:1".into(),
+            treasury_owner: Pubkey::new_unique(),
+            rpc: RpcClient::new(Duration::from_secs(1)).unwrap(),
+            operator: signer.pubkey(),
+            signer,
+            confirm_timeout: Duration::from_secs(1),
+            resource_cleaner: ResourceCleaner::default(),
+            resource_cleanup_interval: Duration::from_secs(1),
+            resource_cleanup_quiet: Duration::from_secs(1),
+        }
+    }
+
+    #[test]
+    fn session_settlement_builds_with_the_cluster_version() {
+        use pay_kit::core::tx::TxVersion;
+        let runtime = test_runtime();
+        let v1 = settlement_config(&runtime, TxVersion::V1);
+        assert_eq!(v1.tx_version, TxVersion::V1);
+        assert!(v1.max_voucher_settlements_per_tx <= 14);
+        let v0 = settlement_config(&runtime, TxVersion::V0);
+        assert_eq!(v0.tx_version, TxVersion::V0);
+        assert_eq!(
+            v0.max_voucher_settlements_per_tx,
+            SettlementConfig::new(runtime.operator, runtime.signer.clone())
+                .max_voucher_settlements_per_tx
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_cluster_resolves_to_version_zero_only() {
+        use pay_kit::core::tx::TxVersion;
+        assert_eq!(
+            accepted_tx_versions("http://127.0.0.1:1").await,
+            vec![TxVersion::V0]
+        );
+    }
+
+    #[test]
+    fn a_close_too_large_for_version_zero_builds_on_a_v1_cluster() {
+        use pay_kit::core::tx::{TxVersion, build_unsigned_fitting};
+        let operator = Pubkey::new_unique();
+        // A hooked, split close exceeds V0's 1232 bytes but fits V1.
+        let close = solana_instruction::Instruction {
+            program_id: payment_channels::to_address(&payment_channels::default_program_id()),
+            accounts: vec![],
+            data: vec![0; 1_300],
+        };
+        let build = |accepted: &[TxVersion]| {
+            build_unsigned_fitting(
+                accepted,
+                &operator,
+                std::slice::from_ref(&close),
+                solana_hash::Hash::default(),
+                None,
+            )
+        };
+        assert!(build(&[TxVersion::V0]).is_err());
+        assert!(build(&[TxVersion::V0, TxVersion::V1]).is_ok());
+    }
+
     #[test]
     fn idle_close_requires_a_due_push_channel() {
         let mut state = channel_state();
@@ -4333,6 +6739,131 @@ mod tests {
         state.lifecycle.as_mut().unwrap().close_after = 120_000;
         let claimed = claim_channel_close(Some(state), 120_000, 120).unwrap();
         assert_eq!(claimed.close_requested_at, Some(120));
+    }
+
+    fn legacy_due_state(
+        channel_id: &str,
+        signer: &pay_kit::mpp::client::session::ActiveSession,
+    ) -> ChannelState {
+        let mut state = channel_state();
+        state.channel_id = channel_id.to_string();
+        state.authorized_signer = signer.authorized_signer();
+        state.deposit = 1_000;
+        state.idle_timeout_seconds = Some(60);
+        state.lifecycle = Some(ChannelLifecycle {
+            owner: "legacy-worker".into(),
+            close_after: 1_000,
+        });
+        state
+    }
+
+    fn test_session() -> pay_kit::mpp::client::session::ActiveSession {
+        const KEYPAIR: [u8; 64] = [
+            7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+            7, 7, 7, 234, 74, 108, 99, 226, 156, 82, 10, 190, 245, 80, 123, 19, 46, 197, 249, 149,
+            71, 118, 174, 190, 190, 123, 146, 66, 30, 234, 105, 20, 70, 210, 44,
+        ];
+        let signer = pay_kit::mpp::solana_keychain::MemorySigner::from_bytes(&KEYPAIR).unwrap();
+        pay_kit::mpp::client::session::ActiveSession::new(Pubkey::new_unique(), Box::new(signer))
+    }
+
+    #[tokio::test]
+    async fn legacy_close_waits_for_a_live_delivery_and_seals_its_charge() {
+        use pay_kit::mpp::protocol::intents::session::CommitPayload;
+        use pay_kit::mpp::server::session::{DeliveryRequest, SessionConfig, SessionServer};
+
+        let active = test_session();
+        let channel_id = active.channel_id_str();
+        let store = Arc::new(pay_kit::core::store::MemoryChannelStore::new());
+        store
+            .put_channel(
+                &channel_id,
+                freshly_observed(legacy_due_state(&channel_id, &active)),
+            )
+            .await
+            .unwrap();
+        let server = SessionServer::new(SessionConfig::default(), store.clone());
+        let directive = server
+            .begin_delivery(DeliveryRequest::new(&channel_id, 100))
+            .await
+            .unwrap();
+        let now = unix_now() as u64;
+
+        // The idle deadline has passed but the served delivery is still live.
+        let deferred = claim_due_close(
+            &store,
+            &channel_id,
+            1_000,
+            now,
+            "legacy-worker",
+            Duration::from_secs(10),
+            None,
+        )
+        .await;
+        assert!(deferred.is_err());
+        let stored = store.get_channel(&channel_id).await.unwrap().unwrap();
+        assert!(stored.close_requested_at.is_none());
+        assert!(stored.final_cumulative.is_none());
+
+        let voucher = active.prepare_increment(100).await.unwrap();
+        server
+            .process_commit(&CommitPayload {
+                delivery_id: directive.delivery_id,
+                voucher,
+            })
+            .await
+            .unwrap();
+
+        // The commit was activity; claim once the refreshed idle deadline passes.
+        let claimed = claim_due_close(
+            &store,
+            &channel_id,
+            (now + 3_600) * 1_000,
+            now,
+            "legacy-worker",
+            Duration::from_secs(10),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(claimed.close_requested_at, Some(now));
+        assert_eq!(claimed.cumulative, 100);
+        assert_eq!(claimed.final_cumulative, Some(100));
+        let signer: Pubkey = claimed.authorized_signer.parse().unwrap();
+        let (_, target, _) = close_voucher(&claimed, 0, &signer, now as i64).unwrap();
+        assert_eq!(target, 100);
+    }
+
+    #[test]
+    fn legacy_close_freezes_once_and_ignores_expired_reservations() {
+        let mut state = channel_state();
+        state.cumulative = 40;
+        state.lifecycle = Some(ChannelLifecycle {
+            owner: "legacy-worker".into(),
+            close_after: 1_000,
+        });
+        state
+            .pending_deliveries
+            .push(pay_kit::core::store::PendingDelivery {
+                delivery_id: "abandoned".into(),
+                amount: 10,
+                sequence: 0,
+                expires_at: 5,
+                request_fingerprint: None,
+                handler_succeeded: false,
+            });
+        // A reservation whose lease ran out cannot commit and never blocks.
+        let claimed = claim_channel_close(Some(state.clone()), 1_000, 5).unwrap();
+        assert_eq!(claimed.final_cumulative, Some(40));
+        assert_eq!(claimed.close_requested_at, Some(5));
+        // One second earlier the same reservation is live and defers the close.
+        assert!(claim_channel_close(Some(state.clone()), 1_000, 4).is_err());
+
+        // A fenced record keeps its frozen amount on later passes.
+        let mut fenced = claimed;
+        fenced.pending_deliveries[0].expires_at = 100;
+        let again = claim_channel_close(Some(fenced), 1_000, 6).unwrap();
+        assert_eq!(again.final_cumulative, Some(40));
     }
 
     #[test]

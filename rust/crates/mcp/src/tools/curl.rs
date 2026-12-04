@@ -14,6 +14,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+use crate::context::LocalFiles;
+
 /// Reusable MPP session authorizations for one MCP server connection.
 ///
 /// The `PayMcp` instance is created for one stdio MCP connection. Keys are
@@ -59,11 +61,37 @@ impl SessionCache {
 /// by the configured HTTP method and path. Including the method avoids the
 /// server's session-credential path fallback sharing a channel with another
 /// operation that happens to use the same path.
-fn session_cache_key(method: &str, resource_url: &str) -> Result<String, pay_core::Error> {
+fn session_cache_key(
+    payer: &str,
+    method: &str,
+    resource_url: &str,
+) -> Result<String, pay_core::Error> {
     let origin = pay_core::session::canonical_session_origin(resource_url)?;
     let url = reqwest::Url::parse(resource_url)
         .map_err(|error| pay_core::Error::Mpp(format!("invalid MPP session URL: {error}")))?;
-    Ok(format!("{method} {origin}{}", url.path()))
+    Ok(format!("{payer} {method} {origin}{}", url.path()))
+}
+
+/// The wallet a call pays from, partitioning reusable session credentials so
+/// one payer's authorization is never attached to another payer's request.
+fn session_payer(
+    store: &dyn pay_core::accounts::AccountsStore,
+    network_override: Option<&str>,
+    account_override: Option<&str>,
+) -> String {
+    let network = network_override.unwrap_or(pay_core::accounts::MAINNET_NETWORK);
+    let Ok(accounts) = store.load() else {
+        return String::new();
+    };
+    let account = match account_override {
+        Some(name) => accounts.named_account_for_network(network, name),
+        None => accounts
+            .account_for_network(network)
+            .map(|(_, account)| account),
+    };
+    account
+        .and_then(|account| account.pubkey.clone())
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -204,12 +232,6 @@ pub async fn run(
             "Pass either `body` or `body_file`, not both.",
         ));
     }
-    if params.body_file.is_some() && !scope.body_files {
-        return Ok(super::tool_error(
-            "`body_file` is not available on this server: it has no access to your files. \
-             Pass the body inline with `body`.",
-        ));
-    }
 
     let method = match normalize_http_method(params.method.as_deref()) {
         Ok(method) => method,
@@ -228,10 +250,18 @@ pub async fn run(
                 )));
             }
         },
-        (None, Some(path)) => match approved_body_file(&peer, &path, &method, &params.url).await {
-            Ok(body) => (Some(body.body), Some(body.content_type)),
-            Err(error) => return Ok(super::tool_error(error)),
-        },
+        (None, Some(path)) => {
+            let Some(files) = scope.local_files.as_ref() else {
+                return Ok(super::tool_error(
+                    "`body_file` is not available on this server: it has no access to your files. \
+                     Pass the body inline with `body`.",
+                ));
+            };
+            match approved_body_file(files, &peer, &path, &method, &params.url).await {
+                Ok(body) => (Some(body.body), Some(body.content_type)),
+                Err(error) => return Ok(super::tool_error(error)),
+            }
+        }
         (None, None) => (None, None),
         (Some(_), Some(_)) => unreachable!("body/body_file conflict returned above"),
     };
@@ -245,6 +275,7 @@ pub async fn run(
         RedirectPolicy::Follow
     };
 
+    let files = scope.local_files.clone();
     let response = tokio::task::spawn_blocking(move || {
         do_paid_fetch(
             &method,
@@ -261,11 +292,7 @@ pub async fn run(
     .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
     match response {
-        Ok((body, content_type)) => Ok(CallToolResult::success(body_to_mcp_content(
-            body,
-            content_type.as_deref(),
-            "Request completed.",
-        ))),
+        Ok(response) => Ok(response.into_tool_result(files.as_ref())),
         Err(err) => Ok(pay_error_to_tool_result(err)),
     }
 }
@@ -278,6 +305,7 @@ struct ApprovedBodyFile {
 /// Resolve a local body file, obtain user approval, then snapshot the approved
 /// file. A changed file is rejected rather than silently sent after approval.
 async fn approved_body_file(
+    _files: &crate::context::LocalFiles,
     peer: &rmcp::Peer<rmcp::service::RoleServer>,
     requested_path: &str,
     method: &str,
@@ -504,10 +532,15 @@ fn destination_label(url: &str) -> String {
 ///   `inlineData`, OpenAI `b64_json`, data: URLs) into files and caps the
 ///   inline size so a multi-megabyte JSON envelope never floods the context
 /// - empty body → `Content::text(empty_message)`
+///
+/// Without [`LocalFiles`] (hosted) nothing is written to disk: files are
+/// omitted with a note, and inline work is bounded by
+/// [`MAX_HOSTED_INLINE_BYTES`].
 fn body_to_mcp_content(
     body: Vec<u8>,
     content_type: Option<&str>,
     empty_message: &str,
+    files: Option<&LocalFiles>,
 ) -> Vec<Content> {
     if body.is_empty() {
         return vec![Content::text(empty_message.to_string())];
@@ -515,13 +548,19 @@ fn body_to_mcp_content(
 
     let mime = mime_from_content_type(content_type);
 
-    if mime.starts_with("image/") {
+    if mime.starts_with("image/") && (files.is_some() || body.len() <= MAX_HOSTED_INLINE_BYTES) {
         let encoded = general_purpose::STANDARD.encode(&body);
         return vec![Content::image(encoded, mime)];
     }
 
     if is_binary_content_type(&mime) {
-        return match write_body_to_tempfile(&body, &mime) {
+        let Some(files) = files else {
+            return vec![Content::text(format!(
+                "Binary response ({} bytes, {mime}) omitted: this hosted server cannot hand files to your client.",
+                body.len()
+            ))];
+        };
+        return match write_body_to_tempfile(files, &body, &mime) {
             Ok(path) => {
                 let note = Content::text(format!(
                     "Binary response ({} bytes, {mime}) written to {path}",
@@ -545,7 +584,9 @@ fn body_to_mcp_content(
         };
     }
 
-    text_body_to_content(String::from_utf8_lossy(&body).into_owned())
+    let text = String::from_utf8(body)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+    text_body_to_content(text, files)
 }
 
 fn mime_from_content_type(content_type: Option<&str>) -> String {
@@ -572,20 +613,8 @@ fn is_binary_content_type(mime: &str) -> bool {
     true
 }
 
-fn write_body_to_tempfile(body: &[u8], mime: &str) -> std::io::Result<String> {
-    use std::io::Write;
-    let extension = extension_for_mime(mime);
-    let mut path = std::env::temp_dir();
-    let name = format!(
-        "pay-curl-{}{extension}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    path.push(name);
-    let mut file = std::fs::File::create(&path)?;
-    file.write_all(body)?;
+fn write_body_to_tempfile(files: &LocalFiles, body: &[u8], mime: &str) -> std::io::Result<String> {
+    let path = files.write_temp("pay-curl", &extension_for_mime(mime), body)?;
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -611,11 +640,14 @@ const TEXT_PREVIEW_BYTES: usize = 4 * 1024;
 /// Minimum *decoded* size for a base64 string embedded in JSON to be worth
 /// extracting to a file. Smaller blobs (icons, thumbnails) stay inline.
 const MIN_BASE64_EXTRACT_BYTES: usize = 8 * 1024;
+/// Hosted bound on a body we inline as an image or parse for embedded media.
+/// Parsing into `serde_json::Value` can cost ~20x the body size.
+const MAX_HOSTED_INLINE_BYTES: usize = 8 * 1024 * 1024;
 
-/// Media decoded out of a JSON envelope and written to disk.
+/// Media decoded out of a JSON envelope, written to disk when local.
 struct ExtractedMedia {
     mime: String,
-    path: String,
+    path: Option<String>,
     /// Standard-base64 re-encoding of the decoded bytes, for `Content::image`.
     encoded: String,
     bytes: usize,
@@ -629,13 +661,14 @@ struct ExtractedMedia {
 /// JSON with a `<mime, N bytes → /path>` placeholder. Images are additionally
 /// surfaced as `Content::image` so the model can see them. Whatever text
 /// remains is size-capped by [`text_content_capped`].
-fn text_body_to_content(text: String) -> Vec<Content> {
-    if let Ok(mut value) = serde_json::from_str::<Value>(&text) {
+fn text_body_to_content(text: String, files: Option<&LocalFiles>) -> Vec<Content> {
+    let scan = files.is_some() || text.len() <= MAX_HOSTED_INLINE_BYTES;
+    if scan && let Ok(mut value) = serde_json::from_str::<Value>(&text) {
         let mut extracted = Vec::new();
-        extract_media_from_json(&mut value, &mut extracted);
+        extract_media_from_json(&mut value, &mut extracted, files);
         if !extracted.is_empty() {
             let slimmed = serde_json::to_string(&value).unwrap_or(text);
-            let mut content = vec![text_content_capped(slimmed)];
+            let mut content = vec![text_content_capped(slimmed, files)];
             for media in &extracted {
                 if let Some(block) = media_as_content_block(media) {
                     content.push(block);
@@ -644,7 +677,7 @@ fn text_body_to_content(text: String) -> Vec<Content> {
             return content;
         }
     }
-    vec![text_content_capped(text)]
+    vec![text_content_capped(text, files)]
 }
 
 /// Surface extracted media as a native MCP content block.
@@ -663,11 +696,10 @@ fn media_as_content_block(media: &ExtractedMedia) -> Option<Content> {
         || media.mime.starts_with("video/")
         || media.mime == "application/pdf"
     {
-        return Some(resource_link_for_file(
-            &media.path,
-            &media.mime,
-            media.bytes,
-        ));
+        return media
+            .path
+            .as_deref()
+            .map(|path| resource_link_for_file(path, &media.mime, media.bytes));
     }
     None
 }
@@ -689,12 +721,19 @@ fn resource_link_for_file(path: &str, mime: &str, bytes: usize) -> Content {
 /// Return the text as inline `Content::text`, or — when it exceeds
 /// [`MAX_TEXT_INLINE_BYTES`] — spill the full body to a tempfile and return a
 /// short preview plus the path, so a huge response can't flood the context.
-fn text_content_capped(text: String) -> Content {
+fn text_content_capped(text: String, files: Option<&LocalFiles>) -> Content {
     if text.len() <= MAX_TEXT_INLINE_BYTES {
         return Content::text(text);
     }
     let preview: String = text.chars().take(TEXT_PREVIEW_BYTES).collect();
-    match write_body_to_tempfile(text.as_bytes(), "text/plain") {
+    let Some(files) = files else {
+        return Content::text(format!(
+            "Large text response ({} bytes) truncated. First {} chars:\n{preview}",
+            text.len(),
+            preview.len()
+        ));
+    };
+    match write_body_to_tempfile(files, text.as_bytes(), "text/plain") {
         Ok(path) => Content::text(format!(
             "Large text response ({} bytes) written to {path}. First {} chars:\n{preview}",
             text.len(),
@@ -710,7 +749,11 @@ fn text_content_capped(text: String) -> Content {
 
 /// Recursively walk a JSON value, extracting large base64 media strings to
 /// files and replacing each with a `<mime, N bytes → /path>` placeholder.
-fn extract_media_from_json(value: &mut Value, out: &mut Vec<ExtractedMedia>) {
+fn extract_media_from_json(
+    value: &mut Value,
+    out: &mut Vec<ExtractedMedia>,
+    files: Option<&LocalFiles>,
+) {
     match value {
         Value::Object(map) => {
             let sibling_mime = mime_hint_from_object(map);
@@ -721,21 +764,21 @@ fn extract_media_from_json(value: &mut Value, out: &mut Vec<ExtractedMedia>) {
                 };
                 if let Value::String(s) = slot
                     && let Some(media) =
-                        try_extract_base64_media(s.as_str(), sibling_mime.as_deref())
+                        try_extract_base64_media(s.as_str(), sibling_mime.as_deref(), files)
                 {
-                    *slot = Value::String(format!(
-                        "<{}, {} bytes → {}>",
-                        media.mime, media.bytes, media.path
-                    ));
+                    *slot = Value::String(match &media.path {
+                        Some(path) => format!("<{}, {} bytes → {path}>", media.mime, media.bytes),
+                        None => format!("<{}, {} bytes>", media.mime, media.bytes),
+                    });
                     out.push(media);
                     continue;
                 }
-                extract_media_from_json(slot, out);
+                extract_media_from_json(slot, out, files);
             }
         }
         Value::Array(items) => {
             for item in items.iter_mut() {
-                extract_media_from_json(item, out);
+                extract_media_from_json(item, out, files);
             }
         }
         _ => {}
@@ -766,7 +809,11 @@ fn mime_hint_from_object(map: &serde_json::Map<String, Value>) -> Option<String>
 /// file. Returns `None` for ordinary strings — only large blobs that decode as
 /// base64 *and* are identifiable as media (by magic bytes, a data: URL prefix,
 /// or a sibling MIME hint) are extracted.
-fn try_extract_base64_media(s: &str, hint: Option<&str>) -> Option<ExtractedMedia> {
+fn try_extract_base64_media(
+    s: &str,
+    hint: Option<&str>,
+    files: Option<&LocalFiles>,
+) -> Option<ExtractedMedia> {
     // Cheap length gate: decoded ≈ 3/4 of encoded, so a sub-threshold string
     // can't possibly yield enough bytes. Avoids decoding every short field.
     if s.len() < MIN_BASE64_EXTRACT_BYTES {
@@ -799,7 +846,10 @@ fn try_extract_base64_media(s: &str, hint: Option<&str>) -> Option<ExtractedMedi
         .or_else(|| hint.map(str::to_string))
         .unwrap_or_else(|| "application/octet-stream".to_string());
 
-    let path = write_body_to_tempfile(&decoded, &mime).ok()?;
+    let path = match files {
+        Some(files) => Some(write_body_to_tempfile(files, &decoded, &mime).ok()?),
+        None => None,
+    };
     Some(ExtractedMedia {
         encoded: general_purpose::STANDARD.encode(&decoded),
         bytes: decoded.len(),
@@ -886,10 +936,34 @@ fn sniff_media_mime(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// Result of a paid fetch: raw response body bytes and the content-type the
-/// server advertised. Bytes (not String) so binary payloads — images, PDFs,
-/// octet streams — round-trip without UTF-8 mangling.
-type PaidFetchResult = (Vec<u8>, Option<String>);
+/// A completed fetch retains its execution status alongside the raw body and
+/// advertised content-type, including when the response follows a payment.
+struct PaidFetchResult {
+    exit_code: i32,
+    body: Vec<u8>,
+    content_type: Option<String>,
+}
+
+impl PaidFetchResult {
+    fn into_tool_result(self, files: Option<&LocalFiles>) -> CallToolResult {
+        let is_error = self.exit_code != 0;
+        let content = body_to_mcp_content(
+            self.body,
+            self.content_type.as_deref(),
+            if is_error {
+                "Request failed."
+            } else {
+                "Request completed."
+            },
+            files,
+        );
+        if is_error {
+            CallToolResult::error(content)
+        } else {
+            CallToolResult::success(content)
+        }
+    }
+}
 
 fn hardware_address_matches(expected: Option<&str>, actual: &str) -> bool {
     expected.is_none_or(|expected| actual == expected)
@@ -1013,6 +1087,45 @@ fn prepare_hardware_account(
     }
 }
 
+fn authorize_batch_escrow(
+    scope: &crate::context::CallScope,
+    challenge: &pay_core::client::x402::BatchChallenge,
+    resource_url: &str,
+    escrow: u64,
+) -> Result<(), pay_core::Error> {
+    match &scope.payment_permissions {
+        Some(permissions) => permissions.authorize_batch_escrow(challenge, resource_url, escrow),
+        None => Ok(()),
+    }
+}
+
+/// Hosted payments settle only challenges issued by the origin the caller
+/// requested; the paid retry is sent to that origin.
+fn reject_cross_origin_challenge(
+    requested_url: &str,
+    outcome: &pay_core::client::runner::RunOutcome,
+) -> Result<(), pay_core::Error> {
+    use pay_core::client::runner::RunOutcome;
+
+    let resource_url = match outcome {
+        RunOutcome::MppChallenge { resource_url, .. }
+        | RunOutcome::SessionChallenge { resource_url, .. }
+        | RunOutcome::SubscriptionChallenge { resource_url, .. }
+        | RunOutcome::X402Challenge { resource_url, .. }
+        | RunOutcome::X402UptoChallenge { resource_url, .. }
+        | RunOutcome::X402BatchChallenge { resource_url, .. }
+        | RunOutcome::X402SignInChallenge { resource_url, .. } => resource_url,
+        _ => return Ok(()),
+    };
+    if pay_core::client::fetch::same_origin(requested_url, resource_url) {
+        return Ok(());
+    }
+    Err(pay_core::Error::RequestValidation(format!(
+        "The payment challenge came from {resource_url}, not the requested origin. \
+         Request that URL directly if you intend to pay it."
+    )))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn do_paid_fetch(
     method: &str,
@@ -1036,22 +1149,39 @@ fn do_paid_fetch(
         .map_err(|_| pay_core::Error::Mpp("MPP session request lock poisoned".to_string()))?;
 
     let fetch_request = |headers: &[(String, String)]| {
-        pay_core::client::fetch::fetch_request_with_body_for(
+        pay_core::client::fetch::fetch_request_with_body_for_policy(
             pay_core::ClientApp::Mcp,
             method,
             url,
             headers,
             body,
             redirect_policy,
+            scope.outbound_policy,
         )
     };
 
-    // A fresh gate per signing operation, chosen by the caller's context:
-    // the platform prompt or the client's elicitation on a laptop, the
-    // tenant's spending policy in the cloud. `None` lets the account's own
-    // policy decide.
-    let make_auth_override =
-        || -> pay_core::signer::AuthOverride { scope.auth_override(peer.as_ref()) };
+    // A definitive answer to a paid retry ends the attempt; a transport or
+    // server error keeps its idempotency material for the caller's retry.
+    let attempt = pay_core::client::attempt::PaymentAttempt::new(
+        method,
+        url,
+        body.map(RequestBody::as_bytes),
+    );
+    let paid_fetch = |headers: &[(String, String)]| {
+        let outcome = fetch_request(headers)?;
+        if !matches!(
+            outcome,
+            RunOutcome::Completed { exit_code, .. } if exit_code != 0
+        ) {
+            attempt.resolved();
+        }
+        Ok::<_, pay_core::Error>(outcome)
+    };
+
+    // Every signing operation runs under `scope.with_approval`: a fresh gate
+    // chosen by the caller's context (the platform prompt or the client's
+    // elicitation on a laptop, the tenant's spending policy in the cloud),
+    // whose reservation is released unless a signature is produced.
 
     let store: &dyn pay_core::accounts::AccountsStore = scope.accounts.as_ref();
     let network_override = scope.network_override.clone();
@@ -1062,7 +1192,12 @@ fn do_paid_fetch(
     // non-expired token), attach it BEFORE the first fetch. On hit the
     // server validates the token and skips the 402 entirely — no Touch
     // ID prompt, no extra round trip. On miss this is a no-op.
-    let cached_auth_header = pay_core::client::authenticate::cached_header_for_resource(store, url);
+    let cached_auth_header = pay_core::client::authenticate::cached_header_for_account(
+        store,
+        network_override.as_deref(),
+        account_override.as_deref(),
+        url,
+    );
     let mut initial_headers: Vec<(String, String)> = match cached_auth_header.as_deref() {
         Some(token)
             if !extra_headers
@@ -1075,7 +1210,12 @@ fn do_paid_fetch(
         }
         _ => extra_headers.to_vec(),
     };
-    let session_key = session_cache_key(method, url).ok();
+    let payer = session_payer(
+        store,
+        network_override.as_deref(),
+        account_override.as_deref(),
+    );
+    let session_key = session_cache_key(&payer, method, url).ok();
     let cached_session = session_key.as_deref().and_then(|key| {
         (!initial_headers
             .iter()
@@ -1088,6 +1228,9 @@ fn do_paid_fetch(
     }
 
     let outcome = fetch_request(&initial_headers)?;
+    if scope.outbound_policy == pay_core::client::fetch::OutboundPolicy::PublicInternetOnly {
+        reject_cross_origin_challenge(url, &outcome)?;
+    }
     if let Some(payment_network) = outcome.payment_network(network_override.as_deref())? {
         account_override =
             prepare_hardware_account(store, &payment_network, account_override, peer.as_ref())?;
@@ -1138,29 +1281,36 @@ fn do_paid_fetch(
                     if let Some(permissions) = &scope.payment_permissions {
                         permissions.authorize_mpp(ch.as_ref(), &resource_url)?;
                     }
-                    let (auth_header, _ephemeral) =
-                        pay_core::client::mpp::build_credential_with_override(
+                    // An unresolved earlier try resends its credential, so a
+                    // retry after a lost response never signs a second charge.
+                    let (auth_header, _ephemeral) = scope.with_approval(peer.as_ref(), |auth| {
+                        pay_core::client::mpp::build_credential_for_attempt(
                             ch.as_ref(),
                             store,
                             network_override.as_deref(),
                             account_override.as_deref(),
                             Some(url),
-                            make_auth_override(),
-                        )?;
+                            auth,
+                            &attempt,
+                        )
+                    })?;
                     headers.push(("Authorization".to_string(), auth_header));
                 }
                 ChosenPayment::X402(challenge) => {
                     if let Some(permissions) = &scope.payment_permissions {
                         permissions.authorize_x402(challenge.as_ref(), &resource_url)?;
                     }
-                    let built_payment = pay_core::client::x402::build_payment_with_override(
-                        challenge.as_ref(),
-                        store,
-                        network_override.as_deref(),
-                        account_override.as_deref(),
-                        Some(url),
-                        make_auth_override(),
-                    )?;
+                    let built_payment = scope.with_approval(peer.as_ref(), |auth| {
+                        pay_core::client::x402::build_payment_for_attempt(
+                            challenge.as_ref(),
+                            store,
+                            network_override.as_deref(),
+                            account_override.as_deref(),
+                            Some(url),
+                            auth,
+                            Some(&attempt),
+                        )
+                    })?;
                     headers.extend(
                         built_payment
                             .headers
@@ -1172,14 +1322,17 @@ fn do_paid_fetch(
                     if let Some(permissions) = &scope.payment_permissions {
                         permissions.authorize_upto(challenge.as_ref(), &resource_url)?;
                     }
-                    let built_payment = pay_core::client::x402::build_upto_payment_with_override(
-                        challenge.as_ref(),
-                        store,
-                        network_override.as_deref(),
-                        account_override.as_deref(),
-                        Some(url),
-                        make_auth_override(),
-                    )?;
+                    let built_payment = scope.with_approval(peer.as_ref(), |auth| {
+                        pay_core::client::x402::build_upto_payment_for_attempt(
+                            challenge.as_ref(),
+                            store,
+                            network_override.as_deref(),
+                            account_override.as_deref(),
+                            Some(url),
+                            auth,
+                            &attempt,
+                        )
+                    })?;
                     headers.extend(
                         built_payment
                             .headers
@@ -1188,7 +1341,7 @@ fn do_paid_fetch(
                     );
                 }
             }
-            interpret_retry(fetch_request(&headers)?)
+            interpret_retry(paid_fetch(&headers)?)
         }
         RunOutcome::X402Challenge {
             challenge,
@@ -1198,14 +1351,17 @@ fn do_paid_fetch(
             if let Some(permissions) = &scope.payment_permissions {
                 permissions.authorize_x402(&challenge, &resource_url)?;
             }
-            let built_payment = pay_core::client::x402::build_payment_with_override(
-                &challenge,
-                store,
-                network_override.as_deref(),
-                account_override.as_deref(),
-                Some(url),
-                make_auth_override(),
-            )?;
+            let built_payment = scope.with_approval(peer.as_ref(), |auth| {
+                pay_core::client::x402::build_payment_for_attempt(
+                    &challenge,
+                    store,
+                    network_override.as_deref(),
+                    account_override.as_deref(),
+                    Some(url),
+                    auth,
+                    Some(&attempt),
+                )
+            })?;
             let mut headers = extra_headers.to_vec();
             headers.extend(
                 built_payment
@@ -1213,7 +1369,7 @@ fn do_paid_fetch(
                     .into_iter()
                     .map(|(name, value)| (name.to_string(), value)),
             );
-            interpret_retry(fetch_request(&headers)?)
+            interpret_retry(paid_fetch(&headers)?)
         }
         RunOutcome::X402UptoChallenge {
             challenge,
@@ -1223,14 +1379,17 @@ fn do_paid_fetch(
             if let Some(permissions) = &scope.payment_permissions {
                 permissions.authorize_upto(&challenge, &resource_url)?;
             }
-            let built_payment = pay_core::client::x402::build_upto_payment_with_override(
-                &challenge,
-                store,
-                network_override.as_deref(),
-                account_override.as_deref(),
-                Some(url),
-                make_auth_override(),
-            )?;
+            let built_payment = scope.with_approval(peer.as_ref(), |auth| {
+                pay_core::client::x402::build_upto_payment_for_attempt(
+                    &challenge,
+                    store,
+                    network_override.as_deref(),
+                    account_override.as_deref(),
+                    Some(url),
+                    auth,
+                    &attempt,
+                )
+            })?;
             let mut headers = extra_headers.to_vec();
             headers.extend(
                 built_payment
@@ -1238,7 +1397,7 @@ fn do_paid_fetch(
                     .into_iter()
                     .map(|(name, value)| (name.to_string(), value)),
             );
-            interpret_retry(fetch_request(&headers)?)
+            interpret_retry(paid_fetch(&headers)?)
         }
         RunOutcome::X402BatchChallenge {
             challenge,
@@ -1248,16 +1407,19 @@ fn do_paid_fetch(
             if let Some(permissions) = &scope.payment_permissions {
                 permissions.authorize_batch(&challenge, &resource_url)?;
             }
-            let built = pay_core::client::x402::build_batch_payment(
-                &challenge,
-                store,
-                &session_cache.batch_channels,
-                None,
-                network_override.as_deref(),
-                account_override.as_deref(),
-                Some(url),
-                make_auth_override(),
-            )?;
+            let built = scope.with_approval(peer.as_ref(), |auth| {
+                pay_core::client::x402::build_batch_payment_checked(
+                    &challenge,
+                    store,
+                    &session_cache.batch_channels,
+                    None,
+                    network_override.as_deref(),
+                    account_override.as_deref(),
+                    Some(url),
+                    auth,
+                    &|escrow| authorize_batch_escrow(scope, &challenge, &resource_url, escrow),
+                )
+            })?;
             let mut headers = extra_headers.to_vec();
             headers.extend(
                 built
@@ -1266,7 +1428,7 @@ fn do_paid_fetch(
                     .into_iter()
                     .map(|(name, value)| (name.to_string(), value)),
             );
-            let outcome = fetch_request(&headers)?;
+            let outcome = paid_fetch(&headers)?;
 
             // A corrective 402 means the server's watermark is ahead of ours
             // (a previous response was lost in flight). It proves where it is
@@ -1285,16 +1447,19 @@ fn do_paid_fetch(
                 if let Some(permissions) = &scope.payment_permissions {
                     permissions.authorize_batch(corrective, &resource_url)?;
                 }
-                let retry = pay_core::client::x402::build_batch_payment(
-                    corrective,
-                    store,
-                    &session_cache.batch_channels,
-                    None,
-                    network_override.as_deref(),
-                    account_override.as_deref(),
-                    Some(url),
-                    make_auth_override(),
-                )?;
+                let retry = scope.with_approval(peer.as_ref(), |auth| {
+                    pay_core::client::x402::build_batch_payment_checked(
+                        corrective,
+                        store,
+                        &session_cache.batch_channels,
+                        None,
+                        network_override.as_deref(),
+                        account_override.as_deref(),
+                        Some(url),
+                        auth,
+                        &|escrow| authorize_batch_escrow(scope, corrective, &resource_url, escrow),
+                    )
+                })?;
                 let mut headers = extra_headers.to_vec();
                 headers.extend(
                     retry
@@ -1303,7 +1468,7 @@ fn do_paid_fetch(
                         .into_iter()
                         .map(|(name, value)| (name.to_string(), value)),
                 );
-                let outcome = fetch_request(&headers)?;
+                let outcome = paid_fetch(&headers)?;
                 commit_batch_settlement(
                     session_cache,
                     &corrective.requirements,
@@ -1328,44 +1493,56 @@ fn do_paid_fetch(
             ..
         } => {
             // Prefer spending existing credits: sign in with the wallet and
-            // retry. The sign-in signature takes one Touch ID / approval; if
-            // sign-in doesn't grant access and we fall back to paying below,
-            // the payment signature requires a second approval.
-            let built = pay_core::client::x402::build_siwx_auth_header_with_override(
-                &challenge,
-                store,
-                network_override.as_deref(),
-                account_override.as_deref(),
-                Some(url),
-                make_auth_override(),
-            )?;
-            let mut headers = extra_headers.to_vec();
-            headers.extend(
-                built
-                    .headers
-                    .into_iter()
-                    .map(|(name, value)| (name.to_string(), value)),
-            );
-            let retry = fetch_request(&headers)?;
+            // retry. The sign-in signature takes its own approval (hosted
+            // callers need a client prompt for it); if sign-in is refused or
+            // doesn't grant access and we fall back to paying below, the
+            // payment signature requires a second approval.
+            let signed_in = scope.with_approval(peer.as_ref(), |auth| {
+                pay_core::client::x402::build_siwx_auth_header_with_override(
+                    &challenge,
+                    store,
+                    network_override.as_deref(),
+                    account_override.as_deref(),
+                    Some(url),
+                    auth,
+                )
+            });
+            let retry = match signed_in {
+                Ok(built) => {
+                    let mut headers = extra_headers.to_vec();
+                    headers.extend(
+                        built
+                            .headers
+                            .into_iter()
+                            .map(|(name, value)| (name.to_string(), value)),
+                    );
+                    Some(paid_fetch(&headers)?)
+                }
+                Err(error) if payment_fallback.is_none() => return Err(error),
+                Err(_) => None,
+            };
 
             // If sign-in granted access, we're done — credits were spent, no
             // payment made. If the server still refuses (e.g. the wallet has
             // no credits yet) and the same 402 also offered a payment option,
             // fall back to paying so the call can still go through.
-            if matches!(retry, RunOutcome::Completed { .. }) {
+            if let Some(retry @ RunOutcome::Completed { .. }) = retry {
                 interpret_retry(retry)
             } else if let Some(pay_challenge) = payment_fallback {
                 if let Some(permissions) = &scope.payment_permissions {
                     permissions.authorize_x402(&pay_challenge, &resource_url)?;
                 }
-                let built_payment = pay_core::client::x402::build_payment_with_override(
-                    &pay_challenge,
-                    store,
-                    network_override.as_deref(),
-                    account_override.as_deref(),
-                    Some(url),
-                    make_auth_override(),
-                )?;
+                let built_payment = scope.with_approval(peer.as_ref(), |auth| {
+                    pay_core::client::x402::build_payment_for_attempt(
+                        &pay_challenge,
+                        store,
+                        network_override.as_deref(),
+                        account_override.as_deref(),
+                        Some(url),
+                        auth,
+                        Some(&attempt),
+                    )
+                })?;
                 let mut headers = extra_headers.to_vec();
                 headers.extend(
                     built_payment
@@ -1373,8 +1550,8 @@ fn do_paid_fetch(
                         .into_iter()
                         .map(|(name, value)| (name.to_string(), value)),
                 );
-                interpret_retry(fetch_request(&headers)?)
-            } else if let RunOutcome::PaymentRejected { reason, .. } = retry {
+                interpret_retry(paid_fetch(&headers)?)
+            } else if let Some(RunOutcome::PaymentRejected { reason, .. }) = retry {
                 Err(pay_core::Error::PaymentRejected(reason))
             } else {
                 // Sign-in didn't grant access and the 402 offered no payment
@@ -1387,33 +1564,46 @@ fn do_paid_fetch(
                 ))
             }
         }
-        RunOutcome::SessionChallenge { challenge, .. } => {
-            if let Some(permissions) = &scope.payment_permissions {
-                permissions.reject_unsupported("MPP session payments")?;
-            }
+        RunOutcome::SessionChallenge {
+            challenge,
+            resource_url,
+            ..
+        } => {
+            let approved_payout = scope
+                .payment_permissions
+                .as_ref()
+                .map(|permissions| permissions.authorize_session(&challenge, &resource_url))
+                .transpose()?;
             let key = session_key.ok_or_else(|| {
                 pay_core::Error::Mpp(
                     "MPP session payments require an absolute HTTP(S) URL".to_string(),
                 )
             })?;
             let (open_authorization, use_authorization) =
-                pay_core::session::open_operator_signed_session_authorizations(
-                    &challenge,
-                    store,
-                    network_override.as_deref(),
-                    account_override.as_deref(),
-                    url,
-                    make_auth_override(),
-                )?;
+                scope.with_approval(peer.as_ref(), |auth| {
+                    pay_core::session::open_operator_signed_session_authorizations(
+                        &challenge,
+                        store,
+                        network_override.as_deref(),
+                        account_override.as_deref(),
+                        url,
+                        auth,
+                        Some(&attempt),
+                        approved_payout.as_ref(),
+                    )
+                })?;
             let mut headers = extra_headers.to_vec();
             headers.push(("Authorization".to_string(), open_authorization));
-            let retry = fetch_request(&headers)?;
-            if matches!(&retry, RunOutcome::Completed { .. }) {
-                // Only retain a session after the gateway accepted its open
-                // request; otherwise the channel may not exist remotely.
-                session_cache.store(key, use_authorization);
+            // Retain the channel's reusable authorization before the open is
+            // sent. If the answer is lost, the next request presents it
+            // instead of funding a second channel; a gateway that never saw
+            // the open answers that with a 402, which drops it.
+            session_cache.store(key.clone(), use_authorization);
+            let retry = paid_fetch(&headers);
+            if !session_open_may_have_landed(&retry) {
+                session_cache.remove(&key);
             }
-            interpret_retry(retry)
+            interpret_retry(retry?)
         }
         RunOutcome::SubscriptionChallenge {
             challenge,
@@ -1434,7 +1624,7 @@ fn do_paid_fetch(
             // `authenticate` challenge in the 402, we sign it with the
             // same unlocked signer and cache the resulting token so
             // subsequent requests in the period skip the prompt.
-            let built =
+            let built = scope.with_approval(peer.as_ref(), |auth| {
                 pay_core::client::subscription::build_credential_with_authenticate_and_override(
                     &challenge,
                     authenticate.as_deref(),
@@ -1442,11 +1632,12 @@ fn do_paid_fetch(
                     network_override.as_deref(),
                     account_override.as_deref(),
                     Some(url),
-                    make_auth_override(),
-                )?;
+                    auth,
+                )
+            })?;
             let mut headers = extra_headers.to_vec();
             headers.push(("Authorization".to_string(), built.authorization.clone()));
-            let retry = fetch_request(&headers)?;
+            let retry = paid_fetch(&headers)?;
             if let RunOutcome::Completed { exit_code, .. } = &retry
                 && *exit_code == 0
                 && let Err(e) =
@@ -1466,8 +1657,15 @@ fn do_paid_fetch(
             "402 Payment Required but no recognized protocol".to_string(),
         )),
         RunOutcome::Completed {
-            body, content_type, ..
-        } => Ok((body.unwrap_or_default(), content_type)),
+            exit_code,
+            body,
+            content_type,
+            ..
+        } => Ok(PaidFetchResult {
+            exit_code,
+            body: body.unwrap_or_default(),
+            content_type,
+        }),
     }
 }
 
@@ -1569,14 +1767,34 @@ fn commit_batch_settlement(
     }
 }
 
+/// Whether a session open's paid retry leaves the channel possibly open.
+/// Only a fresh challenge or a payment rejection proves the gateway refused
+/// the open; any response it completed, and any failure without an answer,
+/// may follow an accepted open.
+fn session_open_may_have_landed(
+    retry: &Result<pay_core::client::runner::RunOutcome, pay_core::Error>,
+) -> bool {
+    matches!(
+        retry,
+        Ok(pay_core::client::runner::RunOutcome::Completed { .. }) | Err(_)
+    )
+}
+
 fn interpret_retry(
     outcome: pay_core::client::runner::RunOutcome,
 ) -> Result<PaidFetchResult, pay_core::Error> {
     use pay_core::client::runner::RunOutcome;
     match outcome {
         RunOutcome::Completed {
-            body, content_type, ..
-        } => Ok((body.unwrap_or_default(), content_type)),
+            exit_code,
+            body,
+            content_type,
+            ..
+        } => Ok(PaidFetchResult {
+            exit_code,
+            body: body.unwrap_or_default(),
+            content_type,
+        }),
         RunOutcome::PaymentRejected { reason, .. } => Err(pay_core::Error::PaymentRejected(reason)),
         _ => Err(pay_core::Error::Mpp(
             "Server returned 402 again after payment".to_string(),
@@ -1586,7 +1804,130 @@ fn interpret_retry(
 
 #[cfg(test)]
 mod tests {
+
+    fn x402_outcome(resource_url: &str) -> pay_core::client::runner::RunOutcome {
+        let requirements: pay_kit::x402::exact::PaymentRequirements =
+            serde_json::from_value(serde_json::json!({
+                "network": "mainnet",
+                "recipient": "11111111111111111111111111111111",
+                "amount": "1000",
+                "currency": "USDC",
+                "decimals": 6,
+                "resource": resource_url,
+            }))
+            .unwrap();
+        pay_core::client::runner::RunOutcome::X402Challenge {
+            challenge: Box::new(pay_core::client::x402::Challenge {
+                x402_version: 2,
+                requirements,
+                extensions: None,
+            }),
+            advertised_challenges: Default::default(),
+            resource_url: resource_url.to_string(),
+        }
+    }
+
+    #[test]
+    fn hosted_payment_rejects_challenge_from_redirected_origin() {
+        let err = reject_cross_origin_challenge(
+            "https://api.example/start",
+            &x402_outcome("https://attacker.example/paid"),
+        )
+        .expect_err("cross-origin challenge must not be paid");
+        assert!(err.to_string().contains("attacker.example"), "{err}");
+    }
+
+    #[test]
+    fn hosted_payment_accepts_challenge_from_requested_origin() {
+        reject_cross_origin_challenge(
+            "https://api.example/start",
+            &x402_outcome("https://api.example/paid?x=1"),
+        )
+        .expect("same-origin challenge");
+        reject_cross_origin_challenge(
+            "https://api.example/start",
+            &pay_core::client::runner::RunOutcome::Completed {
+                exit_code: 0,
+                body: None,
+                content_type: None,
+                response_headers: vec![],
+            },
+        )
+        .expect("non-payment outcomes pass through");
+    }
     use super::*;
+
+    fn local() -> Option<&'static LocalFiles> {
+        Some(Box::leak(Box::new(LocalFiles::on_user_machine())))
+    }
+
+    #[test]
+    fn interpret_retry_preserves_exit_code_and_response() {
+        use pay_core::client::runner::RunOutcome;
+
+        // Model the completed response to a request retried with payment proof.
+        // The fetch layer maps HTTP 502 to exit_code=1, just as for 400/429.
+        for exit_code in [0, 1, 22] {
+            for body in [None, Some(Vec::new()), Some(b"Bad Gateway".to_vec())] {
+                let content_type = Some("text/plain; charset=utf-8".to_string());
+                let response = interpret_retry(RunOutcome::Completed {
+                    exit_code,
+                    body: body.clone(),
+                    content_type: content_type.clone(),
+                    response_headers: Vec::new(),
+                })
+                .expect("a completed HTTP failure is not a payment/protocol error");
+                assert_eq!(response.exit_code, exit_code);
+                assert_eq!(response.body, body.unwrap_or_default());
+                assert_eq!(response.content_type, content_type);
+
+                let expected_text = if response.body.is_empty() {
+                    if exit_code == 0 {
+                        "Request completed."
+                    } else {
+                        "Request failed."
+                    }
+                } else {
+                    "Bad Gateway"
+                };
+                let result = response.into_tool_result(local());
+                assert_eq!(result.is_error, Some(exit_code != 0));
+                assert_eq!(result.content[0].as_text().unwrap().text, expected_text);
+            }
+        }
+    }
+
+    #[test]
+    fn interpret_retry_preserves_binary_http_failure() {
+        let body = b"\x89PNG\r\n\x1a\n\xff".to_vec();
+        let response = interpret_retry(pay_core::client::runner::RunOutcome::Completed {
+            exit_code: 1,
+            body: Some(body.clone()),
+            content_type: Some("image/png".to_string()),
+            response_headers: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(response.body, body);
+        assert_eq!(response.content_type.as_deref(), Some("image/png"));
+        let result = response.into_tool_result(local());
+        assert_eq!(result.is_error, Some(true));
+        let image = result.content[0].as_image().unwrap();
+        assert_eq!(image.mime_type, "image/png");
+        assert_eq!(general_purpose::STANDARD.decode(&image.data).unwrap(), body);
+    }
+
+    #[test]
+    fn interpret_retry_still_rejects_repeated_402() {
+        let outcome = pay_core::client::runner::classify_402(
+            &[],
+            Some("Payment Required"),
+            "https://example.com/paid",
+        );
+        let Err(pay_core::Error::Mpp(message)) = interpret_retry(outcome) else {
+            panic!("a repeated 402 must remain a payment error");
+        };
+        assert_eq!(message, "Server returned 402 again after payment");
+    }
 
     #[test]
     fn hardware_account_connection_must_match_saved_address() {
@@ -1870,7 +2211,8 @@ mod tests {
             rpc_url_override: None,
             approval: Arc::new(crate::context::LocalApproval),
             payment_permissions: None,
-            body_files: true,
+            local_files: Some(crate::context::LocalFiles::on_user_machine()),
+            outbound_policy: pay_core::client::fetch::OutboundPolicy::Unrestricted,
         };
         let result = do_paid_fetch(
             "GET",
@@ -1886,13 +2228,90 @@ mod tests {
     }
 
     #[test]
+    fn session_cache_key_isolated_by_payer() {
+        let alpha = session_cache_key("alpha", "POST", "https://api.example.com/v1").unwrap();
+        let beta = session_cache_key("beta", "POST", "https://api.example.com/v1").unwrap();
+        assert_ne!(alpha, beta);
+
+        let cache = SessionCache::default();
+        cache.store(alpha.clone(), "Payment alpha".to_string());
+        assert_eq!(cache.authorization(&beta), None);
+        assert_eq!(
+            cache.authorization(&alpha).as_deref(),
+            Some("Payment alpha")
+        );
+    }
+
+    #[test]
+    fn session_payer_is_the_selected_account_pubkey() {
+        let mut file = pay_core::accounts::AccountsFile::default();
+        for (name, pubkey) in [("a", "PubkeyA"), ("b", "PubkeyB")] {
+            file.upsert(
+                "mainnet",
+                name,
+                pay_core::accounts::Account {
+                    backend: pay_core::accounts::BackendKind::Ephemeral,
+                    provider: None,
+                    active: name == "a",
+                    auth_required: Some(false),
+                    pubkey: Some(pubkey.to_string()),
+                    vault: None,
+                    account: None,
+                    path: None,
+                    secret_key_b58: None,
+                    created_at: None,
+                    subscriptions: Default::default(),
+                },
+            );
+        }
+        let store = pay_core::accounts::MemoryAccountsStore::with_file(file);
+        assert_eq!(session_payer(&store, Some("mainnet"), Some("b")), "PubkeyB");
+        assert_eq!(session_payer(&store, None, None), "PubkeyA");
+        assert_eq!(session_payer(&store, Some("devnet"), None), "");
+    }
+
+    #[test]
+    fn a_session_open_without_a_definitive_refusal_keeps_its_channel() {
+        use pay_core::client::runner::RunOutcome;
+        let completed = |exit_code| {
+            Ok(RunOutcome::Completed {
+                exit_code,
+                body: None,
+                content_type: None,
+                response_headers: Vec::new(),
+            })
+        };
+        // The gateway answered, or the answer was lost after the open left.
+        assert!(session_open_may_have_landed(&completed(0)));
+        assert!(session_open_may_have_landed(&completed(1)));
+        assert!(session_open_may_have_landed(&Err(pay_core::Error::Mpp(
+            "Request failed: connection reset".to_string()
+        ))));
+        // The gateway refused the open: no channel to reuse.
+        assert!(!session_open_may_have_landed(&Ok(
+            RunOutcome::PaymentRejected {
+                reason: "insufficient deposit".to_string(),
+                retryable: false,
+                advertised_challenges: Default::default(),
+                resource_url: "https://api.example.com/v1".to_string(),
+            }
+        )));
+        assert!(!session_open_may_have_landed(&Ok(x402_outcome(
+            "https://api.example.com/v1"
+        ))));
+    }
+
+    #[test]
     fn session_cache_key_isolated_by_method_and_endpoint() {
-        let first = session_cache_key("POST", "https://api.example.com/v1/models?model=a").unwrap();
+        let first = session_cache_key("payer", "POST", "https://api.example.com/v1/models?model=a")
+            .unwrap();
         let same_endpoint =
-            session_cache_key("POST", "https://api.example.com/v1/models?model=b").unwrap();
+            session_cache_key("payer", "POST", "https://api.example.com/v1/models?model=b")
+                .unwrap();
         let other_endpoint =
-            session_cache_key("POST", "https://api.example.com/v1/images").unwrap();
-        let other_method = session_cache_key("GET", "https://api.example.com/v1/models").unwrap();
+            session_cache_key("payer", "POST", "https://api.example.com/v1/images").unwrap();
+        let other_method =
+            session_cache_key("payer", "GET", "https://api.example.com/v1/models").unwrap();
 
         assert_eq!(first, same_endpoint);
         assert_ne!(first, other_endpoint);
@@ -2008,7 +2427,7 @@ mod tests {
     #[test]
     fn body_to_mcp_content_routes_text_as_text() {
         let body = b"plain string".to_vec();
-        let content = body_to_mcp_content(body, Some("text/plain"), "empty");
+        let content = body_to_mcp_content(body, Some("text/plain"), "empty", local());
         assert_eq!(content.len(), 1);
         let text = content[0].as_text().expect("text content").text.clone();
         assert_eq!(text, "plain string");
@@ -2017,7 +2436,7 @@ mod tests {
     #[test]
     fn body_to_mcp_content_routes_json_as_text() {
         let body = br#"{"ok":true}"#.to_vec();
-        let content = body_to_mcp_content(body, Some("application/json"), "empty");
+        let content = body_to_mcp_content(body, Some("application/json"), "empty", local());
         let text = content[0].as_text().expect("text content").text.clone();
         assert_eq!(text, r#"{"ok":true}"#);
     }
@@ -2025,7 +2444,8 @@ mod tests {
     #[test]
     fn body_to_mcp_content_strips_charset_parameter() {
         let body = b"hello".to_vec();
-        let content = body_to_mcp_content(body, Some("text/plain; charset=utf-8"), "empty");
+        let content =
+            body_to_mcp_content(body, Some("text/plain; charset=utf-8"), "empty", local());
         let text = content[0].as_text().expect("text content").text.clone();
         assert_eq!(text, "hello");
     }
@@ -2034,7 +2454,7 @@ mod tests {
     fn body_to_mcp_content_routes_image_as_base64_image() {
         // Real PNG signature so encoding is meaningful.
         let body: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
-        let content = body_to_mcp_content(body.clone(), Some("image/png"), "empty");
+        let content = body_to_mcp_content(body.clone(), Some("image/png"), "empty", local());
         assert_eq!(content.len(), 1);
         let image = content[0].as_image().expect("image content");
         assert_eq!(image.mime_type, "image/png");
@@ -2045,7 +2465,7 @@ mod tests {
     #[test]
     fn body_to_mcp_content_spills_pdf_to_tempfile() {
         let body: Vec<u8> = b"%PDF-1.4 fake content with \xFF\xFE bytes".to_vec();
-        let content = body_to_mcp_content(body.clone(), Some("application/pdf"), "empty");
+        let content = body_to_mcp_content(body.clone(), Some("application/pdf"), "empty", local());
         let text = content[0].as_text().expect("text content").text.clone();
         // Text content should describe the spill and contain a path
         assert!(text.contains("Binary response"));
@@ -2060,7 +2480,12 @@ mod tests {
     #[test]
     fn body_to_mcp_content_octet_stream_spills_to_tempfile() {
         let body: Vec<u8> = vec![0x00, 0x01, 0x02, 0xFF, 0xFE, 0xFD];
-        let content = body_to_mcp_content(body.clone(), Some("application/octet-stream"), "empty");
+        let content = body_to_mcp_content(
+            body.clone(),
+            Some("application/octet-stream"),
+            "empty",
+            local(),
+        );
         let text = content[0].as_text().expect("text content").text.clone();
         let path = text.split(" written to ").nth(1).expect("path in message");
         let on_disk = std::fs::read(path).expect("tempfile readable");
@@ -2070,7 +2495,12 @@ mod tests {
 
     #[test]
     fn body_to_mcp_content_empty_body_returns_message() {
-        let content = body_to_mcp_content(vec![], Some("application/json"), "Request completed.");
+        let content = body_to_mcp_content(
+            vec![],
+            Some("application/json"),
+            "Request completed.",
+            local(),
+        );
         let text = content[0].as_text().expect("text content").text.clone();
         assert_eq!(text, "Request completed.");
     }
@@ -2080,7 +2510,7 @@ mod tests {
         // No content-type → treat as octet-stream (safer than mangling
         // potential binary payload through UTF-8 lossy decode).
         let body: Vec<u8> = vec![0xFF, 0xFE, 0x00];
-        let content = body_to_mcp_content(body.clone(), None, "empty");
+        let content = body_to_mcp_content(body.clone(), None, "empty", local());
         let text = content[0].as_text().expect("text content").text.clone();
         assert!(text.contains("Binary response"));
         let path = text.split(" written to ").nth(1).expect("path in message");
@@ -2095,7 +2525,7 @@ mod tests {
         // it as text and replace bad sequences (data is lost, but caller
         // chose the text route by labeling it text/plain).
         let body: Vec<u8> = vec![b'h', b'i', 0xFF, 0xFE];
-        let content = body_to_mcp_content(body, Some("text/plain"), "empty");
+        let content = body_to_mcp_content(body, Some("text/plain"), "empty", local());
         let text = content[0].as_text().expect("text content").text.clone();
         assert!(text.starts_with("hi"));
         assert!(text.contains('\u{FFFD}'));
@@ -2159,7 +2589,7 @@ mod tests {
                 ]}
             }]
         });
-        let content = text_body_to_content(serde_json::to_string(&body).unwrap());
+        let content = text_body_to_content(serde_json::to_string(&body).unwrap(), local());
 
         // Slimmed JSON text + an inline image the model can see.
         assert!(content.len() >= 2);
@@ -2181,7 +2611,7 @@ mod tests {
         // No mime hint — extraction must rely on PNG magic bytes.
         let (raw, b64) = media_b64(PNG_SIG, 9000);
         let body = serde_json::json!({ "data": [{ "b64_json": b64 }] });
-        let content = text_body_to_content(serde_json::to_string(&body).unwrap());
+        let content = text_body_to_content(serde_json::to_string(&body).unwrap(), local());
 
         let text = content[0].as_text().expect("text").text.clone();
         assert!(text.contains("image/png") && !text.contains(&b64));
@@ -2194,7 +2624,7 @@ mod tests {
     fn json_data_url_image_extracts() {
         let (_, b64) = media_b64(PNG_SIG, 9000);
         let body = serde_json::json!({ "image": format!("data:image/png;base64,{b64}") });
-        let content = text_body_to_content(serde_json::to_string(&body).unwrap());
+        let content = text_body_to_content(serde_json::to_string(&body).unwrap(), local());
 
         let text = content[0].as_text().expect("text").text.clone();
         assert!(text.contains("image/png"));
@@ -2207,7 +2637,7 @@ mod tests {
         // MP3 ID3 header → audio/mpeg, surfaced as a resource_link (not inline).
         let (_, b64) = media_b64(b"ID3\x03\x00\x00\x00", 9000);
         let body = serde_json::json!({ "audio": { "mimeType": "audio/mpeg", "data": b64 } });
-        let content = text_body_to_content(serde_json::to_string(&body).unwrap());
+        let content = text_body_to_content(serde_json::to_string(&body).unwrap(), local());
 
         let text = content[0].as_text().expect("text").text.clone();
         assert!(text.contains("audio/mpeg"));
@@ -2227,7 +2657,7 @@ mod tests {
         // Below MIN_BASE64_EXTRACT_BYTES → left untouched in the JSON.
         let small = general_purpose::STANDARD.encode(PNG_SIG);
         let body = serde_json::json!({ "inlineData": { "mimeType": "image/png", "data": small } });
-        let content = text_body_to_content(serde_json::to_string(&body).unwrap());
+        let content = text_body_to_content(serde_json::to_string(&body).unwrap(), local());
         assert_eq!(content.len(), 1);
         assert!(content[0].as_text().unwrap().text.contains(&small));
     }
@@ -2238,7 +2668,7 @@ mod tests {
         // be written to a file (could be a signature, token, opaque blob).
         let b64 = general_purpose::STANDARD.encode(vec![0x01u8; 9000]);
         let body = serde_json::json!({ "signature": b64 });
-        let content = text_body_to_content(serde_json::to_string(&body).unwrap());
+        let content = text_body_to_content(serde_json::to_string(&body).unwrap(), local());
         assert_eq!(content.len(), 1);
         assert!(content[0].as_text().unwrap().text.contains(&b64));
     }
@@ -2246,7 +2676,7 @@ mod tests {
     #[test]
     fn large_plain_text_spills_with_preview() {
         let big = "x".repeat(MAX_TEXT_INLINE_BYTES + 100);
-        let content = text_body_to_content(big.clone());
+        let content = text_body_to_content(big.clone(), local());
         assert_eq!(content.len(), 1);
         let text = content[0].as_text().unwrap().text.clone();
         assert!(text.contains("Large text response"));
@@ -2264,7 +2694,7 @@ mod tests {
     fn top_level_pdf_gets_resource_link() {
         let mut body = b"%PDF-1.4".to_vec();
         body.resize(64, 0x20);
-        let content = body_to_mcp_content(body.clone(), Some("application/pdf"), "empty");
+        let content = body_to_mcp_content(body.clone(), Some("application/pdf"), "empty", local());
         let note = content[0].as_text().expect("text note").text.clone();
         let path = note.split(" written to ").nth(1).expect("path").to_string();
         let link = content
@@ -2274,6 +2704,84 @@ mod tests {
         assert_eq!(link.mime_type.as_deref(), Some("application/pdf"));
         assert_eq!(link.size, Some(body.len() as u64));
         let _ = std::fs::remove_file(path);
+    }
+
+    // Hosted servers (no `LocalFiles`) must keep response handling off disk
+    // and bounded in memory.
+
+    #[test]
+    fn hosted_binary_response_is_omitted_not_spilled() {
+        let body = vec![0x00, 0x01, 0xFF];
+        let content = body_to_mcp_content(body, Some("application/octet-stream"), "empty", None);
+        assert_eq!(content.len(), 1);
+        let text = &content[0].as_text().unwrap().text;
+        assert!(
+            text.contains("3 bytes") && text.contains("omitted"),
+            "{text}"
+        );
+        assert!(!text.contains(" written to "), "{text}");
+    }
+
+    #[test]
+    fn hosted_large_text_is_truncated_not_spilled() {
+        let big = "x".repeat(MAX_TEXT_INLINE_BYTES + 100);
+        let content = text_body_to_content(big.clone(), None);
+        let text = &content[0].as_text().unwrap().text;
+        assert!(
+            text.contains("truncated") && !text.contains(" written to "),
+            "{text}"
+        );
+        assert!(text.len() < TEXT_PREVIEW_BYTES * 2);
+    }
+
+    #[test]
+    fn hosted_json_image_is_inlined_without_a_file() {
+        let (raw, b64) = media_b64(PNG_SIG, 9000);
+        let audio = media_b64(b"ID3\x03\x00\x00\x00", 9000).1;
+        let body = serde_json::json!({
+            "image": { "mimeType": "image/png", "data": b64 },
+            "audio": { "mimeType": "audio/mpeg", "data": audio },
+        });
+        let content = text_body_to_content(serde_json::to_string(&body).unwrap(), None);
+        let text = &content[0].as_text().unwrap().text;
+        assert!(text.contains("<image/png, 9000 bytes>"), "{text}");
+        assert!(text.contains("<audio/mpeg, 9000 bytes>"), "{text}");
+        assert!(!text.contains('→'), "{text}");
+        let image = content.iter().find_map(|c| c.as_image()).expect("image");
+        assert_eq!(general_purpose::STANDARD.decode(&image.data).unwrap(), raw);
+        assert!(content.iter().all(|c| c.as_resource_link().is_none()));
+    }
+
+    #[test]
+    fn hosted_oversized_json_is_not_parsed() {
+        let (_, b64) = media_b64(PNG_SIG, 9000);
+        let padding = "a".repeat(MAX_HOSTED_INLINE_BYTES);
+        let body = serde_json::to_string(&serde_json::json!({
+            "image": { "mimeType": "image/png", "data": b64 },
+            "padding": padding,
+        }))
+        .unwrap();
+
+        let hosted = text_body_to_content(body.clone(), None);
+        assert_eq!(hosted.len(), 1);
+        assert!(hosted[0].as_text().unwrap().text.contains("truncated"));
+
+        // Control: locally the same body is scanned and its image extracted.
+        let local = text_body_to_content(body, local());
+        let text = local[0].as_text().unwrap().text.clone();
+        assert!(local.iter().any(|c| c.as_image().is_some()));
+        let _ = std::fs::remove_file(path_from_placeholder(&text));
+    }
+
+    #[test]
+    fn hosted_oversized_image_is_omitted() {
+        let mut body = PNG_SIG.to_vec();
+        body.resize(MAX_HOSTED_INLINE_BYTES + 1, 0);
+        let content = body_to_mcp_content(body.clone(), Some("image/png"), "empty", None);
+        assert!(content[0].as_text().unwrap().text.contains("omitted"));
+        body.truncate(MAX_HOSTED_INLINE_BYTES);
+        let content = body_to_mcp_content(body, Some("image/png"), "empty", None);
+        assert!(content[0].as_image().is_some());
     }
 
     #[test]

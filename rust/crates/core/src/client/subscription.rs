@@ -125,6 +125,13 @@ pub fn decode(challenge: &Challenge) -> Result<DecodedSubscriptionChallenge> {
         .method_details
         .clone()
         .ok_or_else(|| Error::Mpp("Subscription challenge is missing methodDetails".into()))?;
+    // The kit builds the activation from these terms and checks them against
+    // the on-chain Plan; parsing them here refuses a malformed challenge
+    // (amount, period, addresses, currency == mint, decimals) before the
+    // prompt shows any of it.
+    let terms = request
+        .terms()
+        .map_err(|e| Error::Mpp(format!("Invalid subscription request: {e}")))?;
     let method_details = SubscriptionMethodDetails::from_json(&method_details_value)
         .map_err(|e| Error::Mpp(format!("Invalid subscription methodDetails: {e}")))?;
 
@@ -150,21 +157,31 @@ pub fn decode(challenge: &Challenge) -> Result<DecodedSubscriptionChallenge> {
     }
     if method_details.expected_period_hours != Some(period_hours) {
         return Err(Error::Mpp(
-            "Subscription methodDetails.expectedPeriodHours must match the requested cadence"
+            "Subscription methodDetails.expectedPeriodHours must match the requested billing period"
                 .into(),
         ));
     }
+    // The prompt shows `recipient`; the first-period charge goes where
+    // methodDetails says. Refuse a challenge where they differ.
+    if method_details
+        .recipient
+        .as_deref()
+        .is_some_and(|recipient| recipient != request.recipient)
+    {
+        return Err(Error::Mpp(
+            "Subscription methodDetails.recipient must match request.recipient".into(),
+        ));
+    }
 
-    let network = method_details_value
-        .get("network")
-        .and_then(|v| v.as_str())
-        .unwrap_or("mainnet")
-        .to_string();
-
-    let decimals = method_details_value
-        .get("decimals")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(6) as u8;
+    let network = terms.network().to_string();
+    let decimals = terms.decimals();
+    if let Some(known) = pay_types::Stablecoin::decimals_for_mint(&method_details.mint)
+        && known != decimals
+    {
+        return Err(Error::Mpp(format!(
+            "Subscription methodDetails.decimals ({decimals}) does not match the mint's {known}"
+        )));
+    }
 
     // The challenge stores the mint b58 in `currency`. For display we prefer
     // a known stablecoin symbol; otherwise fall back to a short prefix of the
@@ -185,7 +202,7 @@ pub fn decode(challenge: &Challenge) -> Result<DecodedSubscriptionChallenge> {
         period_count,
         request,
         method_details,
-        network: normalize_network(&network).to_string(),
+        network: crate::accounts::canonical_network(&network).to_string(),
         decimals,
         currency_label,
     })
@@ -282,7 +299,8 @@ pub fn build_credential_with_authenticate_and_override(
         &amount_label,
         &intent_reason,
         &prompt_context.operator,
-    );
+    )
+    .with_payment_destinations(&decoded.request.recipient, &[]);
 
     // Same intent-vs-network check as charge — refuse to sign if the user
     // forced a network slug that contradicts the server.
@@ -620,7 +638,7 @@ pub fn default_rpc_url_for_network(network: &str) -> String {
 }
 
 fn resolve_rpc_url(network: &str, embedded_blockhash: Option<&str>) -> String {
-    std::env::var("PAY_RPC_URL").unwrap_or_else(|_| {
+    crate::config::payment_rpc_url().unwrap_or_else(|| {
         if network == "localnet"
             && embedded_blockhash
                 .is_some_and(|h| h.starts_with(crate::client::mpp::SURFPOOL_BLOCKHASH_PREFIX))
@@ -630,13 +648,6 @@ fn resolve_rpc_url(network: &str, embedded_blockhash: Option<&str>) -> String {
             pay_kit::mpp::protocol::solana::default_rpc_url(network).to_string()
         }
     })
-}
-
-fn normalize_network(network: &str) -> &str {
-    match network {
-        "mainnet-beta" => "mainnet",
-        other => other,
-    }
 }
 
 /// Lookup the account name that the signer loader would resolve to. This
@@ -697,6 +708,7 @@ mod tests {
                 "mint": MINT,
                 "tokenProgram": TOKEN_PROGRAM,
                 "puller": PULLER,
+                "recipient": RECIPIENT,
                 "amount": "10000000",
                 "expectedPeriodHours": 720,
                 "decimals": 6,
@@ -780,7 +792,7 @@ mod tests {
         challenge.request = pay_kit::mpp::Base64UrlJson::from_value(&request).unwrap();
 
         let error = decode(&challenge).unwrap_err();
-        assert!(error.to_string().contains("cadence"), "{error}");
+        assert!(error.to_string().contains("billing period"), "{error}");
     }
 
     #[test]
@@ -844,6 +856,7 @@ mod tests {
                 "mint": "Bonk1111111111111111111111111111111111111111",
                 "tokenProgram": TOKEN_PROGRAM,
                 "puller": PULLER,
+                "recipient": RECIPIENT,
                 "amount": "1",
                 "expectedPeriodHours": 720,
                 "decimals": 5,
@@ -876,8 +889,11 @@ mod tests {
 
     #[test]
     fn normalize_network_collapses_mainnet_beta() {
-        assert_eq!(normalize_network("mainnet-beta"), "mainnet");
-        assert_eq!(normalize_network("devnet"), "devnet");
+        assert_eq!(
+            crate::accounts::canonical_network("mainnet-beta"),
+            "mainnet"
+        );
+        assert_eq!(crate::accounts::canonical_network("devnet"), "devnet");
     }
 
     #[test]
@@ -976,5 +992,41 @@ mod tests {
         let subs = parse_headers(&headers);
         assert_eq!(subs.len(), 1);
         assert_eq!(subs[0].intent.as_str(), "subscription");
+    }
+
+    fn challenge_with_details(edit: impl FnOnce(&mut serde_json::Value)) -> Challenge {
+        let challenge = subscription_challenge("mainnet");
+        let mut request: serde_json::Value = challenge.request.decode().unwrap();
+        edit(&mut request);
+        let b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&request).unwrap());
+        crate::client::mpp::parse(&format!(
+            "Payment id=\"sub-1\", realm=\"test\", method=\"solana\", \
+             intent=\"subscription\", request=\"{b64}\""
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn decode_rejects_a_mint_that_differs_from_the_displayed_currency() {
+        const USDT: &str = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
+        let challenge = challenge_with_details(|request| {
+            request["methodDetails"]["mint"] = USDT.into();
+        });
+        let err = decode(&challenge).expect_err("USDC shown, USDT signed");
+        assert!(err.to_string().contains("currency"), "{err}");
+    }
+
+    #[test]
+    fn decode_rejects_recipient_and_decimals_mismatches() {
+        let challenge = challenge_with_details(|request| {
+            request["methodDetails"]["recipient"] = PULLER.into();
+        });
+        assert!(decode(&challenge).is_err());
+
+        let challenge = challenge_with_details(|request| {
+            request["methodDetails"]["decimals"] = 2.into();
+        });
+        let err = decode(&challenge).expect_err("USDC has six decimals");
+        assert!(err.to_string().contains("decimals"), "{err}");
     }
 }

@@ -108,6 +108,9 @@ jobs:
   rust-windows-check:
     name: Rust check (Windows)
     runs-on: windows-latest
+    env:
+      # pay-kit's nested submodule fixtures exceed Windows paths under the default home.
+      CARGO_HOME: C:\c
     defaults:
       run:
         working-directory: ./rust
