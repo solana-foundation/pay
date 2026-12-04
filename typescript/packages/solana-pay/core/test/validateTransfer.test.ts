@@ -60,6 +60,33 @@ const TX = {
         'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAIF253ynD68LT6pZYKXCxW2ZdXbKibEiRnYD8UPXLZkNuNicctxGUdrncy4pSly24NYezTDOv+u5FxoObmmc7sj0Oin7ibcocRFXdbqWkgitQB9+5rV3DjkEl8IvjO3CCBTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGm4hX/quBhPtof2NGGMA12sQ53BrrO1WYoPAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQMEAQQCAAoMQEIPAAAAAAAG',
     /** No instructions. Accounts: [sender] */
     EMPTY: 'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAB253ynD68LT6pZYKXCxW2ZdXbKibEiRnYD8UPXLZkNuMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+    /** SOL transfer followed by SetComputeUnitLimit + SetComputeUnitPrice, as Solflare appends. Accounts: [sender, recipient, system, computeBudget] */
+    SOL_TRANSFER_TRAILING_COMPUTE_BUDGET:
+        'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAIE253ynD68LT6pZYKXCxW2ZdXbKibEiRnYD8UPXLZkNuPG+nrzvtutOj1l82qryXQxsbvkwtL24OR8pgIDRS9dYQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwZGb+UhFzL/7K26csOb57yM5bvF9xJrLEObOkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMCAgABDAIAAAAAypo7AAAAAAMABQJADQMAAwAJAwEAAAAAAAAA',
+    /** SetComputeUnitLimit + SetComputeUnitPrice before the SOL transfer. */
+    SOL_TRANSFER_LEADING_COMPUTE_BUDGET:
+        'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAIE253ynD68LT6pZYKXCxW2ZdXbKibEiRnYD8UPXLZkNuPG+nrzvtutOj1l82qryXQxsbvkwtL24OR8pgIDRS9dYQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwZGb+UhFzL/7K26csOb57yM5bvF9xJrLEObOkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMDAAUCQA0DAAMACQMBAAAAAAAAAAICAAEMAgAAAADKmjsAAAAA',
+    /** Memo + SOL transfer + SetComputeUnitLimit + SetComputeUnitPrice. */
+    SOL_TRANSFER_WITH_MEMO_TRAILING_COMPUTE_BUDGET:
+        'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAMF253ynD68LT6pZYKXCxW2ZdXbKibEiRnYD8UPXLZkNuPG+nrzvtutOj1l82qryXQxsbvkwtL24OR8pgIDRS9dYQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwZGb+UhFzL/7K26csOb57yM5bvF9xJrLEObOkAAAAAFSlNSKFTN0QPMLkYxo/UXkqxyfPHlCryXgorFmU88wgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAQABHRlc3QCAgABDAIAAAAAypo7AAAAAAMABQJADQMAAwAJAwEAAAAAAAAA',
+    /** Only SetComputeUnitLimit + SetComputeUnitPrice, no transfer. */
+    ONLY_COMPUTE_BUDGET:
+        'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAEC253ynD68LT6pZYKXCxW2ZdXbKibEiRnYD8UPXLZkNuMDBkZv5SEXMv/srbpyw5vnvIzlu8X3EmssQ5s6QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgEABQJADQMAAQAJAwEAAAAAAAAA',
+    /** SOL transfer, then a memo, then SetComputeUnitLimit. The memo is not a transfer. */
+    SOL_TRANSFER_THEN_MEMO_THEN_COMPUTE_BUDGET:
+        'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAMF253ynD68LT6pZYKXCxW2ZdXbKibEiRnYD8UPXLZkNuPG+nrzvtutOj1l82qryXQxsbvkwtL24OR8pgIDRS9dYQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwZGb+UhFzL/7K26csOb57yM5bvF9xJrLEObOkAAAAAFSlNSKFTN0QPMLkYxo/UXkqxyfPHlCryXgorFmU88wgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwICAAEMAgAAAADKmjsAAAAABAAEdGVzdAMABQJADQMA',
+    /** SPL TransferChecked with a reference account, followed by SetComputeUnitLimit + SetComputeUnitPrice (the case in #552). Accounts: [sender, senderATA, recipientATA, splToken, reference, tokenProg, computeBudget] */
+    SPL_TRANSFER_CHECKED_WITH_REFERENCE_TRAILING_COMPUTE_BUDGET:
+        'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAQH253ynD68LT6pZYKXCxW2ZdXbKibEiRnYD8UPXLZkNuNicctxGUdrncy4pSly24NYezTDOv+u5FxoObmmc7sj0Oin7ibcocRFXdbqWkgitQB9+5rV3DjkEl8IvjO3CCBTaGfnzwpgxJvAvNES3A/u4ApvkfeqH7Qky9uxLnjnlDIDBkZv5SEXMv/srbpyw5vnvIzlu8X3EmssQ5s6QAAAAAabiFf+q4GE+2h/Y0YYwDXaxDncGus7VZig8AAAAAABBt324ddloZPZy+FGzut5rBy0he1fWzeROoz1hX7/AKkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMGBQEFAgADCgxAQg8AAAAAAAYEAAUCQA0DAAQACQMBAAAAAAAAAA==',
+    /** SOL transfer followed by a Lighthouse assertion instruction. */
+    SOL_TRANSFER_TRAILING_LIGHTHOUSE:
+        'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAIE253ynD68LT6pZYKXCxW2ZdXbKibEiRnYD8UPXLZkNuPG+nrzvtutOj1l82qryXQxsbvkwtL24OR8pgIDRS9dYQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABN+teWL/sd2SXQqftebQDOYZW6i7OpH9B++YYMXpe7gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAICAgABDAIAAAAAypo7AAAAAAMBAAUFAAECAw==',
+    /** SOL transfer followed by a mix of Compute Budget and Lighthouse instructions. */
+    SOL_TRANSFER_TRAILING_COMPUTE_BUDGET_AND_LIGHTHOUSE:
+        'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAMF253ynD68LT6pZYKXCxW2ZdXbKibEiRnYD8UPXLZkNuPG+nrzvtutOj1l82qryXQxsbvkwtL24OR8pgIDRS9dYQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwZGb+UhFzL/7K26csOb57yM5bvF9xJrLEObOkAAAAAE3615Yv+x3ZJdCp+15tAM5hlbqLs6kf0H75hgxel7uAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAICAAEMAgAAAADKmjsAAAAAAwAFAkANAwAEAQAFBQABAgMDAAkDAQAAAAAAAAA=',
+    /** Version 1 message: SOL transfer followed by SetComputeUnitLimit + SetComputeUnitPrice. */
+    SOL_TRANSFER_TRAILING_COMPUTE_BUDGET_V1:
+        'gQEAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAME253ynD68LT6pZYKXCxW2ZdXbKibEiRnYD8UPXLZkNuPG+nrzvtutOj1l82qryXQxsbvkwtL24OR8pgIDRS9dYQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwZGb+UhFzL/7K26csOb57yM5bvF9xJrLEObOkAAAAACAgwAAwAFAAMACQAAAQIAAAAAypo7AAAAAAJADQMAAwEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==',
     /** Two SOL transfers (no memo). Accounts: [sender, recipient, system] */
     TWO_SOL_TRANSFERS:
         'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAED253ynD68LT6pZYKXCxW2ZdXbKibEiRnYD8UPXLZkNuPG+nrzvtutOj1l82qryXQxsbvkwtL24OR8pgIDRS9dYQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAgIAAQwCAAAAAGXNHQAAAAACAgABDAIAAAAAypo7AAAAAA==',
@@ -422,6 +449,111 @@ describe('validateTransfer', () => {
                     splToken: ADDRESSES.splToken,
                 }),
             ).rejects.toThrow('missing balance data');
+        });
+    });
+
+    describe('compute budget and lighthouse instructions', () => {
+        const validateSol = (base64Tx: string, extra: { memo?: string } = {}, postBalance?: bigint) =>
+            validateTransfer(createMockRpc(makeSOLResponse({ base64Tx, postBalance })), SIGNATURE, {
+                recipient: ADDRESSES.recipient,
+                amount: 1,
+                ...extra,
+            });
+
+        it('validates a SOL transfer followed by compute budget instructions', async () => {
+            const response = makeSOLResponse({ base64Tx: TX.SOL_TRANSFER_TRAILING_COMPUTE_BUDGET });
+            const rpc = createMockRpc(response);
+            const result = await validateTransfer(rpc, SIGNATURE, { recipient: ADDRESSES.recipient, amount: 1 });
+            expect(result).toBe(response);
+        });
+
+        it('validates a memo and transfer followed by compute budget instructions', async () => {
+            const response = makeSOLResponse({ base64Tx: TX.SOL_TRANSFER_WITH_MEMO_TRAILING_COMPUTE_BUDGET });
+            const rpc = createMockRpc(response);
+            const result = await validateTransfer(rpc, SIGNATURE, {
+                recipient: ADDRESSES.recipient,
+                amount: 1,
+                memo: 'test',
+            });
+            expect(result).toBe(response);
+        });
+
+        it('validates a version 1 transfer followed by compute budget instructions', async () => {
+            const response = makeSOLResponse({ base64Tx: TX.SOL_TRANSFER_TRAILING_COMPUTE_BUDGET_V1 });
+            const rpc = createMockRpc(response);
+            const result = await validateTransfer(rpc, SIGNATURE, { recipient: ADDRESSES.recipient, amount: 1 });
+            expect(result).toBe(response);
+        });
+
+        it('validates a SOL transfer followed by a lighthouse instruction', async () => {
+            await expect(validateSol(TX.SOL_TRANSFER_TRAILING_LIGHTHOUSE)).resolves.toBeDefined();
+        });
+
+        it('validates a SOL transfer followed by mixed compute budget and lighthouse instructions', async () => {
+            await expect(validateSol(TX.SOL_TRANSFER_TRAILING_COMPUTE_BUDGET_AND_LIGHTHOUSE)).resolves.toBeDefined();
+        });
+
+        it('validates a transfer preceded by compute budget instructions', async () => {
+            await expect(validateSol(TX.SOL_TRANSFER_LEADING_COMPUTE_BUDGET)).resolves.toBeDefined();
+        });
+
+        it('validates an SPL TransferChecked with a reference followed by compute budget instructions', async () => {
+            const response = makeSPLResponse({
+                base64Tx: TX.SPL_TRANSFER_CHECKED_WITH_REFERENCE_TRAILING_COMPUTE_BUDGET,
+            });
+            const rpc = createMockRpc(response);
+            const result = await validateTransfer(rpc, SIGNATURE, {
+                recipient: ADDRESSES.recipient,
+                amount: 1,
+                splToken: ADDRESSES.splToken,
+                reference: ADDRESSES.reference,
+            });
+            expect(result).toBe(response);
+        });
+
+        it('still checks the reference on an SPL transfer followed by compute budget instructions', async () => {
+            const response = makeSPLResponse({
+                base64Tx: TX.SPL_TRANSFER_CHECKED_WITH_REFERENCE_TRAILING_COMPUTE_BUDGET,
+            });
+            const rpc = createMockRpc(response);
+            await expect(
+                validateTransfer(rpc, SIGNATURE, {
+                    recipient: ADDRESSES.recipient,
+                    amount: 1,
+                    splToken: ADDRESSES.splToken,
+                    reference: ADDRESSES.sender, // wrong address
+                }),
+            ).rejects.toThrow('invalid reference 0');
+        });
+
+        it('still checks the amount when compute budget instructions trail the transfer', async () => {
+            await expect(validateSol(TX.SOL_TRANSFER_TRAILING_COMPUTE_BUDGET, {}, 100n)).rejects.toThrow(
+                'amount not transferred',
+            );
+        });
+
+        it('still checks the amount when a lighthouse instruction trails the transfer', async () => {
+            await expect(validateSol(TX.SOL_TRANSFER_TRAILING_LIGHTHOUSE, {}, 100n)).rejects.toThrow(
+                'amount not transferred',
+            );
+        });
+
+        it('still requires the memo when compute budget instructions trail the transfer', async () => {
+            await expect(validateSol(TX.SOL_TRANSFER_TRAILING_COMPUTE_BUDGET, { memo: 'test' })).rejects.toThrow(
+                'missing memo instruction',
+            );
+        });
+
+        it('throws "missing instruction" when only compute budget instructions are present', async () => {
+            await expect(validateSol(TX.ONLY_COMPUTE_BUDGET)).rejects.toThrow('missing instruction');
+        });
+
+        it('does not skip other trailing instructions', async () => {
+            // A valid transfer is followed by a memo and then a compute budget instruction. Only the compute budget
+            // instruction is skipped, so the memo is taken as the transfer and rejected.
+            await expect(validateSol(TX.SOL_TRANSFER_THEN_MEMO_THEN_COMPUTE_BUDGET)).rejects.toThrow(
+                'missing instruction accounts',
+            );
         });
     });
 
