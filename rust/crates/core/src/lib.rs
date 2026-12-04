@@ -14,6 +14,7 @@ pub mod sell_client;
 pub mod sell_inference;
 pub mod signer;
 pub mod skills;
+pub mod token_usage;
 pub mod user_agent;
 
 pub mod mpp_channel_profile;
@@ -187,7 +188,14 @@ pub struct InferenceUsage {
     pub streamed: bool,
     /// Time to first response body byte, from request receipt.
     pub ttft_ms: Option<u64>,
+    /// Every prompt token, cached or not.
     pub tokens_prompt: Option<u64>,
+    /// Prompt tokens served from the provider's prompt cache.
+    pub tokens_cache_read: Option<u64>,
+    /// Prompt tokens written to the prompt cache, at any TTL.
+    pub tokens_cache_write: Option<u64>,
+    /// The part of `tokens_cache_write` with a one-hour TTL.
+    pub tokens_cache_write_1h: Option<u64>,
     /// Authoritative when the upstream reported usage; otherwise approximated
     /// live from stream events and overwritten if a final count arrives.
     pub tokens_completion: Option<u64>,
@@ -195,4 +203,20 @@ pub struct InferenceUsage {
     /// provider count: telemetry only, never a settlement quantity.
     pub tokens_completion_estimated: bool,
     pub tokens_per_sec: Option<f64>,
+}
+
+impl InferenceUsage {
+    /// The provider-reported counts a settlement may bill. An estimated
+    /// completion count is telemetry only, so it is left out.
+    pub fn token_counts(&self) -> token_usage::TokenCounts {
+        token_usage::TokenCounts {
+            prompt: self.tokens_prompt,
+            cache_read: self.tokens_cache_read,
+            cache_write: self.tokens_cache_write,
+            cache_write_1h: self.tokens_cache_write_1h,
+            output: self
+                .tokens_completion
+                .filter(|_| !self.tokens_completion_estimated),
+        }
+    }
 }

@@ -379,34 +379,15 @@ fn request_earnings(
     match pricing {
         SellPricing::PerRequest { usd } => *usd,
         SellPricing::PerToken { rates, max_usd } => {
-            let usage = final_event.and_then(|e| e.get("usage"));
-            let tokens = |key: &str| {
-                usage
-                    .and_then(|u| u.get(key))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0)
-            };
+            let usage = final_event
+                .map(pay_core::token_usage::TokenCounts::from_provider_json)
+                .unwrap_or_default();
             let rate = model
                 .and_then(|m| rates.resolve(m))
                 .or(rates.default)
-                .or_else(|| {
-                    (!rates.per_model.is_empty()).then(|| {
-                        rates.per_model.values().fold(
-                            TokenRate {
-                                input_per_1m: 0.0,
-                                output_per_1m: 0.0,
-                            },
-                            |highest, rate| TokenRate {
-                                input_per_1m: highest.input_per_1m.max(rate.input_per_1m),
-                                output_per_1m: highest.output_per_1m.max(rate.output_per_1m),
-                            },
-                        )
-                    })
-                });
+                .or_else(|| rates.per_model.values().copied().reduce(TokenRate::dearest));
             let Some(rate) = rate else { return 0.0 };
-            let usd = tokens("prompt_tokens") / 1e6 * rate.input_per_1m
-                + tokens("completion_tokens") / 1e6 * rate.output_per_1m;
-            usd.min(*max_usd)
+            rate.usd(&usage).min(*max_usd)
         }
     }
 }
@@ -444,13 +425,29 @@ pub struct PerTokenInput {
     pub max_usd: f64,
 }
 
-/// USD per 1M tokens.
+/// USD per 1M tokens. Cached prompt tokens bill at `in` unless
+/// `cache_read` / `cache_write` price them.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct RateInput {
     #[serde(rename = "in")]
     pub input: f64,
     #[serde(rename = "out")]
     pub output: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<f64>,
+}
+
+impl From<TokenRate> for RateInput {
+    fn from(r: TokenRate) -> Self {
+        RateInput {
+            input: r.input_per_1m,
+            output: r.output_per_1m,
+            cache_read: r.cache_read_per_1m,
+            cache_write: r.cache_write_per_1m,
+        }
+    }
 }
 
 impl From<PricingInput> for SellPricing {
@@ -477,6 +474,8 @@ impl From<RateInput> for TokenRate {
         TokenRate {
             input_per_1m: r.input,
             output_per_1m: r.output,
+            cache_read_per_1m: r.cache_read,
+            cache_write_per_1m: r.cache_write,
         }
     }
 }
@@ -486,22 +485,11 @@ impl From<&SellPricing> for PricingInput {
         match pricing {
             SellPricing::PerRequest { usd } => PricingInput::PerRequestUsd(*usd),
             SellPricing::PerToken { rates, max_usd } => PricingInput::PerToken(PerTokenInput {
-                default: rates.default.map(|r| RateInput {
-                    input: r.input_per_1m,
-                    output: r.output_per_1m,
-                }),
+                default: rates.default.map(RateInput::from),
                 models: rates
                     .per_model
                     .iter()
-                    .map(|(m, r)| {
-                        (
-                            m.clone(),
-                            RateInput {
-                                input: r.input_per_1m,
-                                output: r.output_per_1m,
-                            },
-                        )
-                    })
+                    .map(|(m, r)| (m.clone(), RateInput::from(*r)))
                     .collect(),
                 max_usd: *max_usd,
             }),
@@ -3278,20 +3266,8 @@ mod tests {
             rates: PricingConfig {
                 default: None,
                 per_model: [
-                    (
-                        "input".into(),
-                        TokenRate {
-                            input_per_1m: 9.0,
-                            output_per_1m: 1.0,
-                        },
-                    ),
-                    (
-                        "output".into(),
-                        TokenRate {
-                            input_per_1m: 1.0,
-                            output_per_1m: 9.0,
-                        },
-                    ),
+                    ("input".into(), TokenRate::new(9.0, 1.0)),
+                    ("output".into(), TokenRate::new(1.0, 9.0)),
                 ]
                 .into(),
             },
@@ -3368,18 +3344,8 @@ mod tests {
         );
         let per_token = SellPricing::PerToken {
             rates: PricingConfig {
-                default: Some(TokenRate {
-                    input_per_1m: 1.0,
-                    output_per_1m: 3.0,
-                }),
-                per_model: [(
-                    "fast".to_string(),
-                    TokenRate {
-                        input_per_1m: 0.5,
-                        output_per_1m: 0.5,
-                    },
-                )]
-                .into(),
+                default: Some(TokenRate::new(1.0, 3.0)),
+                per_model: [("fast".to_string(), TokenRate::new(0.5, 0.5))].into(),
             },
             max_usd: 0.25,
         };
@@ -3401,17 +3367,41 @@ mod tests {
     }
 
     #[test]
+    fn earnings_count_cached_prompt_tokens() {
+        let pricing = SellPricing::PerToken {
+            rates: PricingConfig {
+                default: Some(TokenRate::new(1.0, 2.0)),
+                per_model: Default::default(),
+            },
+            max_usd: 1.0,
+        };
+        // Regression: Anthropic-style cache tokens beside `input_tokens`
+        // earned nothing.
+        let anthropic = json!({ "usage": {
+            "input_tokens": 1_000,
+            "cache_read_input_tokens": 9_000,
+            "output_tokens": 500
+        }});
+        let earned = request_earnings(&pricing, None, Some(&anthropic));
+        assert!((earned - (10_000.0 * 1.0 + 500.0 * 2.0) / 1e6).abs() < 1e-12);
+    }
+
+    #[test]
     fn pricing_input_round_trips() {
         let input = PricingInput::PerToken(PerTokenInput {
             default: Some(RateInput {
                 input: 0.1,
                 output: 0.3,
+                cache_read: None,
+                cache_write: None,
             }),
             models: [(
                 "m".to_string(),
                 RateInput {
                     input: 1.0,
                     output: 2.0,
+                    cache_read: Some(0.1),
+                    cache_write: Some(1.25),
                 },
             )]
             .into(),
@@ -3422,6 +3412,8 @@ mod tests {
         let json = serde_json::to_value(&input).unwrap();
         assert_eq!(json["per_token"]["default"]["in"], 0.1);
         assert_eq!(json["per_token"]["models"]["m"]["out"], 2.0);
+        assert_eq!(json["per_token"]["models"]["m"]["cache_read"], 0.1);
+        assert!(json["per_token"]["default"].get("cache_read").is_none());
         let flat: PricingInput =
             serde_json::from_value(json!({ "per_request_usd": 0.02 })).unwrap();
         assert_eq!(flat, PricingInput::PerRequestUsd(0.02));

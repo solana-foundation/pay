@@ -16,7 +16,7 @@ use serde_json::Value;
 use crate::server::completion_stream::MeteredSettlement;
 use crate::server::gate::SessionForward;
 use crate::server::metering::{
-    RequestProperties, provider_token_quantity, quota_tokens_per_unit, resolve_variant,
+    RequestProperties, quota_tokens_per_unit, reads_provider_token_usage, resolve_variant,
 };
 use crate::server::session::{DelegatedUsageAuthorization, SessionMpp};
 use crate::server::session_metering::{
@@ -24,6 +24,7 @@ use crate::server::session_metering::{
     SessionMeterSpec, SessionMeteringContext, SessionUsageGate, StablecoinSettlement,
     UsageObservation, is_response_measured, spec_from_metering,
 };
+use crate::token_usage::{PricedCacheBuckets, TokenCounts};
 
 const COMMIT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const COMMIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -938,10 +939,8 @@ struct StreamUsageAccumulator {
     output_words: u64,
     /// UTF-8 bytes of streamed text: an upper bound on its tokenizer units.
     output_text_bytes: u64,
-    input_tokens: u64,
-    output_tokens: u64,
-    provider_output_tokens: bool,
-    provider_input_tokens: bool,
+    /// Provider-reported token usage, merged across stream records.
+    tokens: TokenCounts,
     finished: bool,
     request_seen: bool,
     observed: bool,
@@ -959,10 +958,7 @@ impl StreamUsageAccumulator {
             output_chars: 0,
             output_words: 0,
             output_text_bytes: 0,
-            input_tokens: 0,
-            output_tokens: 0,
-            provider_output_tokens: false,
-            provider_input_tokens: false,
+            tokens: TokenCounts::default(),
             finished: false,
             request_seen: false,
             observed: false,
@@ -1069,8 +1065,8 @@ impl StreamUsageAccumulator {
     /// From here on, missing provider usage rates at its upper bounds.
     fn settle_missing_usage(&mut self) -> MeteringResult<bool> {
         self.finished = true;
-        let mut changed = !self.provider_output_tokens && self.output_text_bytes > 0;
-        if !self.provider_input_tokens
+        let mut changed = self.tokens.output.is_none() && self.output_text_bytes > 0;
+        if self.tokens.prompt.is_none()
             && let Some(unit) = self.charged_input_token_unit()
         {
             let Some(body_bytes) = self.hints.request_body_bytes else {
@@ -1081,7 +1077,7 @@ impl StreamUsageAccumulator {
                     },
                 );
             };
-            changed |= body_bytes > self.input_tokens;
+            changed |= body_bytes > 0;
         }
         self.observed |= changed;
         Ok(changed)
@@ -1121,27 +1117,30 @@ impl StreamUsageAccumulator {
                 .saturating_add(streamed_text_byte_count(value));
             changed = true;
         }
-        if let Some(input) = provider_token_quantity(value, MeterDirection::Input) {
-            self.input_tokens = self.input_tokens.max(input);
-            self.provider_input_tokens = true;
-            changed = true;
-        }
-        if let Some(output) = provider_token_quantity(value, MeterDirection::Output) {
-            self.output_tokens = self.output_tokens.max(output);
-            self.provider_output_tokens = true;
+        let counts = TokenCounts::from_provider_json(value);
+        if !counts.is_empty() {
+            self.tokens.merge(&counts);
             changed = true;
         }
         changed
     }
 
-    /// Input tokens to rate. Without a provider observation by end of stream,
-    /// the request body size bounds the prompt from above.
-    fn input_token_amount(&self) -> u64 {
-        if self.finished && !self.provider_input_tokens {
-            self.input_tokens
-                .max(self.hints.request_body_bytes.unwrap_or(0))
-        } else {
-            self.input_tokens
+    /// Prompt tokens to rate on `direction` (input or a cache bucket).
+    /// Without a provider observation by end of stream, the request body size
+    /// bounds the whole prompt from above and is rated as input.
+    fn prompt_token_amount(&self, direction: MeterDirection) -> u64 {
+        let priced = PricedCacheBuckets::from_directions(
+            self.spec
+                .dimensions
+                .iter()
+                .map(|dimension| dimension.direction),
+        );
+        match self.tokens.billable(direction, priced) {
+            Some(tokens) => tokens,
+            None if self.finished && direction == MeterDirection::Input => {
+                self.hints.request_body_bytes.unwrap_or(0)
+            }
+            None => 0,
         }
     }
 
@@ -1163,8 +1162,8 @@ impl StreamUsageAccumulator {
     /// a stream that ends without provider usage settles the text byte count,
     /// which no tokenizer unit count can exceed.
     fn output_token_amount(&self) -> u64 {
-        let floor = self.output_tokens.max(self.output_words);
-        if self.finished && !self.provider_output_tokens {
+        let floor = self.tokens.output.unwrap_or(0).max(self.output_words);
+        if self.finished && self.tokens.output.is_none() {
             floor.max(self.output_text_bytes)
         } else {
             floor
@@ -1185,10 +1184,16 @@ impl StreamUsageAccumulator {
             (MeterDirection::Usage, BillingUnit::Requests) => u64::from(self.request_seen),
             (MeterDirection::Output, BillingUnit::Bytes) => self.output_bytes,
             (MeterDirection::Output, BillingUnit::Characters) => self.output_chars,
-            (MeterDirection::Input, BillingUnit::Tokens) => self.input_token_amount(),
+            (
+                MeterDirection::Input
+                | MeterDirection::CacheRead
+                | MeterDirection::CacheWrite
+                | MeterDirection::CacheWrite1h,
+                BillingUnit::Tokens,
+            ) => self.prompt_token_amount(dimension.direction),
             (MeterDirection::Output, BillingUnit::Tokens) => self.output_token_amount(),
             (MeterDirection::Input, BillingUnit::QuotaUnits) => {
-                let input_tokens = self.input_token_amount();
+                let input_tokens = self.prompt_token_amount(MeterDirection::Input);
                 self.hints
                     .tokens_per_quota_unit(MeterDirection::Input)
                     .map(|scale| ceil_div_u64(input_tokens, scale))
@@ -1209,8 +1214,9 @@ impl StreamUsageAccumulator {
         self.observed
     }
 
+    /// The whole prompt, cached or not: what a context-length tier prices.
     fn observed_input_tokens(&self) -> Option<u64> {
-        (self.input_tokens > 0).then_some(self.input_tokens)
+        self.tokens.prompt.filter(|tokens| *tokens > 0)
     }
 
     fn reconfigure(&mut self, spec: SessionMeterSpec, hints: SessionUsageHints) {
@@ -1442,35 +1448,8 @@ pub(crate) fn dimensions_honor_meters<'a>(
     dimensions: impl IntoIterator<Item = &'a pay_types::metering::MeterDimension>,
 ) -> bool {
     dimensions.into_iter().all(|dimension| {
-        let Some(meter) = &dimension.meter else {
-            return true;
-        };
-        if meter.source != pay_types::metering::UsageMeterSource::ResponseJson
-            || dimension.unit != BillingUnit::Tokens
-        {
-            return false;
-        }
-        let canonical: &[&str] = match dimension.direction {
-            MeterDirection::Input => &[
-                "/usage/prompt_tokens",
-                "/usage/input_tokens",
-                "/response/usage/input_tokens",
-                "/message/usage/input_tokens",
-                "/usageMetadata/promptTokenCount",
-            ],
-            MeterDirection::Output => &[
-                "/usage/completion_tokens",
-                "/usage/output_tokens",
-                "/response/usage/output_tokens",
-                "/message/usage/output_tokens",
-                "/usageMetadata/candidatesTokenCount",
-            ],
-            _ => &[],
-        };
-        meter
-            .path
-            .as_deref()
-            .is_some_and(|path| canonical.contains(&path))
+        dimension.meter.is_none()
+            || (dimension.unit == BillingUnit::Tokens && reads_provider_token_usage(dimension))
     })
 }
 
@@ -2011,6 +1990,76 @@ data: {"type":"message_delta","usage":{"output_tokens":5}}
                 Some(5)
             );
         }
+    }
+
+    #[test]
+    fn sse_accumulator_partitions_gemini_cache_across_chunks() {
+        let stream = b"data: {\"usageMetadata\":{\"promptTokenCount\":1000,\"cachedContentTokenCount\":750,\"toolUsePromptTokenCount\":25,\"candidatesTokenCount\":40,\"thoughtsTokenCount\":60}}\n\n";
+        let directions = [
+            MeterDirection::Input,
+            MeterDirection::CacheRead,
+            MeterDirection::Output,
+        ];
+        for chunk_size in [1, 7, stream.len()] {
+            let spec = SessionMeterSpec::new(directions.map(|direction| {
+                SessionMeterDimension::required(direction, BillingUnit::Tokens, 1, 1)
+            }));
+            let mut accumulator = StreamUsageAccumulator::new(spec, SessionUsageHints::default());
+            for chunk in stream.chunks(chunk_size) {
+                accumulator.observe_chunk(chunk, true).unwrap();
+            }
+            accumulator.observe_chunk(b"", true).unwrap();
+            assert_eq!(accumulator.observed_input_tokens(), Some(1025));
+            let observation = accumulator.observation();
+            assert_eq!(
+                directions
+                    .map(|direction| observation.get(direction, BillingUnit::Tokens).unwrap()),
+                [275, 750, 100]
+            );
+        }
+    }
+
+    #[test]
+    fn sse_accumulator_partitions_anthropic_prompt_cache() {
+        let stream = br#"data: {"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":1000,"cache_creation_input_tokens":300,"output_tokens":1}}}
+
+data: {"type":"message_delta","usage":{"output_tokens":5}}
+
+"#;
+        let observe = |directions: &[MeterDirection]| {
+            let spec = SessionMeterSpec::new(
+                directions
+                    .iter()
+                    .map(|direction| {
+                        SessionMeterDimension::required(*direction, BillingUnit::Tokens, 1, 1)
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            let mut accumulator = StreamUsageAccumulator::new(spec, SessionUsageHints::default());
+            assert!(accumulator.observe_chunk(stream, true).unwrap());
+            // Context-length tiers price the whole prompt.
+            assert_eq!(accumulator.observed_input_tokens(), Some(1310));
+            let observation = accumulator.observation();
+            directions
+                .iter()
+                .map(|direction| observation.get(*direction, BillingUnit::Tokens).unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        // Regression: cache tokens went unbilled on an input/output session.
+        assert_eq!(
+            observe(&[MeterDirection::Input, MeterDirection::Output]),
+            [1310, 5]
+        );
+        assert_eq!(
+            observe(&[
+                MeterDirection::Input,
+                MeterDirection::CacheRead,
+                MeterDirection::CacheWrite,
+                MeterDirection::Output,
+            ]),
+            [10, 1000, 300, 5]
+        );
     }
 
     #[test]

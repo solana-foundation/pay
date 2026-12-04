@@ -1,4 +1,5 @@
 use crate::server::accounting::{AccountingKey, AccountingStore};
+use crate::token_usage::{PricedCacheBuckets, TokenCounts};
 use http::HeaderMap;
 use pay_types::metering::{
     AccountingMode, ApiSpec, BillingUnit, CompareOp, Endpoint, MeterCondition, MeterDimension,
@@ -511,10 +512,11 @@ fn extract_and_price_usage(
         .upto
         .as_ref()
         .and_then(|upto| upto.usage_preset.as_deref());
+    let priced = PricedCacheBuckets::from_directions(dimensions.iter().map(|dim| dim.direction));
     let body_still_needed = upto_requires_response_body(metering, variant_hint)
         && dimensions.iter().any(|dim| {
             let covered_by_inferred = inferred_usage
-                .and_then(|usage| inferred_quantity_for_dim(usage, dim, props))
+                .and_then(|usage| inferred_quantity_for_dim(usage, dim, props, priced))
                 .is_some();
             let reads_body = dimension_reads_response_body(dim, preset);
             !covered_by_inferred && reads_body
@@ -534,7 +536,7 @@ fn extract_and_price_usage(
             .or_else(|| {
                 json.iter()
                     .rev()
-                    .find_map(|json| provider_token_quantity(json, MeterDirection::Input))
+                    .find_map(|json| TokenCounts::from_provider_json(json).prompt)
             });
     }
     let prices = resolve_price(metering, &priced_props, variant_hint, None)
@@ -548,7 +550,15 @@ fn extract_and_price_usage(
             .map(|d| d.price_usd)
             .unwrap_or(0.0);
         let extract = |json| {
-            extract_dimension_quantity(dim, preset, &priced_props, headers, json, inferred_usage)
+            extract_dimension_quantity(
+                dim,
+                preset,
+                priced,
+                &priced_props,
+                headers,
+                json,
+                inferred_usage,
+            )
         };
         // Stream usage is cumulative, not additive. Providers may report input
         // and output in different events; a later lower record never lowers
@@ -591,15 +601,9 @@ fn inferred_quantity_for_dim(
     usage: &crate::InferenceUsage,
     dim: &MeterDimension,
     props: &RequestProperties,
+    priced: PricedCacheBuckets,
 ) -> Option<u64> {
-    let tokens = match dim.direction {
-        MeterDirection::Input => usage.tokens_prompt,
-        // A stream-event approximation can undercount a multi-token delta.
-        MeterDirection::Output => usage
-            .tokens_completion
-            .filter(|_| !usage.tokens_completion_estimated),
-        _ => None,
-    }?;
+    let tokens = usage.token_counts().billable(dim.direction, priced)?;
     match dim.unit {
         BillingUnit::Tokens => Some(tokens),
         BillingUnit::QuotaUnits => {
@@ -629,66 +633,6 @@ pub(crate) fn parse_tokens_per_quota_unit(notes: &str) -> Option<u64> {
     })
 }
 
-pub(crate) fn provider_token_quantity(
-    json: &serde_json::Value,
-    direction: MeterDirection,
-) -> Option<u64> {
-    let usage_objects = [
-        json.get("usage"),
-        json.pointer("/response/usage"),
-        json.pointer("/message/usage"),
-    ];
-    match direction {
-        MeterDirection::Input => usage_objects
-            .into_iter()
-            .flatten()
-            .filter_map(|usage| {
-                usage
-                    .get("prompt_tokens")
-                    .or_else(|| usage.get("input_tokens"))
-                    .and_then(serde_json::Value::as_u64)
-            })
-            .max()
-            .or_else(|| {
-                json.pointer("/usageMetadata/promptTokenCount")
-                    .and_then(serde_json::Value::as_u64)
-            }),
-        MeterDirection::Output => usage_objects
-            .into_iter()
-            .flatten()
-            .filter_map(|usage| {
-                usage
-                    .get("completion_tokens")
-                    .or_else(|| usage.get("output_tokens"))
-                    .and_then(serde_json::Value::as_u64)
-            })
-            .max()
-            .or_else(|| {
-                let usage = json.get("usageMetadata")?;
-                let input = usage.get("promptTokenCount")?.as_u64()?;
-                let candidates = usage
-                    .get("candidatesTokenCount")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0);
-                let thoughts = usage
-                    .get("thoughtsTokenCount")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0);
-                let tool_prompt = usage
-                    .get("toolUsePromptTokenCount")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0);
-                let derived = usage
-                    .get("totalTokenCount")
-                    .and_then(serde_json::Value::as_u64)
-                    .map(|total| total.saturating_sub(input).saturating_sub(tool_prompt))
-                    .unwrap_or(0);
-                Some(candidates.saturating_add(thoughts).max(derived))
-            }),
-        _ => None,
-    }
-}
-
 fn ceil_div_u64(value: u64, divisor: u64) -> u64 {
     value.saturating_add(divisor.saturating_sub(1)) / divisor.max(1)
 }
@@ -710,12 +654,13 @@ fn is_count_unit(unit: BillingUnit) -> bool {
 fn extract_dimension_quantity(
     dim: &MeterDimension,
     preset: Option<&str>,
+    priced: PricedCacheBuckets,
     props: &RequestProperties,
     headers: &HeaderMap,
     json: Option<&serde_json::Value>,
     inferred_usage: Option<&crate::InferenceUsage>,
 ) -> Result<f64, UptoUsageError> {
-    let quantity = extract_raw_quantity(dim, preset, props, headers, json, inferred_usage)?;
+    let quantity = extract_raw_quantity(dim, preset, priced, props, headers, json, inferred_usage)?;
     if is_count_unit(dim.unit) && quantity.fract() != 0.0 {
         return Err(UptoUsageError::InvalidUsage(format!(
             "fractional usage {quantity} for {:?} {:?}",
@@ -728,6 +673,7 @@ fn extract_dimension_quantity(
 fn extract_raw_quantity(
     dim: &MeterDimension,
     preset: Option<&str>,
+    priced: PricedCacheBuckets,
     props: &RequestProperties,
     headers: &HeaderMap,
     json: Option<&serde_json::Value>,
@@ -735,9 +681,24 @@ fn extract_raw_quantity(
 ) -> Result<f64, UptoUsageError> {
     // Observer token counts take precedence for token dimensions.
     if let Some(usage) = inferred_usage
-        && let Some(quantity) = inferred_quantity_for_dim(usage, dim, props)
+        && let Some(quantity) = inferred_quantity_for_dim(usage, dim, props, priced)
     {
         return Ok(quantity as f64);
+    }
+    // Provider token usage goes through the shared parser whatever dialect
+    // the meter names, so cache buckets are split out of the prompt once.
+    if dim.unit == BillingUnit::Tokens && reads_provider_token_usage(dim) {
+        let json =
+            json.ok_or_else(|| UptoUsageError::MissingUsage("response body unavailable".into()))?;
+        return TokenCounts::from_provider_json(json)
+            .billable(dim.direction, priced)
+            .map(|tokens| tokens as f64)
+            .ok_or_else(|| {
+                UptoUsageError::MissingUsage(format!(
+                    "no token usage for {:?} tokens",
+                    dim.direction
+                ))
+            });
     }
     // A response-header meter is already explicit and does not require
     // buffering a JSON body. Endpoint presets only disambiguate inherited
@@ -764,12 +725,14 @@ fn extract_raw_quantity(
     if dim.unit == BillingUnit::QuotaUnits {
         let json =
             json.ok_or_else(|| UptoUsageError::MissingUsage("response body unavailable".into()))?;
-        let tokens = provider_token_quantity(json, dim.direction).ok_or_else(|| {
-            UptoUsageError::MissingUsage(format!(
-                "no token usage for {:?} quota units",
-                dim.direction
-            ))
-        })?;
+        let tokens = TokenCounts::from_provider_json(json)
+            .billable(dim.direction, priced)
+            .ok_or_else(|| {
+                UptoUsageError::MissingUsage(format!(
+                    "no token usage for {:?} quota units",
+                    dim.direction
+                ))
+            })?;
         let per_unit = quota_tokens_per_unit(dim, props).ok_or_else(|| {
             UptoUsageError::MissingUsage(format!(
                 "no tokens-per-quota-unit hint for {:?}",
@@ -777,19 +740,6 @@ fn extract_raw_quantity(
             ))
         })?;
         return Ok(ceil_div_u64(tokens, per_unit) as f64);
-    }
-
-    if dim.unit == BillingUnit::Tokens {
-        let json =
-            json.ok_or_else(|| UptoUsageError::MissingUsage("response body unavailable".into()))?;
-        return provider_token_quantity(json, dim.direction)
-            .map(|tokens| tokens as f64)
-            .ok_or_else(|| {
-                UptoUsageError::MissingUsage(format!(
-                    "no token usage for {:?} tokens",
-                    dim.direction
-                ))
-            });
     }
 
     if let Some(path) = preset_json_path(preset, dim) {
@@ -806,6 +756,24 @@ fn extract_raw_quantity(
         "no usage meter for {:?} {:?}",
         dim.direction, dim.unit
     )))
+}
+
+/// A prompt/output token dimension that reads the provider's own usage: no
+/// `meter`, or a JSON meter on one of the direction's provider usage paths.
+pub(crate) fn reads_provider_token_usage(dim: &MeterDimension) -> bool {
+    if dim.direction.provider_usage_paths().is_empty() {
+        return false;
+    }
+    match &dim.meter {
+        None => true,
+        Some(meter) => {
+            meter.source == UsageMeterSource::ResponseJson
+                && meter
+                    .path
+                    .as_deref()
+                    .is_some_and(|path| dim.direction.provider_usage_paths().contains(&path))
+        }
+    }
 }
 
 fn dimension_reads_response_body(dim: &MeterDimension, preset: Option<&str>) -> bool {
@@ -2080,6 +2048,143 @@ mod tests {
 
         assert_eq!(actual.usd, 0.025);
         assert_eq!(actual.base_units, 25_000);
+    }
+
+    /// Anthropic-style prices per 1M tokens: input $3, cache read $0.30,
+    /// 5m write $3.75, 1h write $6, output $15. Response: 10 uncached, 1000
+    /// read, 300 written (200 with a 1h TTL), 100 output.
+    const ANTHROPIC_CACHE_BODY: &[u8] = br#"{"usage":{"input_tokens":10,"cache_read_input_tokens":1000,"cache_creation_input_tokens":300,"cache_creation":{"ephemeral_5m_input_tokens":100,"ephemeral_1h_input_tokens":200},"output_tokens":100}}"#;
+
+    fn cache_priced_metering(directions: &[(MeterDirection, f64)]) -> Metering {
+        upto_metering(
+            directions
+                .iter()
+                .map(|(direction, price)| {
+                    usage_dim(*direction, BillingUnit::Tokens, 1_000_000, *price, None)
+                })
+                .collect(),
+            Some(pay_types::metering::UptoMetering {
+                max_usd: Some(1.0),
+                ..Default::default()
+            }),
+        )
+    }
+
+    fn settle_usd(metering: Metering, body: &[u8], inferred: Option<crate::InferenceUsage>) -> f64 {
+        let mut plan = settlement_plan(metering, 1.0);
+        plan.inferred_usage = inferred;
+        upto_actual_amount_from_response(&plan, 1_000_000, &HeaderMap::new(), Some(body))
+            .unwrap()
+            .usd
+    }
+
+    #[test]
+    fn upto_gemini_cache_preserves_tool_and_thinking_charges() {
+        let body = br#"{"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":750,"toolUsePromptTokenCount":25,"candidatesTokenCount":40,"thoughtsTokenCount":60,"totalTokenCount":1125}}"#;
+        for cache_price in [None, Some(0.15)] {
+            let mut directions = vec![(MeterDirection::Input, 3.0), (MeterDirection::Output, 15.0)];
+            if let Some(price) = cache_price {
+                directions.push((MeterDirection::CacheRead, price));
+            }
+            let metering = cache_priced_metering(&directions);
+            let expected =
+                (275.0 * 3.0 + 750.0 * cache_price.unwrap_or(3.0) + 100.0 * 15.0) / 1_000_000.0;
+            let buffered = settle_usd(metering.clone(), body, None);
+            assert!((buffered - expected).abs() < 1e-12);
+            let inferred = crate::InferenceUsage {
+                tokens_prompt: Some(1025),
+                tokens_cache_read: Some(750),
+                tokens_completion: Some(100),
+                ..Default::default()
+            };
+            assert_eq!(settle_usd(metering, b"", Some(inferred)), buffered);
+        }
+    }
+
+    #[test]
+    fn upto_bills_each_prompt_cache_bucket_at_its_own_rate() {
+        let metering = cache_priced_metering(&[
+            (MeterDirection::Input, 3.0),
+            (MeterDirection::CacheRead, 0.30),
+            (MeterDirection::CacheWrite, 3.75),
+            (MeterDirection::CacheWrite1h, 6.0),
+            (MeterDirection::Output, 15.0),
+        ]);
+        let expected =
+            (10.0 * 3.0 + 1000.0 * 0.30 + 100.0 * 3.75 + 200.0 * 6.0 + 100.0 * 15.0) / 1_000_000.0;
+        let usd = settle_usd(metering, ANTHROPIC_CACHE_BODY, None);
+        assert!((usd - expected).abs() < 1e-12, "{usd} != {expected}");
+    }
+
+    #[test]
+    fn upto_bills_unpriced_anthropic_cache_tokens_as_input() {
+        // Regression: Anthropic reports cache tokens beside `input_tokens`,
+        // so an input/output-only endpoint billed 10 prompt tokens, not 1310.
+        let metering =
+            cache_priced_metering(&[(MeterDirection::Input, 3.0), (MeterDirection::Output, 15.0)]);
+        let expected = (1310.0 * 3.0 + 100.0 * 15.0) / 1_000_000.0;
+        let usd = settle_usd(metering, ANTHROPIC_CACHE_BODY, None);
+        assert!((usd - expected).abs() < 1e-12, "{usd} != {expected}");
+    }
+
+    #[test]
+    fn upto_observer_counts_partition_prompt_cache_buckets() {
+        // The streamed path settles from the observer, not the body.
+        let metering = cache_priced_metering(&[
+            (MeterDirection::Input, 3.0),
+            (MeterDirection::CacheRead, 0.30),
+            (MeterDirection::Output, 15.0),
+        ]);
+        let inferred = crate::InferenceUsage {
+            tokens_prompt: Some(1310),
+            tokens_cache_read: Some(1000),
+            tokens_cache_write: Some(300),
+            tokens_completion: Some(100),
+            ..Default::default()
+        };
+        // Unpriced writes fold into input: 10 + 300.
+        let expected = (310.0 * 3.0 + 1000.0 * 0.30 + 100.0 * 15.0) / 1_000_000.0;
+        let usd = settle_usd(metering, b"", Some(inferred));
+        assert!((usd - expected).abs() < 1e-12, "{usd} != {expected}");
+    }
+
+    #[test]
+    fn upto_openai_cached_prompt_with_chat_meter_paths() {
+        // Inherited Chat Completions meters are provider usage paths, so a
+        // cache dimension beside them splits the cached share out of input.
+        let metering = upto_metering(
+            vec![
+                usage_dim(
+                    MeterDirection::Input,
+                    BillingUnit::Tokens,
+                    1_000_000,
+                    2.0,
+                    Some(response_json("/usage/prompt_tokens")),
+                ),
+                usage_dim(
+                    MeterDirection::CacheRead,
+                    BillingUnit::Tokens,
+                    1_000_000,
+                    0.5,
+                    None,
+                ),
+                usage_dim(
+                    MeterDirection::Output,
+                    BillingUnit::Tokens,
+                    1_000_000,
+                    8.0,
+                    Some(response_json("/usage/completion_tokens")),
+                ),
+            ],
+            Some(pay_types::metering::UptoMetering {
+                max_usd: Some(1.0),
+                ..Default::default()
+            }),
+        );
+        let body = br#"{"usage":{"prompt_tokens":2000,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":1536}}}"#;
+        let expected = (464.0 * 2.0 + 1536.0 * 0.5 + 10.0 * 8.0) / 1_000_000.0;
+        let usd = settle_usd(metering, body, None);
+        assert!((usd - expected).abs() < 1e-12, "{usd} != {expected}");
     }
 
     #[test]
