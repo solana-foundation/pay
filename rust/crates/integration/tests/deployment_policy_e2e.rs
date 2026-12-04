@@ -154,6 +154,11 @@ async fn open(harness: &Harness, host: &str, payer: &SigningKey, price: u64) -> 
     let (challenge, request) = SessionHandle::parse_challenge(header).expect("session challenge");
     assert_eq!(request.amount, price.to_string());
     assert_eq!(
+        request.minimum_deposit.as_deref(),
+        Some(DEPOSIT.to_string().as_str())
+    );
+    assert_eq!(request.method_details.fee_payer, Some(true));
+    assert_eq!(
         request.method_details.voucher_signer,
         Some(VoucherSigner::Operator)
     );
@@ -235,6 +240,7 @@ async fn topped_up(
     amount: u64,
     expected_spent: u64,
 ) {
+    let spent_before = harness.channel(&opened.id()).await.spent_amount;
     let rpc = pay_kit::mpp::solana_rpc_client::nonblocking::rpc_client::RpcClient::new(
         harness.endpoints.rpc.clone(),
     );
@@ -272,8 +278,20 @@ async fn topped_up(
     let response = harness.request(host, Some(&header)).await;
     let status = response.status();
     let body = response.text().await.unwrap();
-    assert_eq!(status, StatusCode::OK, "top-up response: {body}");
-    assert_eq!(body, BODY);
+    assert_eq!(
+        status,
+        StatusCode::PAYMENT_REQUIRED,
+        "top-up response: {body}"
+    );
+    let confirmation: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(confirmation["error"], "session_use_required");
+    assert_eq!(confirmation["channelId"], opened.id());
+    // The deposit increases without serving or billing the business request.
+    assert_eq!(
+        harness.channel(&opened.id()).await.spent_amount,
+        spent_before
+    );
+    delivered(harness, host, opened, expected_spent).await;
     let stored = harness.channel(&opened.id()).await;
     assert_eq!(stored.deposit, DEPOSIT + amount);
     assert_eq!(stored.spent_amount, expected_spent);
@@ -328,6 +346,8 @@ async fn deployment_policy_http_funding_isolation_failure_and_reconnect() {
         token_program: Some(Pubkey::from_str(TOKEN_PROGRAM).unwrap()),
         voucher_signer: VoucherSigner::Operator,
         fee_payer_signer: Some(operator.clone()),
+        // Sponsored opens must fund the minimum advertised by the challenge.
+        minimum_deposit: Some(DEPOSIT),
         idle_timeout_seconds: 2,
         operator_signing_key: Some(operator_key),
         suggested_deposit: Some(DEPOSIT),

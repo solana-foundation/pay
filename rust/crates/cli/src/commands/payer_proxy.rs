@@ -522,6 +522,43 @@ async fn proxy(State(state): State<Arc<PayerState>>, req: Request) -> Response {
         let result =
             send_upstream(&state, &method, &url, &headers, body.clone(), Some(&signed)).await;
         return match result {
+            Ok(mut response) if response.status() == StatusCode::PAYMENT_REQUIRED => {
+                if !confirmed_topup_requires_use(&mut response, &advisory.channel_id).await {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        "payer proxy: top-up outcome uncertain; original request was not retried",
+                    )
+                        .into_response();
+                }
+                // Funding alone never authorizes business work. The gateway has
+                // confirmed funding and rejected forwarding; send the use proof once.
+                *state.topup_pending.lock().await = None;
+                match send_upstream(
+                    &state,
+                    &method,
+                    &url,
+                    &headers,
+                    body.clone(),
+                    cached_payment.as_ref(),
+                )
+                .await
+                {
+                    Ok(response) => {
+                        deliver(
+                            response,
+                            translated,
+                            session_authorization.take(),
+                            inference_capture,
+                        )
+                        .await
+                    }
+                    Err(_) => (
+                        StatusCode::BAD_GATEWAY,
+                        "payer proxy: funded session request failed; request was not retried",
+                    )
+                        .into_response(),
+                }
+            }
             Ok(response) if response.status().is_success() => {
                 *state.topup_pending.lock().await = None;
                 deliver(
@@ -973,6 +1010,33 @@ fn apply_batch_settlement(
         charged_cumulative_amount: Some(channel.charged_cumulative_amount().to_string()),
         ..pay_pdb::types::PaymentDetails::default()
     });
+}
+
+/// A funding-only response is small; bound both bytes and chunk iterations.
+async fn confirmed_topup_requires_use(response: &mut reqwest::Response, channel_id: &str) -> bool {
+    const CONFIRMATION_BYTES_MAX: usize = 4096;
+    let mut body = Vec::new();
+    for _ in 0..=CONFIRMATION_BYTES_MAX {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if chunk.len() > CONFIRMATION_BYTES_MAX - body.len() {
+                    return false;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => {
+                let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                    return false;
+                };
+                return value.get("error").and_then(serde_json::Value::as_str)
+                    == Some("session_use_required")
+                    && value.get("channelId").and_then(serde_json::Value::as_str)
+                        == Some(channel_id);
+            }
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 #[derive(serde::Deserialize)]
@@ -3137,6 +3201,9 @@ mod tests {
     #[derive(Clone, Copy)]
     enum TopUpTestReply {
         Success,
+        UseRequired,
+        WrongChannel,
+        Oversized,
         UncertainStatus,
         Disconnected,
     }
@@ -3200,6 +3267,13 @@ mod tests {
                         if matches!(topup_reply, TopUpTestReply::UncertainStatus) =>
                     {
                         (StatusCode::INTERNAL_SERVER_ERROR, "unknown after send").into_response()
+                    }
+                    SessionAction::TopUp(_) if matches!(topup_reply, TopUpTestReply::UseRequired | TopUpTestReply::WrongChannel) => {
+                        let channel = if matches!(topup_reply, TopUpTestReply::WrongChannel) { "wrong".to_string() } else { topup_test_channel() };
+                        (StatusCode::PAYMENT_REQUIRED, serde_json::json!({"error":"session_use_required", "channelId": channel}).to_string()).into_response()
+                    }
+                    SessionAction::TopUp(_) if matches!(topup_reply, TopUpTestReply::Oversized) => {
+                        (StatusCode::PAYMENT_REQUIRED, "x".repeat(4097)).into_response()
                     }
                     SessionAction::TopUp(_) => (StatusCode::OK, "topped up").into_response(),
                     _ => panic!("unexpected payment action"),
@@ -3311,6 +3385,39 @@ mod tests {
                 .unwrap(),
             pay_kit::mpp::SessionAction::TopUp(_)
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn confirmed_topup_sends_use_once_and_rejects_invalid_acknowledgments() {
+        for reply in [
+            TopUpTestReply::UseRequired,
+            TopUpTestReply::WrongChannel,
+            TopUpTestReply::Oversized,
+        ] {
+            let (status, seen, _) = topup_case(
+                serde_json::json!({
+                    "error":"session_cap_exhausted", "channelId":topup_test_channel(),
+                    "requiredCapacity":"250000", "availableCapacity":"38"
+                }),
+                Some(250000),
+                reply,
+            )
+            .await;
+            if matches!(reply, TopUpTestReply::UseRequired) {
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(seen.len(), 6);
+                assert_eq!(seen[2].0, seen[4].0);
+                assert_eq!(seen[2].1, seen[4].1);
+                assert_eq!(seen[5].1, "third");
+            } else {
+                assert_eq!(status, StatusCode::BAD_GATEWAY);
+                assert_eq!(
+                    seen.len(),
+                    4,
+                    "invalid funding confirmation must not replay work"
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
