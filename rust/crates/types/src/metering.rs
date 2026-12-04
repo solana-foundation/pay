@@ -1628,10 +1628,73 @@ pub enum HttpMethod {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MeterDirection {
+    /// Prompt tokens. Absorbs any cache bucket the dimension list does not
+    /// price on its own, so every prompt token is billed exactly once.
     Input,
     Output,
     Usage,
     Storage,
+    /// Prompt tokens served from the provider's prompt cache.
+    CacheRead,
+    /// Prompt tokens written to the prompt cache. Absorbs `cache_write_1h`
+    /// when that is not priced on its own.
+    CacheWrite,
+    /// Prompt tokens written to the prompt cache with a one-hour TTL.
+    #[serde(rename = "cache_write_1h")]
+    CacheWrite1h,
+}
+
+impl MeterDirection {
+    /// A slice of the prompt that providers report beside or inside the
+    /// prompt total.
+    pub fn is_prompt_cache(self) -> bool {
+        matches!(
+            self,
+            Self::CacheRead | Self::CacheWrite | Self::CacheWrite1h
+        )
+    }
+
+    /// Response JSON pointers that name the provider's own token usage for
+    /// this direction. A `meter` on one of these is read through the shared
+    /// provider usage parser rather than as a raw pointer, so cache buckets
+    /// are partitioned out of the prompt total consistently.
+    pub fn provider_usage_paths(self) -> &'static [&'static str] {
+        match self {
+            Self::Input => &[
+                "/usage/prompt_tokens",
+                "/usage/input_tokens",
+                "/response/usage/input_tokens",
+                "/message/usage/input_tokens",
+                "/usageMetadata/promptTokenCount",
+            ],
+            Self::Output => &[
+                "/usage/completion_tokens",
+                "/usage/output_tokens",
+                "/response/usage/output_tokens",
+                "/message/usage/output_tokens",
+                "/usageMetadata/candidatesTokenCount",
+            ],
+            Self::CacheRead => &[
+                "/usage/prompt_tokens_details/cached_tokens",
+                "/usage/input_tokens_details/cached_tokens",
+                "/response/usage/input_tokens_details/cached_tokens",
+                "/usage/cache_read_input_tokens",
+                "/message/usage/cache_read_input_tokens",
+                "/usage/prompt_cache_hit_tokens",
+                "/usageMetadata/cachedContentTokenCount",
+            ],
+            Self::CacheWrite => &[
+                "/usage/cache_creation_input_tokens",
+                "/message/usage/cache_creation_input_tokens",
+                "/usage/prompt_tokens_details/cache_write_tokens",
+            ],
+            Self::CacheWrite1h => &[
+                "/usage/cache_creation/ephemeral_1h_input_tokens",
+                "/message/usage/cache_creation/ephemeral_1h_input_tokens",
+            ],
+            Self::Usage | Self::Storage => &[],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -1775,6 +1838,7 @@ pub fn validate_api_spec(spec: &ApiSpec) -> Vec<String> {
         validate_price_precision(metering, path, &mut errs);
         validate_upto_ceiling(metering, path, &mut errs);
         validate_fixed_scheme_dimensions(metering, path, &mut errs);
+        validate_prompt_cache_dimensions(metering, path, &mut errs);
     }
 
     // Channel distribution splits from a top-level `session:` block.
@@ -2152,6 +2216,67 @@ fn is_valid_http_header_name(name: &str) -> bool {
                     | b'a'..=b'z'
             )
         })
+}
+
+/// Cache dimensions are slices of the prompt total, so they only bill
+/// correctly beside an input token dimension and when every token dimension
+/// reads the provider's own usage: a custom pointer could count a cached
+/// token in two dimensions, or in none.
+fn validate_prompt_cache_dimensions(metering: &Metering, path: &str, errs: &mut Vec<String>) {
+    let mut sets = vec![(String::new(), metering.dimensions.as_slice())];
+    sets.extend(metering.variants.iter().map(|variant| {
+        (
+            format!(" variant `{}={}`", variant.param, variant.value),
+            variant.dimensions.as_slice(),
+        )
+    }));
+    for (label, dimensions) in sets {
+        if !dimensions.iter().any(|dim| dim.direction.is_prompt_cache()) {
+            continue;
+        }
+        let mut seen = Vec::new();
+        for dim in dimensions {
+            let token_direction = dim.direction.is_prompt_cache()
+                || matches!(
+                    dim.direction,
+                    MeterDirection::Input | MeterDirection::Output
+                );
+            if !token_direction {
+                continue;
+            }
+            if dim.unit != BillingUnit::Tokens {
+                errs.push(format!(
+                    "endpoint `{path}`{label}: {:?} must be priced in tokens when prompt cache dimensions are set",
+                    dim.direction
+                ));
+            }
+            if let Some(meter) = &dim.meter {
+                let provider_usage = meter.source == UsageMeterSource::ResponseJson
+                    && meter
+                        .path
+                        .as_deref()
+                        .is_some_and(|p| dim.direction.provider_usage_paths().contains(&p));
+                if !provider_usage {
+                    errs.push(format!(
+                        "endpoint `{path}`{label}: {:?} uses a custom meter; prompt cache dimensions require provider token usage (omit `meter` or use a provider usage path)",
+                        dim.direction
+                    ));
+                }
+            }
+            if seen.contains(&dim.direction) {
+                errs.push(format!(
+                    "endpoint `{path}`{label}: duplicate {:?} token dimension",
+                    dim.direction
+                ));
+            }
+            seen.push(dim.direction);
+        }
+        if !seen.contains(&MeterDirection::Input) {
+            errs.push(format!(
+                "endpoint `{path}`{label}: prompt cache dimensions require an input token dimension"
+            ));
+        }
+    }
 }
 
 /// Splits require explicit pricing dimensions — `sku_tiers` alone resolves
@@ -4416,6 +4541,74 @@ endpoints:
         );
         let explicit: ApiSpec = serde_yml::from_str(&yaml("      upto: {max_usd: 2.0}")).unwrap();
         assert!(validate_api_spec(&explicit).is_empty());
+    }
+
+    #[test]
+    fn validate_prompt_cache_dimensions() {
+        let yaml = |dimensions: &str| {
+            format!(
+                r#"
+name: t
+subdomain: t
+title: T
+description: T
+category: ai_ml
+version: v1
+routing: {{type: respond}}
+endpoints:
+  - method: POST
+    path: v1/messages
+    metering:
+      schemes: [x402-upto]
+      upto: {{max_usd: 1.0}}
+      dimensions:
+{dimensions}
+"#
+            )
+        };
+        let errors = |dimensions: &str| {
+            let spec: ApiSpec = serde_yml::from_str(&yaml(dimensions)).unwrap();
+            validate_api_spec(&spec)
+        };
+        let valid = errors(
+            r#"        - {direction: input, unit: tokens, scale: 1000000, tiers: [{price_usd: 3.0}],
+           meter: {source: response_json, path: /usage/input_tokens}}
+        - {direction: cache_read, unit: tokens, scale: 1000000, tiers: [{price_usd: 0.3}]}
+        - {direction: cache_write, unit: tokens, scale: 1000000, tiers: [{price_usd: 3.75}]}
+        - {direction: cache_write_1h, unit: tokens, scale: 1000000, tiers: [{price_usd: 6.0}]}
+        - {direction: output, unit: tokens, scale: 1000000, tiers: [{price_usd: 15.0}]}"#,
+        );
+        assert!(valid.is_empty(), "{valid:?}");
+
+        let no_input = errors(
+            "        - {direction: cache_read, unit: tokens, scale: 1000000, tiers: [{price_usd: 0.3}]}",
+        );
+        assert!(
+            no_input
+                .iter()
+                .any(|e| e.contains("require an input token dimension")),
+            "{no_input:?}"
+        );
+
+        let custom_meter = errors(
+            r#"        - {direction: input, unit: tokens, scale: 1000000, tiers: [{price_usd: 3.0}],
+           meter: {source: response_json, path: /usage/billable_prompt}}
+        - {direction: cache_read, unit: tokens, scale: 1000000, tiers: [{price_usd: 0.3}]}"#,
+        );
+        assert!(
+            custom_meter.iter().any(|e| e.contains("custom meter")),
+            "{custom_meter:?}"
+        );
+
+        let duplicate = errors(
+            r#"        - {direction: input, unit: tokens, scale: 1000000, tiers: [{price_usd: 3.0}]}
+        - {direction: cache_read, unit: tokens, scale: 1000000, tiers: [{price_usd: 0.3}]}
+        - {direction: cache_read, unit: tokens, scale: 1000000, tiers: [{price_usd: 0.3}]}"#,
+        );
+        assert!(
+            duplicate.iter().any(|e| e.contains("duplicate CacheRead")),
+            "{duplicate:?}"
+        );
     }
 
     #[test]

@@ -391,46 +391,42 @@ impl SellInference {
 /// request never undercharges.
 fn fallback_rate(rates: &PricingConfig) -> TokenRate {
     rates.default.unwrap_or_else(|| {
-        rates.per_model.values().fold(
-            TokenRate {
-                input_per_1m: 0.0,
-                output_per_1m: 0.0,
-            },
-            |acc, rate| TokenRate {
-                input_per_1m: acc.input_per_1m.max(rate.input_per_1m),
-                output_per_1m: acc.output_per_1m.max(rate.output_per_1m),
-            },
-        )
+        rates
+            .per_model
+            .values()
+            .fold(TokenRate::new(0.0, 0.0), |acc, rate| acc.dearest(*rate))
     })
 }
 
+/// Token dimensions for `rate`. Input/output carry Chat Completions meters;
+/// cache buckets read the provider's own usage.
 fn token_dimensions(rate: &TokenRate) -> Vec<MeterDimension> {
-    let dimension = |direction, path: &str, price_usd| MeterDimension {
-        direction,
-        unit: BillingUnit::Tokens,
-        scale: TOKENS_PER_SCALE,
-        period: None,
-        tiers: vec![PriceTier {
-            up_to: None,
-            price_usd,
-            condition: None,
-            notes: None,
-            splits: vec![],
-        }],
-        meter: Some(UsageMeter {
-            source: UsageMeterSource::ResponseJson,
-            path: Some(path.to_string()),
-            header: None,
-        }),
-    };
-    vec![
-        dimension(MeterDirection::Input, PROMPT_TOKENS_PATH, rate.input_per_1m),
-        dimension(
-            MeterDirection::Output,
-            COMPLETION_TOKENS_PATH,
-            rate.output_per_1m,
-        ),
-    ]
+    rate.priced_directions()
+        .into_iter()
+        .map(|(direction, price_usd)| MeterDimension {
+            direction,
+            unit: BillingUnit::Tokens,
+            scale: TOKENS_PER_SCALE,
+            period: None,
+            tiers: vec![PriceTier {
+                up_to: None,
+                price_usd,
+                condition: None,
+                notes: None,
+                splits: vec![],
+            }],
+            meter: match direction {
+                MeterDirection::Input => Some(PROMPT_TOKENS_PATH),
+                MeterDirection::Output => Some(COMPLETION_TOKENS_PATH),
+                _ => None,
+            }
+            .map(|path| UsageMeter {
+                source: UsageMeterSource::ResponseJson,
+                path: Some(path.to_string()),
+                header: None,
+            }),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -456,10 +452,7 @@ mod tests {
     }
 
     fn rate(input: f64, output: f64) -> TokenRate {
-        TokenRate {
-            input_per_1m: input,
-            output_per_1m: output,
-        }
+        TokenRate::new(input, output)
     }
 
     fn per_token(default: Option<TokenRate>, models: &[(&str, TokenRate)]) -> SellPricing {
@@ -971,10 +964,7 @@ mod gate_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_token_price_challenges_with_session_and_upto_only() {
         let rates = PricingConfig {
-            default: Some(TokenRate {
-                input_per_1m: 0.10,
-                output_per_1m: 0.30,
-            }),
+            default: Some(TokenRate::new(0.10, 0.30)),
             per_model: Default::default(),
         };
         let (mpp, x402) = challenge(&sale(SellPricing::PerToken {

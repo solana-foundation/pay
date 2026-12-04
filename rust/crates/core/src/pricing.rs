@@ -12,16 +12,21 @@
 //!   default: { in: 0.10, out: 0.30 }
 //!   models:
 //!     "gemma4": { in: 0.15, out: 0.60 }
-//!     "qwen3:8b": { in: 0.50, out: 1.50 }
+//!     "qwen3:8b": { in: 0.50, out: 1.50, cache_read: 0.05, cache_write: 0.60 }
 //!   ```
 //! - an inline shorthand ([`PricingConfig::from_inline`]):
-//!   `gemma4=0.15/0.60,qwen3:8b=0.5/1.5,*=0.1/0.3`
+//!   `gemma4=0.15/0.60,qwen3:8b=0.5/1.5/0.05/0.6,*=0.1/0.3`
 //!
-//! Prices are USD per 1M tokens in both forms.
+//! Prices are USD per 1M tokens in both forms. Prompt tokens served from or
+//! written to the provider's cache bill at the input rate unless
+//! `cache_read` / `cache_write` price them.
 
 use std::collections::BTreeMap;
 
+use pay_types::metering::MeterDirection;
 use serde::Deserialize;
+
+use crate::token_usage::{PricedCacheBuckets, TokenCounts};
 
 /// USD-per-1M-token rate for one model (or the default).
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -32,6 +37,77 @@ pub struct TokenRate {
     /// USD per 1M output (completion) tokens.
     #[serde(rename = "out")]
     pub output_per_1m: f64,
+    /// USD per 1M prompt tokens served from the cache. Unset bills them as
+    /// input.
+    #[serde(default, rename = "cache_read")]
+    pub cache_read_per_1m: Option<f64>,
+    /// USD per 1M prompt tokens written to the cache. Unset bills them as
+    /// input.
+    #[serde(default, rename = "cache_write")]
+    pub cache_write_per_1m: Option<f64>,
+}
+
+impl TokenRate {
+    pub fn new(input_per_1m: f64, output_per_1m: f64) -> Self {
+        Self {
+            input_per_1m,
+            output_per_1m,
+            cache_read_per_1m: None,
+            cache_write_per_1m: None,
+        }
+    }
+
+    /// The dimensions this rate prices, with their USD-per-1M price.
+    pub fn priced_directions(&self) -> Vec<(MeterDirection, f64)> {
+        let mut directions = vec![(MeterDirection::Input, self.input_per_1m)];
+        if let Some(price) = self.cache_read_per_1m {
+            directions.push((MeterDirection::CacheRead, price));
+        }
+        if let Some(price) = self.cache_write_per_1m {
+            directions.push((MeterDirection::CacheWrite, price));
+        }
+        directions.push((MeterDirection::Output, self.output_per_1m));
+        directions
+    }
+
+    /// USD for `usage` at this rate. Unreported counts bill nothing.
+    pub fn usd(&self, usage: &TokenCounts) -> f64 {
+        let directions = self.priced_directions();
+        let priced =
+            PricedCacheBuckets::from_directions(directions.iter().map(|(direction, _)| *direction));
+        directions
+            .into_iter()
+            .map(|(direction, price)| {
+                usage.billable(direction, priced).unwrap_or(0) as f64 / 1e6 * price
+            })
+            .sum()
+    }
+
+    /// Per-direction maximum of two rates, for a request whose model has no
+    /// rate of its own: it never undercharges either. A cache bucket one
+    /// rate leaves unpriced counts at that rate's input price.
+    pub fn dearest(self, other: Self) -> Self {
+        let cache = |own: Option<f64>, own_input: f64, theirs: Option<f64>, their_input: f64| {
+            (own.is_some() || theirs.is_some())
+                .then(|| own.unwrap_or(own_input).max(theirs.unwrap_or(their_input)))
+        };
+        Self {
+            input_per_1m: self.input_per_1m.max(other.input_per_1m),
+            output_per_1m: self.output_per_1m.max(other.output_per_1m),
+            cache_read_per_1m: cache(
+                self.cache_read_per_1m,
+                self.input_per_1m,
+                other.cache_read_per_1m,
+                other.input_per_1m,
+            ),
+            cache_write_per_1m: cache(
+                self.cache_write_per_1m,
+                self.input_per_1m,
+                other.cache_write_per_1m,
+                other.input_per_1m,
+            ),
+        }
+    }
 }
 
 /// Per-model token pricing, with an optional catch-all `default`.
@@ -65,11 +141,11 @@ impl PricingConfig {
         Ok(config)
     }
 
-    /// Parse the inline shorthand: comma-separated `model=in/out` items.
-    /// `*=in/out` or a bare `in/out` sets the `default`. Prices are USD per
-    /// 1M tokens.
+    /// Parse the inline shorthand: comma-separated
+    /// `model=in/out[/cache_read[/cache_write]]` items. `*=...` or a bare
+    /// rate sets the `default`. Prices are USD per 1M tokens.
     ///
-    /// e.g. `gemma4=0.15/0.60,qwen3:8b=0.5/1.5,*=0.1/0.3`.
+    /// e.g. `gemma4=0.15/0.60,qwen3:8b=0.5/1.5/0.05/0.6,*=0.1/0.3`.
     pub fn from_inline(spec: &str) -> crate::Result<Self> {
         let mut config = PricingConfig::default();
         for raw in spec.split(',') {
@@ -148,6 +224,19 @@ impl PricingConfig {
                     ));
                 }
             }
+            for (dir, v) in [
+                ("cache_read", rate.cache_read_per_1m),
+                ("cache_write", rate.cache_write_per_1m),
+            ] {
+                if let Some(v) = v
+                    && (!v.is_finite() || v < 0.0)
+                {
+                    errs.push(format!(
+                        "pricing: {label} {dir} rate must be a non-negative USD-per-1M-tokens \
+                         amount, got {v}"
+                    ));
+                }
+            }
         };
 
         if let Some(rate) = &self.default {
@@ -171,25 +260,36 @@ impl PricingConfig {
     }
 }
 
-/// Parse an `in/out` rate pair. `item` is the full offending token, quoted
-/// back to the operator on error.
+/// Parse an `in/out[/cache_read[/cache_write]]` rate. `item` is the full
+/// offending token, quoted back to the operator on error.
 fn parse_rate(rate: &str, item: &str) -> crate::Result<TokenRate> {
-    let (input, output) = rate.split_once('/').ok_or_else(|| {
-        crate::Error::Config(format!(
-            "--price: expected `in/out` rate in `{item}` (e.g. 0.15/0.60)"
-        ))
-    })?;
-    let input_per_1m = input
-        .trim()
-        .parse::<f64>()
-        .map_err(|_| crate::Error::Config(format!("--price: invalid input rate in `{item}`")))?;
-    let output_per_1m = output
-        .trim()
-        .parse::<f64>()
-        .map_err(|_| crate::Error::Config(format!("--price: invalid output rate in `{item}`")))?;
+    // Four rates are supported; the fifth component detects excess input.
+    const RATE_COMPONENTS_MAX: usize = 5;
+    let parts: Vec<&str> = rate
+        .split('/')
+        .take(RATE_COMPONENTS_MAX)
+        .map(str::trim)
+        .collect();
+    if !(2..=4).contains(&parts.len()) {
+        return Err(crate::Error::Config(format!(
+            "--price: expected `in/out[/cache_read[/cache_write]]` rate in `{item}` \
+             (e.g. 0.15/0.60)"
+        )));
+    }
+    let parse = |index: usize, name: &str| {
+        parts[index]
+            .parse::<f64>()
+            .map_err(|_| crate::Error::Config(format!("--price: invalid {name} rate in `{item}`")))
+    };
     Ok(TokenRate {
-        input_per_1m,
-        output_per_1m,
+        input_per_1m: parse(0, "input")?,
+        output_per_1m: parse(1, "output")?,
+        cache_read_per_1m: (parts.len() > 2)
+            .then(|| parse(2, "cache read"))
+            .transpose()?,
+        cache_write_per_1m: (parts.len() > 3)
+            .then(|| parse(3, "cache write"))
+            .transpose()?,
     })
 }
 
@@ -198,10 +298,71 @@ mod tests {
     use super::*;
 
     fn rate(input: f64, output: f64) -> TokenRate {
-        TokenRate {
-            input_per_1m: input,
-            output_per_1m: output,
+        TokenRate::new(input, output)
+    }
+
+    #[test]
+    fn parses_cache_rates_inline_and_in_yaml() {
+        let config = PricingConfig::from_inline("claude=3/15/0.3/3.75,gpt=2/8/0.5").unwrap();
+        assert_eq!(config.per_model["claude"].cache_read_per_1m, Some(0.3));
+        assert_eq!(config.per_model["claude"].cache_write_per_1m, Some(3.75));
+        assert_eq!(config.per_model["gpt"].cache_read_per_1m, Some(0.5));
+        assert_eq!(config.per_model["gpt"].cache_write_per_1m, None);
+        assert!(PricingConfig::from_inline("x=1/2/3/4/5").is_err());
+
+        let yaml: TokenRate =
+            serde_yml::from_str("{ in: 3, out: 15, cache_read: 0.3, cache_write: 3.75 }").unwrap();
+        assert_eq!(yaml, config.per_model["claude"]);
+    }
+
+    #[test]
+    fn rejects_invalid_cache_prices_but_accepts_free_cache() {
+        for spec in [
+            "x=1/2/-1",
+            "x=1/2/NaN",
+            "x=1/2/inf",
+            "x=1/2/0/-1",
+            "x=1/2/0/NaN",
+            "x=1/2/0/inf",
+        ] {
+            assert!(PricingConfig::from_inline(spec).is_err(), "{spec}");
         }
+        let free = PricingConfig::from_inline("x=1/2/0/0").unwrap();
+        assert_eq!(free.per_model["x"].cache_read_per_1m, Some(0.0));
+        assert_eq!(free.per_model["x"].cache_write_per_1m, Some(0.0));
+    }
+
+    #[test]
+    fn usd_bills_cache_tokens_at_input_unless_priced() {
+        let usage = TokenCounts {
+            prompt: Some(1_310),
+            cache_read: Some(1_000),
+            cache_write: Some(300),
+            cache_write_1h: None,
+            output: Some(100),
+        };
+        let plain = rate(3.0, 15.0);
+        assert!((plain.usd(&usage) - (1_310.0 * 3.0 + 100.0 * 15.0) / 1e6).abs() < 1e-12);
+        let cached = TokenRate {
+            cache_read_per_1m: Some(0.3),
+            cache_write_per_1m: Some(3.75),
+            ..plain
+        };
+        let expected = (10.0 * 3.0 + 1_000.0 * 0.3 + 300.0 * 3.75 + 100.0 * 15.0) / 1e6;
+        assert!((cached.usd(&usage) - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn dearest_counts_an_unpriced_cache_bucket_at_its_input_rate() {
+        let cheap_cache = TokenRate {
+            cache_read_per_1m: Some(0.1),
+            ..rate(1.0, 2.0)
+        };
+        let dearest = cheap_cache.dearest(rate(3.0, 1.0));
+        assert_eq!(dearest.input_per_1m, 3.0);
+        assert_eq!(dearest.output_per_1m, 2.0);
+        assert_eq!(dearest.cache_read_per_1m, Some(3.0));
+        assert_eq!(dearest.cache_write_per_1m, None);
     }
 
     #[test]
