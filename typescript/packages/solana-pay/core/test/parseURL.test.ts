@@ -83,10 +83,63 @@ describe('parseURL', () => {
             expect(() => parseURL(url)).toThrow('amount invalid');
         });
 
+        it.each([['%2B1'], ['+1'], ['1e21'], ['.5'], ['1.'], ['0x10']])(
+            'throws an error on non-spec amount: %p',
+            amount => {
+                const url = `solana:mvines9iiHiQTysrwkJjGf2gb9Ex9jXJX8ns3qwf2kN?amount=${amount}`;
+
+                expect(() => parseURL(url)).toThrow('amount invalid');
+            },
+        );
+
+        it('throws an error on an amount a number cannot represent exactly', () => {
+            const url = 'solana:mvines9iiHiQTysrwkJjGf2gb9Ex9jXJX8ns3qwf2kN?amount=123456789.123456789';
+
+            expect(() => parseURL(url)).toThrow('amount invalid');
+        });
+
+        it.each([
+            ['123456.123456789', 123456.123456789],
+            ['9007199254740991', Number.MAX_SAFE_INTEGER],
+        ])('parses an amount a number represents exactly: %p', (param, expected) => {
+            const url = `solana:mvines9iiHiQTysrwkJjGf2gb9Ex9jXJX8ns3qwf2kN?amount=${param}`;
+
+            expect((parseURL(url) as TransferRequestURL).amount).toBe(expected);
+        });
+
+        it('throws an error on a SOL amount with more than 9 decimal places', () => {
+            const url = 'solana:mvines9iiHiQTysrwkJjGf2gb9Ex9jXJX8ns3qwf2kN?amount=1.0000000001';
+
+            expect(() => parseURL(url)).toThrow('amount invalid');
+            expect(() => parseURL('solana:mvines9iiHiQTysrwkJjGf2gb9Ex9jXJX8ns3qwf2kN?amount=1.0000000000')).toThrow(
+                'amount invalid',
+            );
+            expect(
+                (
+                    parseURL(
+                        'solana:mvines9iiHiQTysrwkJjGf2gb9Ex9jXJX8ns3qwf2kN?amount=1.000000001',
+                    ) as TransferRequestURL
+                ).amount,
+            ).toBe(1.000000001);
+        });
+
+        it('parses a token amount with more than 9 decimal places', () => {
+            const url =
+                'solana:mvines9iiHiQTysrwkJjGf2gb9Ex9jXJX8ns3qwf2kN?amount=1.0000000001&spl-token=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+
+            expect((parseURL(url) as TransferRequestURL).amount).toBe(1.0000000001);
+        });
+
         it('throws an error on invalid token', () => {
             const url = 'solana:mvines9iiHiQTysrwkJjGf2gb9Ex9jXJX8ns3qwf2kN?amount=1&spl-token=0xffff';
 
             expect(() => parseURL(url)).toThrow('token invalid');
+        });
+
+        it('reports an invalid amount before an invalid token', () => {
+            const url = 'solana:mvines9iiHiQTysrwkJjGf2gb9Ex9jXJX8ns3qwf2kN?amount=abc&spl-token=0xffff';
+
+            expect(() => parseURL(url)).toThrow('amount invalid');
         });
 
         it('throws an error on invalid reference', () => {

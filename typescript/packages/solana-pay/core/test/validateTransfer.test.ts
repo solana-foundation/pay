@@ -89,7 +89,7 @@ function makeSOLResponse(opts: { base64Tx?: string; preBalance?: bigint; postBal
 }
 
 /** Build a base64-encoded RPC response for SPL transfers. */
-function makeSPLResponse(opts: { base64Tx?: string; preAmount?: string; postAmount?: string }) {
+function makeSPLResponse(opts: { base64Tx?: string; preAmount?: string; postAmount?: string; decimals?: number }) {
     return {
         meta: {
             err: null,
@@ -99,13 +99,13 @@ function makeSPLResponse(opts: { base64Tx?: string; preAmount?: string; postAmou
             preTokenBalances: [
                 {
                     accountIndex: 2, // recipientATA
-                    uiTokenAmount: { amount: opts.preAmount ?? '0', decimals: 6 },
+                    uiTokenAmount: { amount: opts.preAmount ?? '0', decimals: opts.decimals ?? 6 },
                 },
             ],
             postTokenBalances: [
                 {
                     accountIndex: 2, // recipientATA
-                    uiTokenAmount: { amount: opts.postAmount ?? '1000000', decimals: 6 },
+                    uiTokenAmount: { amount: opts.postAmount ?? '1000000', decimals: opts.decimals ?? 6 },
                 },
             ],
         },
@@ -205,6 +205,34 @@ describe('validateTransfer', () => {
             const promise = validateTransfer(rpc, SIGNATURE, { recipient: ADDRESSES.recipient, amount: 1 });
             await expect(promise).rejects.toThrow(ValidateTransferError);
             await expect(promise).rejects.toThrow('{"InstructionError":[3,{"Custom":"6004"}]}');
+        });
+
+        it('should throw "amount decimals invalid" for an amount finer than 1 lamport', async () => {
+            const rpc = createMockRpc(makeSOLResponse({ postBalance: 0n }));
+            await expect(
+                validateTransfer(rpc, SIGNATURE, { recipient: ADDRESSES.recipient, amount: 0.0000000001 }),
+            ).rejects.toThrow('amount decimals invalid');
+        });
+
+        it('should validate a computed amount without float noise', async () => {
+            const response = makeSOLResponse({ postBalance: 300_000_000n });
+            const rpc = createMockRpc(response);
+            const result = await validateTransfer(rpc, SIGNATURE, { recipient: ADDRESSES.recipient, amount: 0.1 * 3 });
+            expect(result).toBe(response);
+        });
+
+        it('should require every lamport of an amount with more than 15 significant digits', async () => {
+            const amount = 1234567.123456781;
+            const short = createMockRpc(makeSOLResponse({ postBalance: 1_234_567_123_456_780n }));
+            await expect(
+                validateTransfer(short, SIGNATURE, { recipient: ADDRESSES.recipient, amount }),
+            ).rejects.toThrow('amount not transferred');
+
+            const response = makeSOLResponse({ postBalance: 1_234_567_123_456_781n });
+            const exact = createMockRpc(response);
+            await expect(validateTransfer(exact, SIGNATURE, { recipient: ADDRESSES.recipient, amount })).resolves.toBe(
+                response,
+            );
         });
 
         it('should throw "amount not transferred" when insufficient amount', async () => {
@@ -312,6 +340,52 @@ describe('validateTransfer', () => {
                     splToken: ADDRESSES.splToken,
                 }),
             ).rejects.toThrow('invalid transfer');
+        });
+
+        it('should throw "amount decimals invalid" for an amount finer than the mint', async () => {
+            const rpc = createMockRpc(makeSPLResponse({ postAmount: '1000000' }));
+            await expect(
+                validateTransfer(rpc, SIGNATURE, {
+                    recipient: ADDRESSES.recipient,
+                    amount: 1.0000001,
+                    splToken: ADDRESSES.splToken,
+                }),
+            ).rejects.toThrow('amount decimals invalid');
+        });
+
+        it('should validate an amount at the mint precision', async () => {
+            const response = makeSPLResponse({ postAmount: '1000001' });
+            const rpc = createMockRpc(response);
+            const result = await validateTransfer(rpc, SIGNATURE, {
+                recipient: ADDRESSES.recipient,
+                amount: 1.000001,
+                splToken: ADDRESSES.splToken,
+            });
+            expect(result).toBe(response);
+        });
+
+        it('should throw "amount decimals invalid" for a repeating decimal', async () => {
+            const rpc = createMockRpc(makeSPLResponse({ postAmount: '3333334' }));
+            await expect(
+                validateTransfer(rpc, SIGNATURE, {
+                    recipient: ADDRESSES.recipient,
+                    amount: 10 / 3,
+                    splToken: ADDRESSES.splToken,
+                }),
+            ).rejects.toThrow('amount decimals invalid');
+        });
+
+        it('should require every base unit of a large amount for a 0-decimal mint', async () => {
+            const fields = {
+                recipient: ADDRESSES.recipient,
+                amount: Number.MAX_SAFE_INTEGER,
+                splToken: ADDRESSES.splToken,
+            };
+            const short = createMockRpc(makeSPLResponse({ postAmount: '9007199254740990', decimals: 0 }));
+            await expect(validateTransfer(short, SIGNATURE, fields)).rejects.toThrow('amount not transferred');
+
+            const response = makeSPLResponse({ postAmount: '9007199254740991', decimals: 0 });
+            await expect(validateTransfer(createMockRpc(response), SIGNATURE, fields)).resolves.toBe(response);
         });
 
         it('should throw "amount not transferred" for insufficient SPL amount', async () => {

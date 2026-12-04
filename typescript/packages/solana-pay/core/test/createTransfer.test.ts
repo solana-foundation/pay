@@ -1,6 +1,6 @@
 import { AccountRole, type Address, address, type TransactionSigner } from '@solana/kit';
-import { SYSTEM_PROGRAM_ADDRESS } from '@solana-program/system';
-import { TOKEN_PROGRAM_ADDRESS } from '@solana-program/token';
+import { parseTransferSolInstruction, SYSTEM_PROGRAM_ADDRESS } from '@solana-program/system';
+import { getTransferCheckedInstruction, TOKEN_PROGRAM_ADDRESS } from '@solana-program/token';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { MEMO_PROGRAM_ADDRESS, TOKEN_2022_PROGRAM_ADDRESS } from '../src/constants.js';
@@ -299,6 +299,54 @@ describe('createTransfer', () => {
                 }),
             ).rejects.toThrow('insufficient funds');
         });
+
+        function setupSOLMocks() {
+            return createMockRpc(
+                new Map<string, any>([
+                    [ADDRESSES.sender, makeAccountInfo(SYSTEM_PROGRAM_ADDRESS, 1_000_000_000)],
+                    [ADDRESSES.recipient, makeAccountInfo(SYSTEM_PROGRAM_ADDRESS, 0)],
+                ]),
+            );
+        }
+
+        it('should transfer a computed amount without float noise', async () => {
+            const [ix] = await createTransfer(setupSOLMocks(), sender, {
+                recipient: ADDRESSES.recipient,
+                amount: 0.1 * 3,
+            });
+
+            expect(parseTransferSolInstruction(ix as any).data.amount).toBe(300_000_000n);
+        });
+
+        it('should transfer a difference without float noise', async () => {
+            const [ix] = await createTransfer(setupSOLMocks(), sender, {
+                recipient: ADDRESSES.recipient,
+                amount: 100.1 - 100,
+            });
+
+            expect(parseTransferSolInstruction(ix as any).data.amount).toBe(100_000_000n);
+        });
+
+        it('should transfer 1 lamport', async () => {
+            const [ix] = await createTransfer(setupSOLMocks(), sender, {
+                recipient: ADDRESSES.recipient,
+                amount: 0.000000001,
+            });
+
+            expect(parseTransferSolInstruction(ix as any).data.amount).toBe(1n);
+        });
+
+        it('should throw on an amount with more than 9 decimal places', async () => {
+            await expect(
+                createTransfer(setupSOLMocks(), sender, { recipient: ADDRESSES.recipient, amount: 1e-10 }),
+            ).rejects.toThrow('amount decimals invalid');
+        });
+
+        it.each([NaN, Infinity, -1])('should throw on invalid amount %p', async amount => {
+            await expect(
+                createTransfer(setupSOLMocks(), sender, { recipient: ADDRESSES.recipient, amount }),
+            ).rejects.toThrow(new CreateTransferError('amount invalid'));
+        });
     });
 
     describe('SPL Token transfers', () => {
@@ -457,6 +505,40 @@ describe('createTransfer', () => {
                     splToken: ADDRESSES.splToken,
                 }),
             ).rejects.toThrow('insufficient funds');
+        });
+
+        it('should transfer a computed amount without float noise', async () => {
+            const rpc = setupTokenMocks();
+
+            await createTransfer(rpc, sender, {
+                recipient: ADDRESSES.recipient,
+                amount: 0.1 * 3,
+                splToken: ADDRESSES.splToken,
+            });
+
+            expect(vi.mocked(getTransferCheckedInstruction).mock.calls[0][0].amount).toBe(300_000n);
+        });
+
+        it('should transfer a long sum without float noise', async () => {
+            const rpc = setupTokenMocks({ senderAmount: 40_000_000n });
+            let amount = 0;
+            for (let i = 0; i < 1000; i++) amount += 0.04;
+
+            await createTransfer(rpc, sender, { recipient: ADDRESSES.recipient, amount, splToken: ADDRESSES.splToken });
+
+            expect(vi.mocked(getTransferCheckedInstruction).mock.calls[0][0].amount).toBe(40_000_000n);
+        });
+
+        it('should throw on an amount with more decimal places than the mint', async () => {
+            const rpc = setupTokenMocks();
+
+            await expect(
+                createTransfer(rpc, sender, {
+                    recipient: ADDRESSES.recipient,
+                    amount: 1.0000001,
+                    splToken: ADDRESSES.splToken,
+                }),
+            ).rejects.toThrow('amount decimals invalid');
         });
     });
 });
