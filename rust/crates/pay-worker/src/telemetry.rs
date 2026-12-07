@@ -48,6 +48,12 @@ pub struct SettleSessionsMetrics {
     pub stablecoin_unsettled_base_units: u64,
     pub redis_chain_mismatches: usize,
     pub lease_contended: usize,
+    /// Unbound opens left pending this pass: still in flight, unprovable, or
+    /// showing on-chain funding. Expected state, never counted as failures.
+    pub pending_opens: usize,
+    /// Unbound opens retired this pass (planned, in a dry run) because their
+    /// transaction provably never landed.
+    pub opens_retired: usize,
     pub duration_seconds: f64,
     pub claims: usize,
     pub payouts: usize,
@@ -136,6 +142,8 @@ pub fn record_settle_sessions(metrics: &SettleSessionsMetrics) {
         gauge.pay_jobs_settle_sessions_redis_chain_mismatches =
             metrics.redis_chain_mismatches as u64,
         gauge.pay_jobs_settle_sessions_lease_contended = metrics.lease_contended as u64,
+        gauge.pay_jobs_settle_sessions_pending_opens = metrics.pending_opens as u64,
+        gauge.pay_jobs_settle_sessions_opens_retired = metrics.opens_retired as u64,
         outcome = metrics.outcome,
         metric_group = "pay_jobs_settle_sessions",
         "settle-sessions metrics",
