@@ -48,6 +48,8 @@ offers them only while `pay` is on your `PATH`.
 
 On a headless host, `pay setup --backend file` stores an unencrypted,
 owner-only keypair file; use it only if that host is a trusted wallet boundary.
+If the host has a secret store (Secret Service on Linux),
+`pay setup --backend openfort` keeps the wallet key off the host entirely.
 
 ## What to know before installing
 
