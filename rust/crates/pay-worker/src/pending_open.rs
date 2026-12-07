@@ -4,102 +4,62 @@
 //! (`pending_setup.opens_channel`) before it broadcasts the open, and gives
 //! that reservation no expiry: funding may land just before the process loses
 //! the response, so only reconciliation may end it. Bound sessions reach that
-//! reconciliation through pay-kit's `SessionServer::resume_pending_open`. The
-//! worker cannot rebuild a `SessionServer` for an unbound channel, because the
-//! record does not carry the gateway's session configuration, and resuming an
-//! open that is still valid would broadcast it. So the worker applies the
-//! retirement half of the kit's rules itself, never the broadcast half:
-//!
-//! 1. The stored intent is version 2 and recorded a positive finalized
-//!    observation of its blockhash (`finalized_valid_at`) and its signature.
-//! 2. A later finalized bank reports that blockhash invalid, so the
-//!    transaction can no longer land.
-//! 3. At that bank the channel account is absent and the signature is unseen
-//!    or finalized as failed.
-//!
-//! Anything short of that proof leaves the record untouched, and the caller
-//! skips it without attempting an idle close.
+//! reconciliation through pay-kit's `SessionServer::resume_pending_open`.
+//! Unbound records carry no session configuration to rebuild a server from,
+//! so the worker calls pay-kit's `retire_unfunded_open`, which applies the
+//! same retirement proof from the stored intent alone and never broadcasts.
+//! The proof lives only in pay-kit; this module decides what the worker does
+//! with each outcome and starts the retention of what it retires.
 
-use pay_kit::core::store::{ChannelState, ChannelStore, StoreError};
+use pay_kit::core::store::{ChannelState, ChannelStore};
 use pay_kit::core::tx_pipeline::TxPipeline;
-use pay_kit::mpp::server::session::{channel_binding, session_open_is_terminal};
-use serde::Deserialize;
-use solana_pubkey::Pubkey;
-use solana_signature::Signature;
+use pay_kit::mpp::server::session::{
+    OpenRetirement, channel_binding, retire_unfunded_open, session_open_is_terminal,
+};
 
 use crate::error::JobError;
 
 /// Durable open intent written by pay-kit's session server.
 pub const OPEN_INTENT_KEY: &str = "mppSessionOpenIntent";
 
-/// Tombstone pay-kit's `session_open_is_terminal` recognises. pay-kit keeps
-/// the constant private; `retired_open_is_terminal_to_pay_kit` below pins this
-/// copy to the kit's reading of it.
-const OPEN_TERMINAL_KEY: &str = "mppSessionOpenTerminal";
-
-/// The only intent version that records `finalized_valid_at` before
-/// broadcasting; pay-kit never retires older intents either.
-const FINALIZED_INTENT_VERSION: u32 = 2;
-
 /// What reconciliation decided for one pending open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingOpenOutcome {
-    /// Proven dead and tombstoned; Redis drops the row after retention.
+    /// Proven dead, tombstoned, and handed to the finalized retention.
     Retired,
-    /// Proven dead; a dry run leaves the row untouched.
-    WouldRetire,
+    /// A dry run never retires: pay-kit's proof ends in its own fenced write,
+    /// so it cannot be evaluated without mutating the record.
+    DryRunSkipped,
     /// The open blockhash is still valid on the finalized bank: the open may
     /// yet land.
-    InFlight,
-    /// The record cannot prove expiry (legacy intent, or no positive
-    /// finalized observation), exactly the cases pay-kit never retires.
+    StillLandable,
+    /// The record cannot prove the open dead (legacy intent, no finalized
+    /// observation, an existing account or an observed signature). Never
+    /// retired automatically.
     Unprovable,
-    /// The blockhash expired but the account exists or the signature was
-    /// observed: funding may have landed and needs a human, not a tombstone.
-    FundingObserved,
+    /// The record changed since the scan and no longer holds a pending open.
+    NoLongerPending,
 }
 
-/// Finalized-chain observations the retirement proof needs. `TxPipeline`
-/// answers them in production; tests supply a fake chain.
-pub trait OpenExpiryProbe {
-    /// `(valid, context_slot)` of `blockhash` on a finalized bank at or after
-    /// `min_context_slot`.
-    fn finalized_blockhash_validity(
+/// The pay-kit retirement call, behind a seam so worker tests can choose its
+/// outcome without a fake RPC node. `TxPipeline` is the production retirer.
+pub trait OpenRetirer {
+    fn retire_unfunded_open(
         &self,
-        blockhash: &str,
-        min_context_slot: u64,
-    ) -> impl Future<Output = Result<(bool, u64), JobError>> + Send;
-
-    /// Whether, at a finalized bank at or after `min_context_slot`, `channel`
-    /// is absent and `signature` is unseen or finalized as failed.
-    fn finalized_unfunded(
-        &self,
-        channel: Pubkey,
-        signature: Signature,
-        min_context_slot: u64,
-    ) -> impl Future<Output = Result<bool, JobError>> + Send;
+        store: &dyn ChannelStore,
+        channel_id: &str,
+    ) -> impl Future<Output = Result<OpenRetirement, JobError>> + Send;
 }
 
-impl OpenExpiryProbe for TxPipeline {
-    async fn finalized_blockhash_validity(
+impl OpenRetirer for TxPipeline {
+    async fn retire_unfunded_open(
         &self,
-        blockhash: &str,
-        min_context_slot: u64,
-    ) -> Result<(bool, u64), JobError> {
-        TxPipeline::finalized_blockhash_validity(self, blockhash, Some(min_context_slot))
+        store: &dyn ChannelStore,
+        channel_id: &str,
+    ) -> Result<OpenRetirement, JobError> {
+        retire_unfunded_open(store, self, channel_id)
             .await
-            .map_err(|error| JobError::Config(format!("open expiry reconciliation: {error}")))
-    }
-
-    async fn finalized_unfunded(
-        &self,
-        channel: Pubkey,
-        signature: Signature,
-        min_context_slot: u64,
-    ) -> Result<bool, JobError> {
-        TxPipeline::finalized_unfunded(self, channel, signature, min_context_slot)
-            .await
-            .map_err(|error| JobError::Config(format!("open funding reconciliation: {error}")))
+            .map_err(|error| JobError::Config(format!("retire pending open: {error}")))
     }
 }
 
@@ -114,15 +74,15 @@ pub fn is_pending_open(state: &ChannelState) -> bool {
 /// Decide, and outside a dry run apply, retirement of one unbound pending
 /// open. The caller must not attempt an idle close for any outcome: even a
 /// retired open has nothing on-chain to close.
-pub async fn reconcile_unbound_pending_open<P, S>(
-    probe: &P,
+pub async fn reconcile_unbound_pending_open<R, S>(
+    retirer: &R,
     store: &S,
     state: &ChannelState,
     dry_run: bool,
 ) -> Result<PendingOpenOutcome, JobError>
 where
-    P: OpenExpiryProbe,
-    S: ChannelStore + ?Sized,
+    R: OpenRetirer,
+    S: ChannelStore,
 {
     assert!(is_pending_open(state), "caller passes only pending opens");
     assert!(
@@ -133,29 +93,28 @@ where
         matches!(channel_binding(state), Ok(None)),
         "bound opens are recovered by pay-kit"
     );
-
-    let Some(proof) = RetirementCandidate::from_state(state)? else {
-        return Ok(PendingOpenOutcome::Unprovable);
-    };
-    let (valid, invalid_at) = probe
-        .finalized_blockhash_validity(&proof.recent_blockhash, proof.finalized_valid_at)
-        .await?;
-    // Without a later finalized bank, "invalid" may only mean the RPC node
-    // has not yet seen the blockhash.
-    if valid || invalid_at <= proof.finalized_valid_at {
-        return Ok(PendingOpenOutcome::InFlight);
+    if dry_run {
+        return Ok(PendingOpenOutcome::DryRunSkipped);
     }
-    if !probe
-        .finalized_unfunded(proof.channel, proof.signature, invalid_at)
+    match retirer
+        .retire_unfunded_open(store, &state.channel_id)
         .await?
     {
-        return Ok(PendingOpenOutcome::FundingObserved);
+        OpenRetirement::Retired => {
+            // The account is absent on-chain, which `mark_finalized`
+            // requires; it starts the finalized retention so Redis drops the
+            // tombstone later. If this fails, the next scan finds the
+            // tombstone through `needs_retention` and retries.
+            store
+                .mark_finalized(&state.channel_id)
+                .await
+                .map_err(|error| JobError::Config(format!("retain retired open: {error}")))?;
+            Ok(PendingOpenOutcome::Retired)
+        }
+        OpenRetirement::StillLandable => Ok(PendingOpenOutcome::StillLandable),
+        OpenRetirement::Unprovable => Ok(PendingOpenOutcome::Unprovable),
+        OpenRetirement::NotPending => Ok(PendingOpenOutcome::NoLongerPending),
     }
-    if dry_run {
-        return Ok(PendingOpenOutcome::WouldRetire);
-    }
-    retire(store, state, invalid_at).await?;
-    Ok(PendingOpenOutcome::Retired)
 }
 
 /// Start the retention clock on a retired unbound open whose tombstone was
@@ -164,187 +123,69 @@ pub fn needs_retention(state: &ChannelState) -> bool {
     session_open_is_terminal(state) && !state.sealed && matches!(channel_binding(state), Ok(None))
 }
 
-/// The fields of a stored open intent the retirement proof reads.
-struct RetirementCandidate {
-    channel: Pubkey,
-    signature: Signature,
-    recent_blockhash: String,
-    finalized_valid_at: u64,
-}
-
-#[derive(Deserialize)]
-struct StoredIntent {
-    version: u32,
-    payload: StoredIntentPayload,
-    recent_blockhash: String,
-    #[serde(default)]
-    finalized_valid_at: Option<u64>,
-    #[serde(default)]
-    transaction_signature: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct StoredIntentPayload {
-    #[serde(rename = "channelId")]
-    channel_id: String,
-}
-
-impl RetirementCandidate {
-    /// `None` when the record cannot prove expiry; an error when it is
-    /// malformed, which is corruption rather than an expected state.
-    fn from_state(state: &ChannelState) -> Result<Option<Self>, JobError> {
-        let Some(value) = state.extra.get(OPEN_INTENT_KEY) else {
-            return Ok(None);
-        };
-        let intent: StoredIntent = serde_json::from_value(value.clone()).map_err(|error| {
-            JobError::Config(format!(
-                "channel {} has an invalid open intent: {error}",
-                state.channel_id
-            ))
-        })?;
-        if intent.payload.channel_id != state.channel_id {
-            return Err(JobError::Config(format!(
-                "channel {} open intent names channel {}",
-                state.channel_id, intent.payload.channel_id
-            )));
-        }
-        if intent.version != FINALIZED_INTENT_VERSION {
-            return Ok(None);
-        }
-        let (Some(finalized_valid_at), Some(signature)) =
-            (intent.finalized_valid_at, intent.transaction_signature)
-        else {
-            return Ok(None);
-        };
-        let channel = state
-            .channel_id
-            .parse::<Pubkey>()
-            .map_err(|_| JobError::InvalidAddress(state.channel_id.clone()))?;
-        let signature = signature.parse::<Signature>().map_err(|error| {
-            JobError::Config(format!(
-                "channel {} open intent has an invalid signature: {error}",
-                state.channel_id
-            ))
-        })?;
-        Ok(Some(Self {
-            channel,
-            signature,
-            recent_blockhash: intent.recent_blockhash,
-            finalized_valid_at,
-        }))
-    }
-}
-
-/// Tombstone the open exactly as pay-kit does, fenced on the whole scanned
-/// record, then hand the row to the store's finalized retention.
-async fn retire<S>(store: &S, scanned: &ChannelState, invalid_at: u64) -> Result<(), JobError>
-where
-    S: ChannelStore + ?Sized,
-{
-    let expected = encode(scanned).map_err(store_error)?;
-    let retired = store
-        .update_channel(
-            &scanned.channel_id,
-            Box::new(move |current| {
-                let mut current = current
-                    .ok_or_else(|| StoreError::Internal("pending open disappeared".into()))?;
-                // Any write since the scan (a late activation, a top-up)
-                // invalidates the proof; the next pass re-proves from scratch.
-                if encode(&current)? != expected {
-                    return Err(StoreError::Internal(
-                        "pending open changed before retirement".into(),
-                    ));
-                }
-                current.extra.insert(
-                    OPEN_TERMINAL_KEY.into(),
-                    serde_json::json!({ "version": 1, "finalizedInvalidAt": invalid_at }),
-                );
-                current.pending_setup = None;
-                current.lifecycle = None;
-                Ok(current)
-            }),
-        )
-        .await
-        .map_err(store_error)?;
-    assert!(
-        session_open_is_terminal(&retired),
-        "retirement writes a tombstone"
-    );
-    assert!(
-        !is_pending_open(&retired),
-        "retirement releases the reservation"
-    );
-    // The account is absent on-chain, which `mark_finalized` requires; it
-    // starts the finalized retention so Redis drops the tombstone later.
-    store
-        .mark_finalized(&scanned.channel_id)
-        .await
-        .map_err(store_error)
-}
-
-fn encode(state: &ChannelState) -> Result<serde_json::Value, StoreError> {
-    serde_json::to_value(state).map_err(|error| StoreError::Internal(error.to_string()))
-}
-
-fn store_error(error: StoreError) -> JobError {
-    JobError::Config(format!("retire pending open: {error}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use pay_kit::core::store::{MemoryChannelStore, PendingSetup};
+    use solana_pubkey::Pubkey;
     use std::sync::Mutex;
 
-    const VALID_AT: u64 = 100;
+    /// Tombstone key pay-kit writes on retirement. pay-kit keeps it private;
+    /// tests need it only to build a retired record, and
+    /// `test_tombstone_is_terminal_to_pay_kit` pins this copy to the kit.
+    const OPEN_TERMINAL_KEY: &str = "mppSessionOpenTerminal";
 
-    /// A finalized chain with one blockhash and one channel account.
-    struct FakeChain {
-        blockhash_valid: bool,
-        context_slot: u64,
-        unfunded: bool,
-        funding_reads: Mutex<u32>,
+    /// A retirer that answers `outcome` and counts its calls. On `Retired` it
+    /// writes the tombstone as pay-kit does, so retention sees a real one.
+    struct FakeRetirer {
+        outcome: OpenRetirement,
+        calls: Mutex<u32>,
     }
 
-    impl FakeChain {
-        fn expired_unfunded() -> Self {
+    impl FakeRetirer {
+        fn answering(outcome: OpenRetirement) -> Self {
             Self {
-                blockhash_valid: false,
-                context_slot: VALID_AT + 200,
-                unfunded: true,
-                funding_reads: Mutex::new(0),
+                outcome,
+                calls: Mutex::new(0),
             }
         }
 
-        fn funding_reads(&self) -> u32 {
-            *self.funding_reads.lock().unwrap()
+        fn calls(&self) -> u32 {
+            *self.calls.lock().unwrap()
         }
     }
 
-    impl OpenExpiryProbe for FakeChain {
-        async fn finalized_blockhash_validity(
+    impl OpenRetirer for FakeRetirer {
+        async fn retire_unfunded_open(
             &self,
-            _blockhash: &str,
-            min_context_slot: u64,
-        ) -> Result<(bool, u64), JobError> {
-            assert_eq!(min_context_slot, VALID_AT);
-            Ok((self.blockhash_valid, self.context_slot))
-        }
-
-        async fn finalized_unfunded(
-            &self,
-            _channel: Pubkey,
-            _signature: Signature,
-            min_context_slot: u64,
-        ) -> Result<bool, JobError> {
-            assert_eq!(min_context_slot, self.context_slot);
-            *self.funding_reads.lock().unwrap() += 1;
-            Ok(self.unfunded)
+            store: &dyn ChannelStore,
+            channel_id: &str,
+        ) -> Result<OpenRetirement, JobError> {
+            *self.calls.lock().unwrap() += 1;
+            if self.outcome == OpenRetirement::Retired {
+                store
+                    .update_channel(
+                        channel_id,
+                        Box::new(|current| {
+                            let mut state = current.expect("retired channel exists");
+                            state.extra.insert(
+                                OPEN_TERMINAL_KEY.into(),
+                                serde_json::json!({ "version": 1 }),
+                            );
+                            state.pending_setup = None;
+                            state.lifecycle = None;
+                            Ok(state)
+                        }),
+                    )
+                    .await
+                    .unwrap();
+            }
+            Ok(self.outcome)
         }
     }
 
-    /// The shape production holds: a version-2 intent with a finalized
-    /// observation, a never-expiring open reservation and an idle deadline.
+    /// The shape production holds: a never-expiring open reservation past
+    /// its idle deadline.
     fn pending_open() -> ChannelState {
         let channel_id = Pubkey::new_unique().to_string();
         let mut state: ChannelState = serde_json::from_value(serde_json::json!({
@@ -367,18 +208,6 @@ mod tests {
             opens_channel: true,
             expires_at: i64::MAX,
         });
-        state.extra.insert(
-            OPEN_INTENT_KEY.into(),
-            serde_json::json!({
-                "version": FINALIZED_INTENT_VERSION,
-                "payload": {"channelId": channel_id},
-                "challenge_id": "challenge",
-                "recent_blockhash": "11111111111111111111111111111111",
-                "recent_slot": 90,
-                "finalized_valid_at": VALID_AT,
-                "transaction_signature": Signature::default().to_string(),
-            }),
-        );
         state
     }
 
@@ -392,168 +221,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn never_landed_expired_open_is_retired() {
+    async fn retired_open_is_tombstoned_and_retained() {
         let state = pending_open();
         let store = stored(&state).await;
-        let chain = FakeChain::expired_unfunded();
+        let retirer = FakeRetirer::answering(OpenRetirement::Retired);
 
-        let outcome = reconcile_unbound_pending_open(&chain, &store, &state, false)
+        let outcome = reconcile_unbound_pending_open(&retirer, &store, &state, false)
             .await
             .unwrap();
 
         assert_eq!(outcome, PendingOpenOutcome::Retired);
         let retired = store.get_channel(&state.channel_id).await.unwrap().unwrap();
         assert!(session_open_is_terminal(&retired));
-        assert!(retired.pending_setup.is_none());
-        assert!(retired.lifecycle.is_none(), "no idle deadline remains");
-        assert!(retired.sealed, "finalized retention was started");
-        assert!(!needs_retention(&retired));
+        assert!(!is_pending_open(&retired));
     }
 
     #[tokio::test]
-    async fn retired_open_is_terminal_to_pay_kit() {
-        let mut state = pending_open();
-        state.extra.insert(
-            OPEN_TERMINAL_KEY.into(),
-            serde_json::json!({ "version": 1, "finalizedInvalidAt": 1 }),
-        );
-        assert!(session_open_is_terminal(&state));
-    }
-
-    #[tokio::test]
-    async fn dry_run_proves_without_writing() {
+    async fn dry_run_never_calls_the_retirer() {
         let state = pending_open();
         let store = stored(&state).await;
+        let retirer = FakeRetirer::answering(OpenRetirement::Retired);
 
-        let outcome =
-            reconcile_unbound_pending_open(&FakeChain::expired_unfunded(), &store, &state, true)
-                .await
-                .unwrap();
-
-        assert_eq!(outcome, PendingOpenOutcome::WouldRetire);
-        let unchanged = store.get_channel(&state.channel_id).await.unwrap().unwrap();
-        assert_eq!(encode(&unchanged).unwrap(), encode(&state).unwrap());
-    }
-
-    #[tokio::test]
-    async fn open_with_valid_blockhash_is_in_flight() {
-        let state = pending_open();
-        let store = stored(&state).await;
-        let chain = FakeChain {
-            blockhash_valid: true,
-            ..FakeChain::expired_unfunded()
-        };
-
-        let outcome = reconcile_unbound_pending_open(&chain, &store, &state, false)
+        let outcome = reconcile_unbound_pending_open(&retirer, &store, &state, true)
             .await
             .unwrap();
 
-        assert_eq!(outcome, PendingOpenOutcome::InFlight);
-        assert_eq!(chain.funding_reads(), 0);
+        assert_eq!(outcome, PendingOpenOutcome::DryRunSkipped);
+        assert_eq!(retirer.calls(), 0);
         let unchanged = store.get_channel(&state.channel_id).await.unwrap().unwrap();
         assert!(is_pending_open(&unchanged));
     }
 
     #[tokio::test]
-    async fn invalid_reading_from_a_stale_bank_is_in_flight() {
-        let state = pending_open();
-        let store = stored(&state).await;
-        let chain = FakeChain {
-            context_slot: VALID_AT,
-            ..FakeChain::expired_unfunded()
-        };
-
-        let outcome = reconcile_unbound_pending_open(&chain, &store, &state, false)
-            .await
-            .unwrap();
-
-        assert_eq!(outcome, PendingOpenOutcome::InFlight);
-        assert_eq!(chain.funding_reads(), 0);
-    }
-
-    #[tokio::test]
-    async fn observed_funding_is_never_retired() {
-        let state = pending_open();
-        let store = stored(&state).await;
-        let chain = FakeChain {
-            unfunded: false,
-            ..FakeChain::expired_unfunded()
-        };
-
-        let outcome = reconcile_unbound_pending_open(&chain, &store, &state, false)
-            .await
-            .unwrap();
-
-        assert_eq!(outcome, PendingOpenOutcome::FundingObserved);
-        let unchanged = store.get_channel(&state.channel_id).await.unwrap().unwrap();
-        assert!(is_pending_open(&unchanged));
-    }
-
-    #[tokio::test]
-    async fn intents_without_a_finalized_observation_are_unprovable() {
-        let chain = FakeChain::expired_unfunded();
-        for field in ["finalized_valid_at", "transaction_signature"] {
-            let mut state = pending_open();
-            state
-                .extra
-                .get_mut(OPEN_INTENT_KEY)
-                .unwrap()
-                .as_object_mut()
-                .unwrap()
-                .remove(field);
+    async fn opens_the_kit_cannot_prove_dead_are_left_untouched() {
+        for (kit, worker) in [
+            (
+                OpenRetirement::StillLandable,
+                PendingOpenOutcome::StillLandable,
+            ),
+            (OpenRetirement::Unprovable, PendingOpenOutcome::Unprovable),
+            (
+                OpenRetirement::NotPending,
+                PendingOpenOutcome::NoLongerPending,
+            ),
+        ] {
+            let state = pending_open();
             let store = stored(&state).await;
-            let outcome = reconcile_unbound_pending_open(&chain, &store, &state, false)
+            let retirer = FakeRetirer::answering(kit);
+
+            let outcome = reconcile_unbound_pending_open(&retirer, &store, &state, false)
                 .await
                 .unwrap();
-            assert_eq!(outcome, PendingOpenOutcome::Unprovable, "{field}");
+
+            assert_eq!(outcome, worker);
+            let unchanged = store.get_channel(&state.channel_id).await.unwrap().unwrap();
+            assert!(
+                is_pending_open(&unchanged),
+                "{kit:?} must not change the row"
+            );
         }
-        let mut legacy = pending_open();
-        legacy.extra.get_mut(OPEN_INTENT_KEY).unwrap()["version"] = 1.into();
-        let store = stored(&legacy).await;
-        let outcome = reconcile_unbound_pending_open(&chain, &store, &legacy, false)
-            .await
-            .unwrap();
-        assert_eq!(outcome, PendingOpenOutcome::Unprovable);
-        assert_eq!(chain.funding_reads(), 0);
-    }
-
-    #[tokio::test]
-    async fn intent_for_another_channel_is_refused() {
-        let mut state = pending_open();
-        state.extra.get_mut(OPEN_INTENT_KEY).unwrap()["payload"]["channelId"] =
-            Pubkey::new_unique().to_string().into();
-        let store = stored(&state).await;
-
-        let result =
-            reconcile_unbound_pending_open(&FakeChain::expired_unfunded(), &store, &state, false)
-                .await;
-
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn a_write_after_the_scan_fences_retirement() {
-        let state = pending_open();
-        let store = stored(&state).await;
-        let touched = store
-            .update_channel(
-                &state.channel_id,
-                Box::new(|current| {
-                    let mut current = current.unwrap();
-                    current.last_activity_at += 1;
-                    Ok(current)
-                }),
-            )
-            .await
-            .unwrap();
-
-        let result =
-            reconcile_unbound_pending_open(&FakeChain::expired_unfunded(), &store, &state, false)
-                .await;
-
-        assert!(result.is_err());
-        let unchanged = store.get_channel(&state.channel_id).await.unwrap().unwrap();
-        assert_eq!(encode(&unchanged).unwrap(), encode(&touched).unwrap());
     }
 
     #[tokio::test]
@@ -577,10 +303,14 @@ mod tests {
             .await
             .unwrap();
 
-        let outcome =
-            reconcile_unbound_pending_open(&FakeChain::expired_unfunded(), &store, &state, false)
-                .await
-                .unwrap();
+        let outcome = reconcile_unbound_pending_open(
+            &FakeRetirer::answering(OpenRetirement::Retired),
+            &store,
+            &state,
+            false,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(outcome, PendingOpenOutcome::Retired);
         let retired = store.get_channel(&state.channel_id).await.unwrap().unwrap();
@@ -600,6 +330,17 @@ mod tests {
             .await
             .unwrap();
         assert!(ttl > 0 && ttl <= 60, "retention applies, got {ttl}");
+    }
+
+    #[test]
+    fn test_tombstone_is_terminal_to_pay_kit() {
+        let mut state = pending_open();
+        assert!(!session_open_is_terminal(&state));
+        state.extra.insert(
+            OPEN_TERMINAL_KEY.into(),
+            serde_json::json!({ "version": 1 }),
+        );
+        assert!(session_open_is_terminal(&state));
     }
 
     #[test]

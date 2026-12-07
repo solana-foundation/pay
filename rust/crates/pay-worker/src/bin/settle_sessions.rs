@@ -738,29 +738,31 @@ enum PendingOpenTally {
 /// Reconcile one unbound pending open without ever claiming its idle close:
 /// there is no on-chain channel to close, and the never-expiring open
 /// reservation makes every close claim fail.
-async fn settle_unbound_pending_open<P, S>(
-    probe: &P,
+async fn settle_unbound_pending_open<R, S>(
+    retirer: &R,
     store: &S,
     state: &ChannelState,
     dry_run: bool,
 ) -> PendingOpenTally
 where
-    P: pending_open::OpenExpiryProbe,
-    S: ChannelStore + ?Sized,
+    R: pending_open::OpenRetirer,
+    S: ChannelStore,
 {
     let channel_id = &state.channel_id;
-    match pending_open::reconcile_unbound_pending_open(probe, store, state, dry_run).await {
-        Ok(PendingOpenOutcome::Retired | PendingOpenOutcome::WouldRetire) => {
-            debug!(%channel_id, dry_run, "retired never-landed session open");
+    match pending_open::reconcile_unbound_pending_open(retirer, store, state, dry_run).await {
+        Ok(PendingOpenOutcome::Retired) => {
+            debug!(%channel_id, "retired never-landed session open");
             PendingOpenTally::Retired
         }
-        Ok(PendingOpenOutcome::FundingObserved) => {
-            warn!(%channel_id, "expired session open shows on-chain funding; leaving it for manual adoption");
+        Ok(PendingOpenOutcome::Unprovable) => {
+            debug!(%channel_id, "pending session open cannot be proven dead; leaving it");
             PendingOpenTally::Pending
         }
-        Ok(PendingOpenOutcome::InFlight | PendingOpenOutcome::Unprovable) => {
-            PendingOpenTally::Pending
-        }
+        Ok(
+            PendingOpenOutcome::DryRunSkipped
+            | PendingOpenOutcome::StillLandable
+            | PendingOpenOutcome::NoLongerPending,
+        ) => PendingOpenTally::Pending,
         Err(error) => {
             warn!(%channel_id, %error, "pending open reconciliation failed");
             PendingOpenTally::Failed
@@ -4379,27 +4381,38 @@ mod tests {
         );
     }
 
-    /// A finalized chain answering the pending-open retirement proof.
-    struct FakeOpenChain {
-        blockhash_valid: bool,
+    /// A retirer that answers `outcome`; on `Retired` it writes the tombstone
+    /// pay-kit would, by retiring the record through the kit's own server.
+    struct FakeRetirer {
+        outcome: pay_kit::mpp::server::session::OpenRetirement,
     }
 
-    impl pending_open::OpenExpiryProbe for FakeOpenChain {
-        async fn finalized_blockhash_validity(
+    impl pending_open::OpenRetirer for FakeRetirer {
+        async fn retire_unfunded_open(
             &self,
-            _blockhash: &str,
-            min_context_slot: u64,
-        ) -> Result<(bool, u64), JobError> {
-            Ok((self.blockhash_valid, min_context_slot + 200))
-        }
-
-        async fn finalized_unfunded(
-            &self,
-            _channel: Pubkey,
-            _signature: Signature,
-            _min_context_slot: u64,
-        ) -> Result<bool, JobError> {
-            Ok(true)
+            store: &dyn ChannelStore,
+            channel_id: &str,
+        ) -> Result<pay_kit::mpp::server::session::OpenRetirement, JobError> {
+            use pay_kit::mpp::server::session::OpenRetirement;
+            if self.outcome == OpenRetirement::Retired {
+                store
+                    .update_channel(
+                        channel_id,
+                        Box::new(|current| {
+                            let mut state = current.expect("retired channel exists");
+                            state.extra.insert(
+                                "mppSessionOpenTerminal".into(),
+                                serde_json::json!({ "version": 1 }),
+                            );
+                            state.pending_setup = None;
+                            state.lifecycle = None;
+                            Ok(state)
+                        }),
+                    )
+                    .await
+                    .unwrap();
+            }
+            Ok(self.outcome)
         }
     }
 
@@ -4462,8 +4475,8 @@ mod tests {
                 .contains("live reservation defers session close")
         );
 
-        let in_flight = FakeOpenChain {
-            blockhash_valid: true,
+        let in_flight = FakeRetirer {
+            outcome: pay_kit::mpp::server::session::OpenRetirement::StillLandable,
         };
         let tally = settle_unbound_pending_open(&in_flight, &store, &state, false).await;
 
@@ -4485,12 +4498,12 @@ mod tests {
             .put_channel(&state.channel_id, state.clone())
             .await
             .unwrap();
-        let expired = FakeOpenChain {
-            blockhash_valid: false,
+        let expired = FakeRetirer {
+            outcome: pay_kit::mpp::server::session::OpenRetirement::Retired,
         };
 
         let dry = settle_unbound_pending_open(&expired, &store, &state, true).await;
-        assert_eq!(dry, PendingOpenTally::Retired);
+        assert_eq!(dry, PendingOpenTally::Pending, "a dry run retires nothing");
         assert!(pending_open::is_pending_open(
             &store.get_channel(&state.channel_id).await.unwrap().unwrap()
         ));

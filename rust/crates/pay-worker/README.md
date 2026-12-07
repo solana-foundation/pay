@@ -202,19 +202,19 @@ Attempts retired by finalized expiry reconciliation retain a terminal tombstone
 and are skipped before restoration or chain operations.
 
 Unbound pending opens carry no session configuration, so the worker cannot
-build a `SessionServer` to resume them, and it never broadcasts them. Instead
-`pending_open` applies the retirement half of pay-kit's rule: a version-2
-intent with a recorded `finalized_valid_at` and signature, a later finalized
-bank that reports the blockhash invalid, and, at that bank, an absent channel
-account and an unseen or finally failed signature. Proven opens get pay-kit's
-terminal tombstone and the legacy finalized-record TTL, so Redis drops them.
-Every other pending open is left unchanged and counted in
-`pay_jobs_settle_sessions_pending_opens`, not in `failures`. Retirements are
-counted in `pay_jobs_settle_sessions_opens_retired` (planned ones, in a dry
-run). A pending open never reaches the idle-close claim: it has nothing
-on-chain to close, and its reservation never expires, so the claim would
-always be refused. An expired open that shows on-chain funding is logged for
-manual adoption.
+build a `SessionServer` to resume them, and it never broadcasts them. It calls
+pay-kit's `retire_unfunded_open` instead, which proves the open dead from the
+stored intent alone: a version-2 intent with a recorded `finalized_valid_at`
+and signature, a later finalized bank that reports the blockhash invalid, and,
+at that bank, no channel account and no successful signature. A proven open
+gets pay-kit's terminal tombstone; the worker then starts the finalized-record
+TTL so Redis drops it, and retries that on a later scan if it fails. Every
+other pending open is left unchanged and counted in
+`pay_jobs_settle_sessions_pending_opens`, not in `failures`; retirements are
+counted in `pay_jobs_settle_sessions_opens_retired`. A dry run retires
+nothing, because pay-kit's proof ends in its own guarded write. A pending open
+never reaches the idle-close claim: it has nothing on-chain to close, and its
+reservation never expires, so the claim would always be refused.
 
 Bound closes use the same atomic `claim_close` transition as request capacity
 reservations. An active reservation or another worker's live close lease
