@@ -35,7 +35,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -136,6 +136,8 @@ struct PayerState {
     /// Logging directly avoids buffering SSE through the debugger forwarder.
     pdb: Option<pay_pdb::PdbState>,
     session_opener: SessionOpener,
+    /// Pauses new session opens after one fails, shared by every request.
+    session_open_backoff: SessionOpenBackoff,
     client: reqwest::Client,
     store: Arc<dyn AccountsStore>,
     /// Forced network slug (`--sandbox` → `localnet`, `--mainnet` →
@@ -193,6 +195,7 @@ impl PayerState {
             batch_channels: pay_core::client::batch::BatchChannelCache::new(),
             pdb: crate::debugger_proxy::pdb_state(),
             session_opener: build_session_authorization,
+            session_open_backoff: SessionOpenBackoff::default(),
             client,
             store,
             network_override,
@@ -211,6 +214,43 @@ impl PayerState {
     fn with_pdb(mut self, pdb: pay_pdb::PdbState) -> Self {
         self.pdb = Some(pdb);
         self
+    }
+}
+
+/// How long the payer proxy waits after a failed session open before trying
+/// another. An agent retries a refused request within milliseconds, and each
+/// open it triggers either costs an RPC balance lookup or, if signed, leaves a
+/// pending channel on the gateway. Thirty seconds caps that at two opens a
+/// minute while a wallet that has just been funded is picked up quickly.
+const SESSION_OPEN_BACKOFF: Duration = Duration::from_secs(30);
+
+/// When the last session open failed, if it was within [`SESSION_OPEN_BACKOFF`].
+#[derive(Clone, Default)]
+struct SessionOpenBackoff {
+    failed_at: Arc<std::sync::Mutex<Option<Instant>>>,
+}
+
+impl SessionOpenBackoff {
+    fn is_cooling(&self, now: Instant) -> bool {
+        self.lock().is_some_and(|failed_at| {
+            now.saturating_duration_since(failed_at) < SESSION_OPEN_BACKOFF
+        })
+    }
+
+    fn record_failure(&self, now: Instant) {
+        *self.lock() = Some(now);
+    }
+
+    fn clear(&self) {
+        *self.lock() = None;
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        // The guarded value is a plain timestamp written in one step, so a
+        // panic elsewhere cannot leave it half-updated: recover from poison.
+        self.failed_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -593,27 +633,30 @@ async fn proxy(State(state): State<Arc<PayerState>>, req: Request) -> Response {
 
     let mut batch_payment_guard = None;
     let payment = if state.payment_protocol == PaymentProtocol::MppSession {
-        let Some(challenge) = mpp_challenges.into_iter().find(|challenge| {
+        let advertises_session = mpp_challenges.iter().any(|challenge| {
             challenge.method.as_str() == "solana" && challenge.intent.as_str() == "session"
-        }) else {
+        });
+        if !advertises_session {
             tracing::error!(%url, "payer proxy: hosted route did not advertise the required MPP session");
             return (
                 StatusCode::BAD_GATEWAY,
                 "payer proxy: this hosted route requires MPP session, but the gateway did not advertise one",
             )
                 .into_response();
-        };
-        let state = state.clone();
-        tokio::task::spawn_blocking(move || {
-            (state.session_opener)(&state, &challenge).map(|(headers, authorization)| {
-                PreparedPayment {
-                    headers,
-                    new_session_authorization: Some(authorization),
-                    batch_settlement: None,
-                }
-            })
+        }
+        if state.session_open_backoff.is_cooling(Instant::now()) {
+            tracing::warn!(%url, "payer proxy: a recent session open failed — passing the 402 through instead of opening another channel");
+            return buffered_response(status, &resp_headers, resp_body);
+        }
+        let opener_state = state.clone();
+        let opened = tokio::task::spawn_blocking(move || {
+            open_funded_session(&opener_state, &mpp_challenges)
         })
-        .await
+        .await;
+        if !matches!(opened, Ok(Ok(_))) {
+            state.session_open_backoff.record_failure(Instant::now());
+        }
+        opened
     } else if !charge_challenges.is_empty() {
         // Scheme precedence in auto mode: MPP charge first, then x402 upto,
         // batch-settlement, and finally exact.
@@ -794,11 +837,19 @@ async fn proxy(State(state): State<Arc<PayerState>>, req: Request) -> Response {
                 if let Some(cache) = session_authorization.as_mut() {
                     **cache = None;
                 }
+                if payment.new_session_authorization.is_some() {
+                    // The gateway refused the open itself (for example its
+                    // transaction failed simulation). Each refused open still
+                    // leaves a pending record on the gateway, so do not open
+                    // another one for every request that follows.
+                    state.session_open_backoff.record_failure(Instant::now());
+                }
             } else if let (Some(cache), Some(authorization)) = (
                 session_authorization.as_mut(),
                 payment.new_session_authorization.as_ref(),
             ) {
                 **cache = Some(authorization.clone());
+                state.session_open_backoff.clear();
             }
             drop(batch_payment_guard.take());
             deliver(
@@ -1432,6 +1483,40 @@ fn build_session_authorization(
         )?;
 
     Ok((PaidHeaders::mpp(open_authorization), use_authorization))
+}
+
+/// Open a session on the advertised session challenge the wallet can fund.
+///
+/// Balance selection runs before signing: an open whose deposit the wallet
+/// cannot cover fails simulation on the gateway, and every such attempt
+/// leaves a pending channel record there.
+fn open_funded_session(
+    state: &PayerState,
+    challenges: &[pay_core::mpp::Challenge],
+) -> pay_core::Result<PreparedPayment> {
+    let challenge = pay_core::mpp::select_session_challenge_by_balance(
+        challenges,
+        state.store.as_ref(),
+        state.network_override.as_deref(),
+        state.account_override.as_deref(),
+    )?
+    .ok_or_else(|| {
+        pay_core::Error::Mpp(format!(
+            "no MPP session challenge matched the payer's network context (forced: {})",
+            state.network_override.as_deref().unwrap_or("auto")
+        ))
+    })?;
+    assert_eq!(
+        challenge.intent.as_str(),
+        "session",
+        "session selection returns only session challenges"
+    );
+    let (headers, authorization) = (state.session_opener)(state, challenge)?;
+    Ok(PreparedPayment {
+        headers,
+        new_session_authorization: Some(authorization),
+        batch_settlement: None,
+    })
 }
 
 /// Select a payable MPP challenge and build the `Authorization: Payment …`
@@ -2105,12 +2190,30 @@ mod tests {
     }
 
     fn session_challenge_header() -> String {
+        session_challenge_header_for("USDC")
+    }
+
+    /// A decodable operator-signed session challenge in `currency` with a
+    /// 250000 base-unit deposit, the shape the hosted gateway advertises.
+    fn session_challenge_header_for(currency: &str) -> String {
+        let request = serde_json::json!({
+            "amount": "1",
+            "currency": currency,
+            "recipient": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+            "minimumDeposit": "250000",
+            "suggestedDeposit": "250000",
+            "methodDetails": {
+                "network": "mainnet",
+                "channelProgram": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+                "voucherSigner": "operator",
+            },
+        });
         let challenge = pay_core::mpp::Challenge::new(
-            "USDC",
+            currency,
             "test",
             "solana",
             "session",
-            pay_kit::mpp::Base64UrlJson::from_value(&serde_json::json!({})).unwrap(),
+            pay_kit::mpp::Base64UrlJson::from_value(&request).unwrap(),
         );
         pay_kit::mpp::format_www_authenticate(&challenge).unwrap()
     }
@@ -3190,6 +3293,140 @@ mod tests {
             ],
             "a terminal cached session must be followed by unauthenticated challenge discovery",
         );
+    }
+
+    fn session_payer(upstream: String, opener: SessionOpener) -> PayerState {
+        let store: Arc<dyn AccountsStore> = Arc::new(MemoryAccountsStore::new());
+        PayerState::new(
+            PayerUpstream {
+                base_url: upstream,
+                host_header: None,
+                dialect: Dialect::Anthropic,
+                chat_path: "v1/chat/completions".to_string(),
+                responses_path: "v1/responses".to_string(),
+                require_payment: true,
+                payment_protocol: PaymentProtocol::MppSession,
+            },
+            store,
+            None,
+            None,
+        )
+        .unwrap()
+        .with_session_opener(opener)
+    }
+
+    /// Upstream that challenges every unauthenticated request and refuses
+    /// every open, the way the gateway answers an open whose transaction
+    /// fails simulation. Records the authorization each call carried.
+    fn refusing_upstream(seen: Arc<Mutex<Vec<Option<String>>>>) -> Router {
+        Router::new().fallback(any(move |req: Request| {
+            let seen = seen.clone();
+            async move {
+                let authorization = req
+                    .headers()
+                    .get(header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string);
+                let _ = axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES).await;
+                let is_open = authorization.is_some();
+                seen.lock().unwrap().push(authorization);
+                let builder = Response::builder().status(StatusCode::PAYMENT_REQUIRED);
+                if is_open {
+                    builder
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            r#"{"error":"session_failed","message":"Session open failed: transaction failed simulation"}"#,
+                        ))
+                        .unwrap()
+                } else {
+                    builder
+                        .header(header::WWW_AUTHENTICATE, session_challenge_header())
+                        .body(Body::from(r#"{"error":"payment required"}"#))
+                        .unwrap()
+                }
+            }
+        }))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refused_open_is_not_repeated_for_every_request() {
+        fn open_test_session(
+            _state: &PayerState,
+            _challenge: &pay_core::mpp::Challenge,
+        ) -> pay_core::Result<(PaidHeaders, String)> {
+            let authorization = "Payment doomed-open".to_string();
+            Ok((PaidHeaders::mpp(authorization.clone()), authorization))
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let upstream = spawn_server(refusing_upstream(seen.clone())).await;
+        let payer =
+            spawn_server(router(Arc::new(session_payer(upstream, open_test_session)))).await;
+
+        let client = reqwest::Client::new();
+        for prompt in ["one", "two", "three"] {
+            let response = client
+                .post(format!("{payer}/v1/messages"))
+                .body(prompt)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+        }
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![None, Some("Payment doomed-open".to_string()), None, None,],
+            "after a refused open, later requests must pass the 402 through without opening again",
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn local_open_failure_also_backs_off() {
+        static OPEN_ATTEMPTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        fn unfundable_open(
+            _state: &PayerState,
+            _challenge: &pay_core::mpp::Challenge,
+        ) -> pay_core::Result<(PaidHeaders, String)> {
+            OPEN_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(pay_core::Error::PaymentRejected(
+                "wallet does not have enough balance".to_string(),
+            ))
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let upstream = spawn_server(refusing_upstream(seen.clone())).await;
+        let payer = spawn_server(router(Arc::new(session_payer(upstream, unfundable_open)))).await;
+
+        let client = reqwest::Client::new();
+        for prompt in ["one", "two"] {
+            let response = client
+                .post(format!("{payer}/v1/messages"))
+                .body(prompt)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+        }
+        assert_eq!(OPEN_ATTEMPTS.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            seen.lock().unwrap().iter().all(Option::is_none),
+            "nothing signed may reach the gateway",
+        );
+    }
+
+    #[test]
+    fn session_open_backoff_expires() {
+        let backoff = SessionOpenBackoff::default();
+        let failed_at = Instant::now();
+        assert!(!backoff.is_cooling(failed_at));
+        backoff.record_failure(failed_at);
+        assert!(backoff.is_cooling(failed_at));
+        assert!(backoff.is_cooling(failed_at + SESSION_OPEN_BACKOFF - Duration::from_millis(1)));
+        assert!(!backoff.is_cooling(failed_at + SESSION_OPEN_BACKOFF));
+        backoff.record_failure(failed_at);
+        backoff.clear();
+        assert!(!backoff.is_cooling(failed_at));
     }
 
     #[tokio::test(flavor = "multi_thread")]
