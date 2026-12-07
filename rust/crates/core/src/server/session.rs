@@ -183,6 +183,15 @@ pub fn endpoint_challenge_binding_secret(secret: &str, endpoint_id: &str) -> Str
 
 /// The per-request price a voucher must pay: the authenticated challenge
 /// amount, never the static session config amount.
+/// Keep a simulation refusal distinguishable from a transient failure: the
+/// first means this open can never land, the second may clear on retry.
+fn session_open_error(error: pay_kit::mpp::Error) -> Error {
+    match error {
+        pay_kit::mpp::Error::SimulationFailed(_) => Error::SessionOpenRejected(error.to_string()),
+        other => Error::Mpp(format!("Session open failed: {other}")),
+    }
+}
+
 fn voucher_request_amount(request: &SessionRequest) -> Result<u64> {
     match request.amount.parse::<u64>() {
         Ok(amount) if amount > 0 => Ok(amount),
@@ -3342,7 +3351,7 @@ impl SessionMpp {
                     .server
                     .process_open_with_outcome(p, context)
                     .await
-                    .map_err(|e| Error::Mpp(format!("Session open failed: {e}")))?;
+                    .map_err(session_open_error)?;
                 let replay = acceptance.replay;
                 let signature = Some(acceptance.transaction_signature);
                 let state = acceptance.state;
@@ -3923,6 +3932,23 @@ pub fn delegated_session_channel_payout(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn simulation_refusal_of_an_open_is_its_own_error() {
+        let refused = super::session_open_error(pay_kit::mpp::Error::SimulationFailed(
+            r#"{"InstructionError":[0,{"Custom":1}]}"#.into(),
+        ));
+        assert!(matches!(refused, crate::Error::SessionOpenRejected(_)));
+        assert!(
+            refused
+                .to_string()
+                .starts_with("MPP payment error: Session open failed: "),
+            "clients and dashboards keep matching the old wording: {refused}"
+        );
+
+        let transient = super::session_open_error(pay_kit::mpp::Error::Rpc("timeout".into()));
+        assert!(matches!(transient, crate::Error::Mpp(_)));
+    }
+
     use super::*;
     use crate::client::session::SessionHandle;
     use pay_kit::mpp::solana_keychain::memory::MemorySigner;
