@@ -2662,6 +2662,13 @@ enum SessionPricing<'a> {
     Fixed(u64),
 }
 
+/// Whether a client may usefully resend a request the session path refused.
+/// Only an open the cluster rejected at simulation is known to be permanent;
+/// every other failure keeps the historical retryable answer.
+fn session_error_is_retryable(error: &crate::Error) -> bool {
+    !matches!(error, crate::Error::SessionOpenRejected(_))
+}
+
 /// Process a session credential and map the outcome to a [`GateDecision`].
 #[allow(clippy::too_many_arguments)]
 async fn session_authorized(
@@ -2876,19 +2883,20 @@ async fn session_authorized(
             GateDecision::Respond(resp)
         }
         Err(e) => {
+            let retryable = session_error_is_retryable(&e);
             telemetry::record_settlement_error(
                 "mpp/session",
                 subdomain,
                 path,
                 &e.to_string(),
-                true,
+                retryable,
             );
             GateDecision::Respond(GateResponse::json(
                 StatusCode::PAYMENT_REQUIRED,
                 serde_json::to_vec(&json!({
                     "error": "session_failed",
                     "message": e.to_string(),
-                    "retryable": true,
+                    "retryable": retryable,
                 }))
                 .unwrap_or_default(),
             ))
@@ -2899,6 +2907,19 @@ async fn session_authorized(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_refused_open_is_reported_non_retryable() {
+        assert!(!session_error_is_retryable(
+            &crate::Error::SessionOpenRejected("insufficient funds".into())
+        ));
+        assert!(session_error_is_retryable(&crate::Error::Mpp(
+            "Session open failed: RPC error".into()
+        )));
+        assert!(session_error_is_retryable(&crate::Error::PaymentRejected(
+            "concurrent channel update".into()
+        )));
+    }
 
     // Ceiling $0.10 at 6 decimals == 100_000 base units (USDC).
     const CEILING_USD: f64 = 0.10;
