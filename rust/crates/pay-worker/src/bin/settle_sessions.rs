@@ -30,6 +30,7 @@ use pay_kit::mpp::solana_keychain::TransactionSigner;
 use pay_worker::channel::{self, STATUS_CLOSING, STATUS_DISTRIBUTED, STATUS_OPEN, STATUS_SEALED};
 use pay_worker::config::Config;
 use pay_worker::error::JobError;
+use pay_worker::pending_open::{self, PendingOpenOutcome};
 use pay_worker::resource_cleanup::ResourceCleaner;
 use pay_worker::signer::build_fee_payer_signer;
 use pay_worker::telemetry::{self, SettleSessionsMetrics};
@@ -724,6 +725,49 @@ fn validate_session_binding(
     }
 }
 
+/// How one unbound pending open counts towards a pass's metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingOpenTally {
+    Retired,
+    /// Expected state (in flight, unprovable, or awaiting manual adoption),
+    /// not a failure.
+    Pending,
+    Failed,
+}
+
+/// Reconcile one unbound pending open without ever claiming its idle close:
+/// there is no on-chain channel to close, and the never-expiring open
+/// reservation makes every close claim fail.
+async fn settle_unbound_pending_open<P, S>(
+    probe: &P,
+    store: &S,
+    state: &ChannelState,
+    dry_run: bool,
+) -> PendingOpenTally
+where
+    P: pending_open::OpenExpiryProbe,
+    S: ChannelStore + ?Sized,
+{
+    let channel_id = &state.channel_id;
+    match pending_open::reconcile_unbound_pending_open(probe, store, state, dry_run).await {
+        Ok(PendingOpenOutcome::Retired | PendingOpenOutcome::WouldRetire) => {
+            debug!(%channel_id, dry_run, "retired never-landed session open");
+            PendingOpenTally::Retired
+        }
+        Ok(PendingOpenOutcome::FundingObserved) => {
+            warn!(%channel_id, "expired session open shows on-chain funding; leaving it for manual adoption");
+            PendingOpenTally::Pending
+        }
+        Ok(PendingOpenOutcome::InFlight | PendingOpenOutcome::Unprovable) => {
+            PendingOpenTally::Pending
+        }
+        Err(error) => {
+            warn!(%channel_id, %error, "pending open reconciliation failed");
+            PendingOpenTally::Failed
+        }
+    }
+}
+
 /// Recovery is driven by durable enumeration, not by another opening request.
 /// The callback is the kit verifier; keeping selection separate makes it
 /// testable without broadcasting a funding transaction.
@@ -908,7 +952,12 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
     let mut skipped = 0_usize;
     let mut failures = 0_usize;
     let mut finalized = 0_usize;
+    let mut pending_opens = 0_usize;
+    let mut opens_retired = 0_usize;
     let mut inventory = LifecycleInventory::default();
+    // Shared by pending-open reconciliation during the scan and by settlement
+    // submission after it.
+    let pipeline = TxPipeline::new(runtime.rpc_url.clone(), TxPipelineConfig::default());
     let mut bound_configs = HashMap::new();
     let mut close_bindings = HashMap::new();
     let mut bound_close_heartbeats = Vec::new();
@@ -916,6 +965,16 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
     for scanned_state in channels {
         if session_open_is_terminal(&scanned_state) {
             skipped += 1;
+            if !runtime.dry_run
+                && pending_open::needs_retention(&scanned_state)
+                && let Err(error) = session
+                    .store
+                    .mark_finalized(&scanned_state.channel_id)
+                    .await
+            {
+                failures += 1;
+                warn!(channel_id = %scanned_state.channel_id, %error, "failed to start retention for retired open");
+            }
             continue;
         }
         let (scanned_state, bound_config) =
@@ -928,6 +987,25 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
                     continue;
                 }
             };
+        // An unbound open has nothing on-chain to close: retire it once it
+        // provably never landed, and never let it reach the idle-close claim,
+        // whose live-reservation check would refuse it on every pass.
+        if bound_config.is_none() && pending_open::is_pending_open(&scanned_state) {
+            skipped += 1;
+            match settle_unbound_pending_open(
+                &pipeline,
+                &session.store,
+                &scanned_state,
+                runtime.dry_run,
+            )
+            .await
+            {
+                PendingOpenTally::Retired => opens_retired += 1,
+                PendingOpenTally::Pending => pending_opens += 1,
+                PendingOpenTally::Failed => failures += 1,
+            }
+            continue;
+        }
         if let Some(config) = bound_config.as_ref() {
             bound_configs.insert(scanned_state.channel_id.clone(), config.clone());
             close_bindings.insert(
@@ -1164,6 +1242,8 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
             stablecoin_unsettled_base_units: inventory.stablecoin_unsettled_base_units,
             redis_chain_mismatches: inventory.redis_chain_mismatches,
             lease_contended: 0,
+            pending_opens,
+            opens_retired,
             duration_seconds: started_at.elapsed().as_secs_f64(),
             claims: 0,
             payouts: 0,
@@ -1188,7 +1268,6 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
         Arc::new(RpcBroadcaster::new(runtime.rpc_url.clone())),
     );
     let mut submissions = JoinSet::new();
-    let pipeline = TxPipeline::new(runtime.rpc_url.clone(), TxPipelineConfig::default());
     for mut candidate in candidates {
         if bound_configs.contains_key(&candidate.channel_id)
             && candidate.kind == CandidateKind::IdleClose
@@ -1488,6 +1567,8 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
         stablecoin_unsettled_base_units: inventory.stablecoin_unsettled_base_units,
         redis_chain_mismatches: inventory.redis_chain_mismatches,
         lease_contended: 0,
+        pending_opens,
+        opens_retired,
         duration_seconds: started_at.elapsed().as_secs_f64(),
         claims: 0,
         payouts: 0,
@@ -2111,6 +2192,8 @@ fn log_summary(metrics: &SettleSessionsMetrics) {
         stablecoin_unsettled_base_units = metrics.stablecoin_unsettled_base_units,
         redis_chain_mismatches = metrics.redis_chain_mismatches,
         lease_contended = metrics.lease_contended,
+        pending_opens = metrics.pending_opens,
+        opens_retired = metrics.opens_retired,
         claims = metrics.claims,
         payouts = metrics.payouts,
         closes_finalized = metrics.closes_finalized,
@@ -4294,6 +4377,130 @@ mod tests {
             .await
             .unwrap()
         );
+    }
+
+    /// A finalized chain answering the pending-open retirement proof.
+    struct FakeOpenChain {
+        blockhash_valid: bool,
+    }
+
+    impl pending_open::OpenExpiryProbe for FakeOpenChain {
+        async fn finalized_blockhash_validity(
+            &self,
+            _blockhash: &str,
+            min_context_slot: u64,
+        ) -> Result<(bool, u64), JobError> {
+            Ok((self.blockhash_valid, min_context_slot + 200))
+        }
+
+        async fn finalized_unfunded(
+            &self,
+            _channel: Pubkey,
+            _signature: Signature,
+            _min_context_slot: u64,
+        ) -> Result<bool, JobError> {
+            Ok(true)
+        }
+    }
+
+    /// The production shape: an unbound open whose transaction failed
+    /// simulation, reserved forever and past its idle deadline.
+    fn due_unbound_pending_open() -> ChannelState {
+        use pay_kit::core::store::{ChannelLifecycle, PendingSetup};
+        let mut state = channel_state();
+        state.deposit = 0;
+        state.lifecycle = Some(ChannelLifecycle {
+            owner: Pubkey::new_unique().to_string(),
+            close_after: 1,
+        });
+        state.pending_setup = Some(PendingSetup {
+            payer_signature: "payer-signature".into(),
+            deposit: 250_000,
+            opens_channel: true,
+            expires_at: i64::MAX,
+        });
+        state.extra.insert(
+            pending_open::OPEN_INTENT_KEY.into(),
+            serde_json::json!({
+                "version": 2,
+                "payload": {"channelId": state.channel_id},
+                "challenge_id": "challenge",
+                "recent_blockhash": "11111111111111111111111111111111",
+                "recent_slot": 90,
+                "finalized_valid_at": 100,
+                "transaction_signature": Signature::default().to_string(),
+            }),
+        );
+        state
+    }
+
+    #[tokio::test]
+    async fn unbound_pending_open_skips_idle_close_and_is_not_a_failure() {
+        let state = due_unbound_pending_open();
+        let store = pay_kit::core::store::MemoryChannelStore::new();
+        store
+            .put_channel(&state.channel_id, state.clone())
+            .await
+            .unwrap();
+        let now_ms = unix_now_millis();
+        assert!(channel_close_due(&state, now_ms));
+        // The failure production logged on every pass for each such record.
+        let refused = claim_due_close(
+            &store,
+            &state.channel_id,
+            now_ms,
+            unix_now() as u64,
+            "owner",
+            Duration::from_secs(30),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("live reservation defers session close")
+        );
+
+        let in_flight = FakeOpenChain {
+            blockhash_valid: true,
+        };
+        let tally = settle_unbound_pending_open(&in_flight, &store, &state, false).await;
+
+        assert_eq!(tally, PendingOpenTally::Pending);
+        let unchanged = store.get_channel(&state.channel_id).await.unwrap().unwrap();
+        assert!(
+            unchanged.close_requested_at.is_none(),
+            "no close was claimed"
+        );
+        assert!(unchanged.final_cumulative.is_none(), "no close was claimed");
+        assert!(pending_open::is_pending_open(&unchanged));
+    }
+
+    #[tokio::test]
+    async fn unbound_never_landed_open_is_retired_and_then_skipped() {
+        let state = due_unbound_pending_open();
+        let store = pay_kit::core::store::MemoryChannelStore::new();
+        store
+            .put_channel(&state.channel_id, state.clone())
+            .await
+            .unwrap();
+        let expired = FakeOpenChain {
+            blockhash_valid: false,
+        };
+
+        let dry = settle_unbound_pending_open(&expired, &store, &state, true).await;
+        assert_eq!(dry, PendingOpenTally::Retired);
+        assert!(pending_open::is_pending_open(
+            &store.get_channel(&state.channel_id).await.unwrap().unwrap()
+        ));
+
+        let tally = settle_unbound_pending_open(&expired, &store, &state, false).await;
+
+        assert_eq!(tally, PendingOpenTally::Retired);
+        let retired = store.get_channel(&state.channel_id).await.unwrap().unwrap();
+        assert!(session_open_is_terminal(&retired), "the next scan skips it");
+        assert!(!channel_close_due(&retired, unix_now_millis()));
     }
 
     #[tokio::test]
