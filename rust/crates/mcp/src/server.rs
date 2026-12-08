@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use crate::context::{LocalContext, PayContext};
 use crate::tools;
+use pay_core::agent_intent::WalletCli;
 use pay_core::client::fetch::OutboundPolicy;
 
 pub struct PayMcp {
@@ -20,6 +21,9 @@ pub struct PayMcp {
     /// come from remote catalog data, so a hosted server keeps them on the
     /// public internet.
     catalog_outbound: OutboundPolicy,
+    /// The user's `wallet-cli`, when it can propose Ledger top-ups. Only a
+    /// server on the user's machine looks for it.
+    ledger_topup: Option<WalletCli>,
 }
 
 impl Default for PayMcp {
@@ -32,7 +36,7 @@ impl Default for PayMcp {
 impl PayMcp {
     /// The server `pay mcp` runs: this machine's accounts and prompts.
     pub fn new() -> Self {
-        Self::with_context(Arc::new(LocalContext::new()))
+        Self::with_context(Arc::new(LocalContext::new())).with_detected_ledger_topup()
     }
 
     /// A server whose calls are resolved by `context`, with local tools enabled.
@@ -43,15 +47,26 @@ impl PayMcp {
             session_cache: Arc::new(tools::curl::SessionCache::default()),
             context,
             catalog_outbound: OutboundPolicy::Unrestricted,
+            ledger_topup: None,
         }
     }
 
-    /// Hosted connectors cannot launch an inference worker on the user's machine.
+    /// Hosted connectors cannot launch an inference worker on the user's machine,
+    /// nor run the user's `wallet-cli`.
     pub fn with_hosted_context(context: Arc<dyn PayContext>) -> Self {
         let mut server = Self::with_context(context);
         server.tool_router.disable_route("sell_inference");
         server.catalog_outbound = OutboundPolicy::PublicInternetOnly;
+        server.ledger_topup = None;
         server
+    }
+
+    /// Offer Ledger top-ups when this machine's `wallet-cli` has an enrolled
+    /// Agent Intent profile. Runs `wallet-cli` once, so call it only for a
+    /// server on the user's machine.
+    pub fn with_detected_ledger_topup(mut self) -> Self {
+        self.ledger_topup = detect_ledger_topup();
+        self
     }
 
     #[tool(
@@ -164,7 +179,13 @@ fees and setup costs. Use this to check available funds before making paid API c
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let scope = self.context.scope(&ctx)?;
-        tools::get_balance::run(params, &scope, self.tool_router.has_route("sell_inference")).await
+        tools::get_balance::run(
+            params,
+            &scope,
+            self.tool_router.has_route("sell_inference"),
+            self.ledger_topup.is_some(),
+        )
+        .await
     }
 
     #[tool(
@@ -172,10 +193,13 @@ fees and setup costs. Use this to check available funds before making paid API c
 
 Use this when the user asks to top up, fund, add money, deposit stablecoins, or
 create a QR code for adding funds to Pay. The user must choose the top-up method:
-`mobile_wallet` for a Solana Pay USDC QR code, or `onramp` for a provider QR
-code. When `method` is `onramp`, the user must also specify the provider
-(`coinbase`, `paypal`, or `venmo`). This tool does not spend funds or initiate
-a purchase; it only renders the QR PNG and returns the funding address.
+`mobile_wallet` for a Solana Pay USDC QR code, `onramp` for a provider QR
+code, or `ledger` to propose a USDC transfer from their Ledger (only when the
+server instructions say Ledger top-ups are set up). When `method` is `onramp`,
+the user must also specify the provider (`coinbase`, `paypal`, or `venmo`).
+This tool never moves funds: `ledger` only proposes a transfer the user approves
+on their device, and the other methods only render the QR PNG and return the
+funding address.
 "#
     )]
     async fn topup(
@@ -184,7 +208,7 @@ a purchase; it only renders the QR PNG and returns the funding address.
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let scope = self.context.scope(&ctx)?;
-        tools::topup::run(params, &scope).await
+        tools::topup::run(params, &scope, self.ledger_topup.as_ref()).await
     }
 
     #[tool(description = r#"Earn stablecoins by selling this agent's inference.
@@ -267,11 +291,44 @@ impl ServerHandler for PayMcp {
                     .with_title("Pay")
                     .with_website_url("https://pay.sh"),
             )
-            .with_instructions(if self.tool_router.has_route("sell_inference") {
-                pay_core::instructions::INSTRUCTIONS
-            } else {
-                pay_core::instructions::HOSTED_INSTRUCTIONS
-            })
+            .with_instructions(self.instructions())
+    }
+}
+
+impl PayMcp {
+    fn instructions(&self) -> String {
+        let base = if self.tool_router.has_route("sell_inference") {
+            pay_core::instructions::INSTRUCTIONS
+        } else {
+            pay_core::instructions::HOSTED_INSTRUCTIONS
+        };
+        match self.ledger_topup {
+            Some(_) => format!(
+                "{base}\n{}",
+                pay_core::instructions::LEDGER_TOPUP_INSTRUCTIONS
+            ),
+            None => base.to_string(),
+        }
+    }
+}
+
+// todo: runs `wallet-cli` synchronously at startup (about 1s for Node, up to
+// a 15s timeout), move it off the startup path if it delays MCP handshakes.
+fn detect_ledger_topup() -> Option<WalletCli> {
+    let wallet_cli = WalletCli::find_in(&std::env::var_os("PATH")?)?;
+    match wallet_cli.enrolled_profiles() {
+        Ok(profiles) if !profiles.is_empty() => {
+            tracing::info!(program = %wallet_cli.program().display(), "Ledger top-ups enabled");
+            Some(wallet_cli)
+        }
+        Ok(_) => {
+            tracing::info!("wallet-cli has no enrolled Agent Intent profile; Ledger top-ups off");
+            None
+        }
+        Err(err) => {
+            tracing::info!(%err, "wallet-cli unusable; Ledger top-ups off");
+            None
+        }
     }
 }
 
@@ -337,6 +394,22 @@ mod tests {
                     .contains("sell_inference")
             );
         }
+    }
+
+    #[test]
+    fn ledger_topup_instructions_only_when_wallet_cli_was_detected() {
+        let section = "# Ledger Top-Up";
+        let mut local = PayMcp::with_context(Arc::new(LocalContext::new()));
+        assert!(!local.get_info().instructions.unwrap().contains(section));
+
+        local.ledger_topup = Some(WalletCli::at("/usr/local/bin/wallet-cli"));
+        let instructions = local.get_info().instructions.unwrap();
+        assert!(instructions.contains(section));
+        assert!(instructions.contains("sell_inference"), "local text kept");
+
+        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()));
+        assert!(hosted.ledger_topup.is_none());
+        assert!(!hosted.get_info().instructions.unwrap().contains(section));
     }
 
     #[test]

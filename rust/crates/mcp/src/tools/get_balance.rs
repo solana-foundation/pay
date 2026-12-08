@@ -21,6 +21,7 @@ pub async fn run(
     params: Params,
     scope: &crate::context::CallScope,
     sell_inference_available: bool,
+    ledger_topup_available: bool,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
     // A forced network wins over the parameter, as it does for payments.
     let network = scope.network_override.clone().unwrap_or(params.network);
@@ -90,7 +91,10 @@ pub async fn run(
         && balances.tokens.iter().all(|t| t.raw_amount == 0)
         && balances.credits.iter().all(|c| c.raw_amount == 0);
     if nothing_to_spend {
-        lines.push(empty_balance_guidance(sell_inference_available).to_string());
+        lines.push(empty_balance_guidance(
+            sell_inference_available,
+            ledger_topup_available,
+        ));
     }
 
     Ok(CallToolResult::success(vec![
@@ -98,14 +102,22 @@ pub async fn run(
     ]))
 }
 
-fn empty_balance_guidance(sell_inference_available: bool) -> &'static str {
-    if sell_inference_available {
+fn empty_balance_guidance(sell_inference_available: bool, ledger_topup_available: bool) -> String {
+    let mut guidance = if sell_inference_available {
         "The balance is empty. Two ways to fund it: `topup` deposits stablecoins, \
          `sell_inference` earns them by serving this agent's inference for a while. \
          Offer both and let the user choose."
+            .to_string()
     } else {
-        "The balance is empty. Use `topup` to deposit stablecoins."
+        "The balance is empty. Use `topup` to deposit stablecoins.".to_string()
+    };
+    if ledger_topup_available {
+        guidance.push_str(
+            " For `topup`, offer `method: \"ledger\"` first (a USDC transfer the user approves \
+             on their Ledger), then `mobile_wallet` or `onramp`.",
+        );
     }
+    guidance
 }
 
 #[cfg(test)]
@@ -114,8 +126,21 @@ mod tests {
 
     #[test]
     fn funding_guidance_only_recommends_available_tools() {
-        assert!(empty_balance_guidance(true).contains("sell_inference"));
-        assert!(!empty_balance_guidance(false).contains("sell_inference"));
-        assert!(empty_balance_guidance(false).contains("topup"));
+        assert!(empty_balance_guidance(true, false).contains("sell_inference"));
+        assert!(!empty_balance_guidance(false, false).contains("sell_inference"));
+        assert!(empty_balance_guidance(false, false).contains("topup"));
+    }
+
+    #[test]
+    fn funding_guidance_puts_ledger_first_only_when_detected() {
+        for sell in [true, false] {
+            assert!(!empty_balance_guidance(sell, false).contains("ledger"));
+            let guidance = empty_balance_guidance(sell, true);
+            let ledger = guidance.find("\"ledger\"").expect("ledger offered");
+            let mobile = guidance
+                .find("mobile_wallet")
+                .expect("mobile_wallet offered");
+            assert!(ledger < mobile, "{guidance}");
+        }
     }
 }
