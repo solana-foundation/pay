@@ -34,7 +34,12 @@ import {
     TokenInstruction,
 } from '@solana-program/token';
 
-import { COMPUTE_BUDGET_PROGRAM_ADDRESS, SOL_DECIMALS, TOKEN_2022_PROGRAM_ADDRESS } from './constants.js';
+import {
+    COMPUTE_BUDGET_PROGRAM_ADDRESS,
+    LIGHTHOUSE_PROGRAM_ADDRESS,
+    SOL_DECIMALS,
+    TOKEN_2022_PROGRAM_ADDRESS,
+} from './constants.js';
 import type { Finality, Reference, TransferFields } from './types.js';
 import { amountToBaseUnits } from './utils/amount.js';
 import { normalizeReferences } from './utils/reference.js';
@@ -45,6 +50,15 @@ import { normalizeReferences } from './utils/reference.js';
 export class ValidateTransferError extends Error {
     name = 'ValidateTransferError';
 }
+
+/**
+ * Programs whose instructions wallets may append after the transfer: Compute Budget (priority fees) and Lighthouse
+ * (account assertions). Neither can move funds out of the sender's accounts.
+ */
+const SKIPPABLE_TRAILING_PROGRAMS: readonly Address[] = [
+    COMPUTE_BUDGET_PROGRAM_ADDRESS as Address,
+    LIGHTHOUSE_PROGRAM_ADDRESS as Address,
+];
 
 /** A decompiled instruction with accounts and data present. */
 type DecompiledInstruction = Instruction &
@@ -156,9 +170,9 @@ export async function validateTransfer(
     const meta = getMeta(response.meta);
     const { instructions, accountKeys } = parseTransaction({ transaction: response.transaction, meta });
 
-    // Filter out Compute Budget instructions
+    // Filter out instructions from programs that may be appended after the transfer
     const filteredInstructions = instructions.filter(
-        (i: Instruction) => i.programAddress !== COMPUTE_BUDGET_PROGRAM_ADDRESS,
+        (i: Instruction) => !SKIPPABLE_TRAILING_PROGRAMS.includes(i.programAddress),
     );
 
     // Transfer instruction must be the last instruction

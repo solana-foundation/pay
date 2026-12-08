@@ -12,3 +12,6 @@ export const SOL_DECIMALS = 9;
 
 /** @internal */
 export const COMPUTE_BUDGET_PROGRAM_ADDRESS = 'ComputeBudget111111111111111111111111111111';
+
+/** @internal Lighthouse, the account assertion program some wallets wrap transactions with. */
+export const LIGHTHOUSE_PROGRAM_ADDRESS = 'L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95';
