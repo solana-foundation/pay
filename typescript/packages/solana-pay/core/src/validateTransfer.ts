@@ -34,7 +34,7 @@ import {
     TokenInstruction,
 } from '@solana-program/token';
 
-import { SOL_DECIMALS, TOKEN_2022_PROGRAM_ADDRESS } from './constants.js';
+import { SOL_DECIMALS, TOKEN_2022_PROGRAM_ADDRESS, COMPUTE_BUDGET_PROGRAM_ADDRESS } from './constants.js';
 import type { Finality, Reference, TransferFields } from './types.js';
 import { amountToBaseUnits } from './utils/amount.js';
 import { normalizeReferences } from './utils/reference.js';
@@ -156,8 +156,11 @@ export async function validateTransfer(
     const meta = getMeta(response.meta);
     const { instructions, accountKeys } = parseTransaction({ transaction: response.transaction, meta });
 
+    // Filter out Compute Budget instructions
+    const filteredInstructions = instructions.filter((i: Instruction) => i.programAddress !== COMPUTE_BUDGET_PROGRAM_ADDRESS);
+
     // Transfer instruction must be the last instruction
-    const instruction = instructions.pop();
+    const instruction = filteredInstructions.pop();
     validateInstruction(instruction);
 
     const { pre, post, decimals } = splToken
@@ -168,7 +171,7 @@ export async function validateTransfer(
     if (post - pre < expected) throw new ValidateTransferError('amount not transferred');
 
     if (memo !== undefined) {
-        validateMemo(instructions.pop(), memo);
+        validateMemo(filteredInstructions.pop(), memo);
     }
 
     return response;

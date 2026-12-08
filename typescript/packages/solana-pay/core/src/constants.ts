@@ -9,3 +9,6 @@ export const HTTPS_PROTOCOL = 'https:';
 
 /** @internal */
 export const SOL_DECIMALS = 9;
+
+/** @internal */
+export const COMPUTE_BUDGET_PROGRAM_ADDRESS = 'ComputeBudget111111111111111111111111111111';
