@@ -34,7 +34,7 @@ import {
     TokenInstruction,
 } from '@solana-program/token';
 
-import { SOL_DECIMALS, TOKEN_2022_PROGRAM_ADDRESS, COMPUTE_BUDGET_PROGRAM_ADDRESS } from './constants.js';
+import { COMPUTE_BUDGET_PROGRAM_ADDRESS, SOL_DECIMALS, TOKEN_2022_PROGRAM_ADDRESS } from './constants.js';
 import type { Finality, Reference, TransferFields } from './types.js';
 import { amountToBaseUnits } from './utils/amount.js';
 import { normalizeReferences } from './utils/reference.js';
@@ -157,7 +157,9 @@ export async function validateTransfer(
     const { instructions, accountKeys } = parseTransaction({ transaction: response.transaction, meta });
 
     // Filter out Compute Budget instructions
-    const filteredInstructions = instructions.filter((i: Instruction) => i.programAddress !== COMPUTE_BUDGET_PROGRAM_ADDRESS);
+    const filteredInstructions = instructions.filter(
+        (i: Instruction) => i.programAddress !== COMPUTE_BUDGET_PROGRAM_ADDRESS,
+    );
 
     // Transfer instruction must be the last instruction
     const instruction = filteredInstructions.pop();
