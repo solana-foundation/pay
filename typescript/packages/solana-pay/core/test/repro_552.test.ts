@@ -154,4 +154,48 @@ describe('Issue #552 reproduction', () => {
             }),
         ).rejects.toThrow('invalid transfer');
     });
+
+    it('should throw when an unrelated instruction follows a skippable one', async () => {
+        const { getInstructionsFromCompiledTransactionMessage } = await import('@solana/kit');
+        (getInstructionsFromCompiledTransactionMessage as any).mockReturnValue([
+            {
+                programAddress: '11111111111111111111111111111111' as Address, // System Program
+                accounts: [
+                    { address: 'FnHyam9w4NZoWR6mKN1CuGBritdsEWZQa4Z4oawLZGxa' as Address },
+                    { address: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v' as Address },
+                ],
+                data: new Uint8Array([2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), // Transfer 0
+            },
+            {
+                programAddress: 'ComputeBudget111111111111111111111111111111' as Address,
+                accounts: [],
+                data: new Uint8Array([]),
+            },
+            {
+                programAddress: 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr' as Address, // Memo v3 (unrelated trailing)
+                accounts: [],
+                data: new TextEncoder().encode('test'),
+            },
+        ]);
+
+        const response = {
+            meta: {
+                err: null,
+                preBalances: [100n, 0n, 1n],
+                postBalances: [100n, 0n, 1n],
+            },
+            transaction: [
+                'AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAED253ynD68LT6pZYKXCxW2ZdXbKibEiRnYD8UPXLZkNuPG+nrzvtutOj1l82qryXQxsbvkwtL24OR8pgIDRS9dYQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAgIAAQwCAAAAAMqaOwAAAAA=',
+                'base64',
+            ],
+        };
+        const rpc = createMockRpc(response);
+
+        await expect(
+            validateTransfer(rpc, SIGNATURE, {
+                recipient: RECIPIENT,
+                amount: 0,
+            }),
+        ).rejects.toThrow('invalid transfer');
+    });
 });

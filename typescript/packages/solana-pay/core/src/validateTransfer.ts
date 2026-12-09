@@ -170,13 +170,18 @@ export async function validateTransfer(
     const meta = getMeta(response.meta);
     const { instructions, accountKeys } = parseTransaction({ transaction: response.transaction, meta });
 
-    // Filter out instructions from programs that may be appended after the transfer
-    const filteredInstructions = instructions.filter(
-        (i: Instruction) => !SKIPPABLE_TRAILING_PROGRAMS.includes(i.programAddress),
-    );
+    // Wallets may append Compute Budget / Lighthouse instructions after the transfer; drop them before
+    // locating the transfer. Only TRAILING instructions are skipped, so an appended instruction of an
+    // unrelated program still leaves that program as the last instruction and is rejected below.
+    while (
+        instructions.length > 0 &&
+        SKIPPABLE_TRAILING_PROGRAMS.includes(instructions[instructions.length - 1].programAddress)
+    ) {
+        instructions.pop();
+    }
 
     // Transfer instruction must be the last instruction
-    const instruction = filteredInstructions.pop();
+    const instruction = instructions.pop();
     validateInstruction(instruction);
 
     const { pre, post, decimals } = splToken
@@ -187,7 +192,7 @@ export async function validateTransfer(
     if (post - pre < expected) throw new ValidateTransferError('amount not transferred');
 
     if (memo !== undefined) {
-        validateMemo(filteredInstructions.pop(), memo);
+        validateMemo(instructions.pop(), memo);
     }
 
     return response;
