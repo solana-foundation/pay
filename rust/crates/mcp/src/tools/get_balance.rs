@@ -94,6 +94,7 @@ pub async fn run(
         lines.push(empty_balance_guidance(
             sell_inference_available,
             ledger_topup_available,
+            &network,
         ));
     }
 
@@ -102,7 +103,11 @@ pub async fn run(
     ]))
 }
 
-fn empty_balance_guidance(sell_inference_available: bool, ledger_topup_available: bool) -> String {
+fn empty_balance_guidance(
+    sell_inference_available: bool,
+    ledger_topup_available: bool,
+    network: &str,
+) -> String {
     let mut guidance = if sell_inference_available {
         "The balance is empty. Two ways to fund it: `topup` deposits stablecoins, \
          `sell_inference` earns them by serving this agent's inference for a while. \
@@ -111,7 +116,8 @@ fn empty_balance_guidance(sell_inference_available: bool, ledger_topup_available
     } else {
         "The balance is empty. Use `topup` to deposit stablecoins.".to_string()
     };
-    if ledger_topup_available {
+    // Ledger top-ups fund mainnet only.
+    if ledger_topup_available && network == pay_core::accounts::MAINNET_NETWORK {
         guidance.push_str(" For `topup`, offer `ledger` first, then `mobile_wallet` or `onramp`.");
     }
     guidance
@@ -123,21 +129,29 @@ mod tests {
 
     #[test]
     fn funding_guidance_only_recommends_available_tools() {
-        assert!(empty_balance_guidance(true, false).contains("sell_inference"));
-        assert!(!empty_balance_guidance(false, false).contains("sell_inference"));
-        assert!(empty_balance_guidance(false, false).contains("topup"));
+        assert!(empty_balance_guidance(true, false, "mainnet").contains("sell_inference"));
+        assert!(!empty_balance_guidance(false, false, "mainnet").contains("sell_inference"));
+        assert!(empty_balance_guidance(false, false, "mainnet").contains("topup"));
     }
 
     #[test]
     fn funding_guidance_puts_ledger_first_only_when_detected() {
         for sell in [true, false] {
-            assert!(!empty_balance_guidance(sell, false).contains("ledger"));
-            let guidance = empty_balance_guidance(sell, true);
+            assert!(!empty_balance_guidance(sell, false, "mainnet").contains("ledger"));
+            let guidance = empty_balance_guidance(sell, true, "mainnet");
             let ledger = guidance.find("`ledger`").expect("ledger offered");
             let mobile = guidance
                 .find("mobile_wallet")
                 .expect("mobile_wallet offered");
             assert!(ledger < mobile, "{guidance}");
+        }
+    }
+
+    #[test]
+    fn funding_guidance_offers_ledger_only_for_a_mainnet_balance() {
+        for network in ["localnet", "devnet"] {
+            let guidance = empty_balance_guidance(false, true, network);
+            assert!(!guidance.contains("ledger"), "{network}: {guidance}");
         }
     }
 }

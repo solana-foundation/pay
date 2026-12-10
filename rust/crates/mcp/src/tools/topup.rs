@@ -207,9 +207,12 @@ pub async fn run(
         Err(err) => return Ok(super::tool_error(format!("Failed to encode QR PNG: {err}"))),
     };
     let png_path = match scope.local_files.as_ref() {
-        Some(files) => match write_qr_png(files, params.method, &account.address, &png) {
-            Ok(path) => Some(path.to_string_lossy().to_string()),
-            Err(err) => return Ok(super::tool_error(format!("Failed to write QR PNG: {err}"))),
+        Some(files) => match png_path_or_error(
+            write_qr_png(files, params.method, &account.address, &png),
+            params.method,
+        ) {
+            Ok(path) => path,
+            Err(message) => return Ok(super::tool_error(message)),
         },
         None => None,
     };
@@ -413,6 +416,22 @@ fn format_usdc_amount(amount: f64) -> String {
         .trim_end_matches('0')
         .trim_end_matches('.')
         .to_string()
+}
+
+/// The saved QR PNG's path. A Ledger proposal already exists by then, so a
+/// failed save must not hide its review link.
+fn png_path_or_error(
+    saved: std::io::Result<std::path::PathBuf>,
+    method: TopupMethod,
+) -> Result<Option<String>, String> {
+    match saved {
+        Ok(path) => Ok(Some(path.to_string_lossy().to_string())),
+        Err(error) if matches!(method, TopupMethod::Ledger) => {
+            tracing::warn!(%error, "Failed to write the Ledger top-up QR PNG");
+            Ok(None)
+        }
+        Err(error) => Err(format!("Failed to write QR PNG: {error}")),
+    }
 }
 
 fn write_qr_png(
@@ -877,6 +896,16 @@ mod tests {
             url,
             "solana:11111111111111111111111111111111?spl-token=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
         );
+    }
+
+    #[test]
+    fn ledger_keeps_its_review_link_when_the_qr_png_cannot_be_saved() {
+        let failed = || Err(std::io::Error::other("disk full"));
+        assert_eq!(png_path_or_error(failed(), TopupMethod::Ledger), Ok(None));
+
+        // Control: other methods still report the failure.
+        let err = png_path_or_error(failed(), TopupMethod::MobileWallet).unwrap_err();
+        assert_eq!(err, "Failed to write QR PNG: disk full");
     }
 
     #[test]
