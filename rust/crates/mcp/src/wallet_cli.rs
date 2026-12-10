@@ -1,18 +1,17 @@
-//! Ledger Agent Intent top-ups. Pay runs the user's own `wallet-cli` to
-//! propose a stablecoin transfer to a Pay account; the user approves it on
-//! their Ledger. `wallet-cli agent-intent send` only proposes: it never signs
-//! or broadcasts, and Pay never installs `wallet-cli`.
+//! The user's own `wallet-cli`, which proposes Ledger Agent Intent transfers
+//! for `topup` with `method: "ledger"`. `agent-intent send` only proposes:
+//! the user approves on their Ledger. Pay never installs `wallet-cli`.
 
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
 /// The Agent Intent review app, for a proposal whose link `send` did not return.
-pub const REVIEW_APP_URL: &str = "https://app.agents.ledger.com/";
+pub(crate) const REVIEW_APP_URL: &str = "https://app.agents.ledger.com/";
 
 const LIST_TIMEOUT: Duration = Duration::from_secs(15);
 const SEND_TIMEOUT: Duration = Duration::from_secs(60);
@@ -23,15 +22,13 @@ const PROGRAM_NAMES: &[&str] = &["wallet-cli"];
 #[cfg(windows)]
 const PROGRAM_NAMES: &[&str] = &["wallet-cli.cmd", "wallet-cli.exe"];
 
-/// A `wallet-cli` executable found on this machine.
 #[derive(Clone, Debug)]
-pub struct WalletCli {
+pub(crate) struct WalletCli {
     program: PathBuf,
     dry_run: bool,
 }
 
-/// A stablecoin transfer to propose for review.
-pub struct TransferProposal<'a> {
+pub(crate) struct TransferProposal<'a> {
     pub profile: &'a str,
     /// Sender, as a `wallet-cli` session label such as `solana-1`.
     pub account: &'a str,
@@ -43,23 +40,17 @@ pub struct TransferProposal<'a> {
     pub description: &'a str,
 }
 
-/// What `agent-intent send` reported.
-#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ProposedTransfer {
+pub(crate) struct ProposedTransfer {
     /// Absent on a dry run, and `null` when the service did not return it.
     #[serde(default)]
     pub intent_id: Option<String>,
-    /// The review link to hand the user; absent or `null` like `intent_id`.
     #[serde(default)]
     pub deeplink: Option<String>,
     #[serde(default)]
     pub sender: Option<String>,
     pub recipient: String,
-    #[serde(default)]
-    pub display_amount: Option<String>,
-    #[serde(default)]
-    pub submitted: bool,
 }
 
 #[derive(Deserialize)]
@@ -99,36 +90,60 @@ struct FailureDetail {
 }
 
 impl WalletCli {
-    /// The `wallet-cli` in a `PATH`-style directory list, if any.
-    pub fn find_in(path: &OsStr) -> Option<Self> {
+    /// The `wallet-cli` on `PATH`, when it has an enrolled Agent Intent profile.
+    // TODO: runs wallet-cli synchronously (~1s, up to the 15s list timeout);
+    // move it off `pay mcp` startup if it delays MCP handshakes.
+    pub(crate) fn detect() -> Option<Self> {
+        let wallet_cli = Self::find_in(&std::env::var_os("PATH")?)?;
+        match wallet_cli.enrolled_profiles() {
+            Ok(profiles) if !profiles.is_empty() => {
+                tracing::info!(program = %wallet_cli.program.display(), "Ledger top-ups enabled");
+                Some(wallet_cli)
+            }
+            Ok(_) => {
+                tracing::info!(
+                    "wallet-cli has no enrolled Agent Intent profile; Ledger top-ups off"
+                );
+                None
+            }
+            Err(error) => {
+                tracing::info!(%error, "wallet-cli unusable; Ledger top-ups off");
+                None
+            }
+        }
+    }
+
+    /// The `wallet-cli` in a `PATH`-style list. Relative entries are skipped:
+    /// they resolve against whatever directory the server runs in.
+    fn find_in(path: &OsStr) -> Option<Self> {
         std::env::split_paths(path)
+            .filter(|dir| dir.is_absolute())
             .flat_map(|dir| PROGRAM_NAMES.iter().map(move |name| dir.join(name)))
             .find(|candidate| is_executable(candidate))
             .map(Self::at)
     }
 
-    pub fn at(program: impl Into<PathBuf>) -> Self {
+    pub(crate) fn at(program: impl Into<PathBuf>) -> Self {
         Self {
             program: program.into(),
             dry_run: false,
         }
     }
 
-    /// Validate proposals without submitting them (`send --dry-run`), for
-    /// checking the integration against a real `wallet-cli`.
-    pub fn dry_run(mut self) -> Self {
+    /// Validate proposals without submitting them (`send --dry-run`).
+    #[cfg(test)]
+    pub(crate) fn with_dry_run(mut self) -> Self {
         self.dry_run = true;
         self
     }
 
-    pub fn program(&self) -> &Path {
-        &self.program
-    }
-
     /// Ids of the enrolled production Agent Intent profiles.
-    pub fn enrolled_profiles(&self) -> Result<Vec<String>, String> {
-        let list: ProfileList =
-            self.run_json(&["agent-intent", "list", "--output", "json"], LIST_TIMEOUT)?;
+    pub(crate) fn enrolled_profiles(&self) -> Result<Vec<String>, String> {
+        let list: ProfileList = self.run_json(
+            &args(&["agent-intent", "list", "--output=json"]),
+            LIST_TIMEOUT,
+            "",
+        )?;
         Ok(list
             .profiles
             .into_iter()
@@ -138,9 +153,12 @@ impl WalletCli {
     }
 
     /// Labels of the Solana accounts in the `wallet-cli` session.
-    pub fn solana_accounts(&self) -> Result<Vec<String>, String> {
-        let session: Session =
-            self.run_json(&["session", "view", "--output", "json"], LIST_TIMEOUT)?;
+    pub(crate) fn solana_accounts(&self) -> Result<Vec<String>, String> {
+        let session: Session = self.run_json(
+            &args(&["session", "view", "--output=json"]),
+            LIST_TIMEOUT,
+            "",
+        )?;
         Ok(session
             .accounts
             .into_iter()
@@ -149,36 +167,34 @@ impl WalletCli {
             .collect())
     }
 
-    /// Propose `transfer` for review on the user's Ledger.
-    pub fn propose(&self, transfer: &TransferProposal<'_>) -> Result<ProposedTransfer, String> {
-        let amount = format!("{} {}", transfer.amount, transfer.ticker);
-        let mut args = vec![
-            "agent-intent",
-            "send",
-            "--profile",
-            transfer.profile,
-            "--account",
-            transfer.account,
-            "--to",
-            transfer.recipient,
-            "--amount",
-            &amount,
-            "--token",
-            transfer.mint,
-            "--description",
-            transfer.description,
-            "--output",
-            "json",
+    pub(crate) fn propose(
+        &self,
+        transfer: &TransferProposal<'_>,
+    ) -> Result<ProposedTransfer, String> {
+        // `--flag=value`: a value starting with `-` must not parse as a flag.
+        let mut send = vec![
+            "agent-intent".to_string(),
+            "send".to_string(),
+            format!("--profile={}", transfer.profile),
+            format!("--account={}", transfer.account),
+            format!("--to={}", transfer.recipient),
+            format!("--amount={} {}", transfer.amount, transfer.ticker),
+            format!("--token={}", transfer.mint),
+            format!("--description={}", transfer.description),
+            "--output=json".to_string(),
         ];
         if self.dry_run {
-            args.push("--dry-run");
+            send.push("--dry-run".to_string());
         }
-        let proposed: ProposedTransfer = self.run_json(&args, SEND_TIMEOUT)?;
-        // The recipient is the one thing an agent could get wrong; refuse a
-        // proposal that does not pay the account we asked for.
+        let proposed: ProposedTransfer = self.run_json(
+            &send,
+            SEND_TIMEOUT,
+            " Its result is unknown: check the Agent Intent app before proposing again.",
+        )?;
+        // Funds go to the recipient wallet-cli echoes; refuse anything but ours.
         if proposed.recipient != transfer.recipient {
             return Err(format!(
-                "wallet-cli proposed a transfer to {} instead of {}; reject it in the Agent Intent app",
+                "wallet-cli proposed a transfer to {} instead of {}; reject it in the Agent Intent app.",
                 proposed.recipient, transfer.recipient
             ));
         }
@@ -187,10 +203,18 @@ impl WalletCli {
 
     fn run_json<T: serde::de::DeserializeOwned>(
         &self,
-        args: &[&str],
+        args: &[String],
         timeout: Duration,
+        timeout_note: &str,
     ) -> Result<T, String> {
-        let output = self.run(args, timeout)?;
+        let command = args[..2].join(" ");
+        let output = self.run(args, timeout).map_err(|error| match error {
+            RunError::TimedOut => format!(
+                "`wallet-cli {command}` timed out after {}s.{timeout_note}",
+                timeout.as_secs()
+            ),
+            RunError::Io(error) => format!("Failed to run {}: {error}", self.program.display()),
+        })?;
         if !output.success {
             let message = serde_json::from_slice::<Failure>(&output.stdout)
                 .map(|f| f.error.message)
@@ -204,27 +228,27 @@ impl WalletCli {
                     };
                     text.trim().chars().take(MAX_ERROR_CHARS).collect()
                 });
-            return Err(format!(
-                "wallet-cli {} failed: {message}",
-                args[..2].join(" ")
-            ));
+            return Err(format!("`wallet-cli {command}` failed: {message}"));
         }
-        serde_json::from_slice(&output.stdout).map_err(|err| {
-            format!(
-                "wallet-cli {} printed unexpected output: {err}",
-                args[..2].join(" ")
-            )
-        })
+        serde_json::from_slice(&output.stdout)
+            .map_err(|error| format!("`wallet-cli {command}` printed unexpected output: {error}"))
     }
 
-    fn run(&self, args: &[&str], timeout: Duration) -> Result<RunOutput, String> {
-        let mut child = Command::new(&self.program)
+    fn run(&self, args: &[String], timeout: Duration) -> Result<RunOutput, RunError> {
+        let mut command = Command::new(&self.program);
+        command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| format!("Failed to run {}: {err}", self.program.display()))?;
+            .stderr(Stdio::piped());
+        // `wallet-cli` is a Node shim that runs a native binary: its own
+        // process group lets a timeout stop both.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command.spawn().map_err(RunError::Io)?;
         // Drain both pipes while waiting, so a chatty child cannot block.
         let stdout = drain(child.stdout.take());
         let stderr = drain(child.stderr.take());
@@ -236,15 +260,13 @@ impl WalletCli {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!(
-                        "wallet-cli {} timed out after {}s",
-                        args[..2].join(" "),
-                        timeout.as_secs()
-                    ));
+                    kill(&mut child);
+                    return Err(RunError::TimedOut);
                 }
-                Err(err) => return Err(format!("Failed to wait for wallet-cli: {err}")),
+                Err(error) => {
+                    kill(&mut child);
+                    return Err(RunError::Io(error));
+                }
             }
         };
         Ok(RunOutput {
@@ -255,10 +277,29 @@ impl WalletCli {
     }
 }
 
+enum RunError {
+    TimedOut,
+    Io(std::io::Error),
+}
+
 struct RunOutput {
     success: bool,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+}
+
+fn args(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| item.to_string()).collect()
+}
+
+fn kill(child: &mut Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: `pid` leads the process group `run` created for this child.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
@@ -285,11 +326,11 @@ fn is_executable(path: &Path) -> bool {
 }
 
 /// Install `script` as an executable `program` from a child process. Writing
-/// it from a multi-threaded test process would let a concurrent fork inherit
+/// it from the multi-threaded test process would let a concurrent fork inherit
 /// the write descriptor, and executing a file open for writing fails with
 /// "Text file busy".
-#[cfg(all(unix, any(test, feature = "test-support")))]
-pub fn install_fake_program(program: &Path, script: &str) {
+#[cfg(all(test, unix))]
+pub(crate) fn install_fake_program(program: &Path, script: &str) {
     let source = program.with_extension("src");
     std::fs::write(&source, script).expect("write fake program source");
     let status = Command::new("install")
@@ -354,7 +395,21 @@ mod tests {
 
         fake(&dir, "{}", 0);
         let found = WalletCli::find_in(&path).expect("executable wallet-cli");
-        assert_eq!(found.program(), dir.path().join("wallet-cli"));
+        assert_eq!(found.program, dir.path().join("wallet-cli"));
+    }
+
+    #[test]
+    fn skips_relative_path_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        fake(&dir, "{}", 0);
+        let cwd = std::env::current_dir().unwrap();
+        let up: PathBuf = cwd.components().skip(1).map(|_| "..").collect();
+        let relative = up.join(dir.path().strip_prefix("/").unwrap());
+        // Control: the relative entry does reach the executable.
+        assert!(relative.is_relative() && is_executable(&relative.join("wallet-cli")));
+
+        let path = std::env::join_paths([relative]).unwrap();
+        assert!(WalletCli::find_in(&path).is_none());
     }
 
     #[test]
@@ -372,7 +427,7 @@ mod tests {
         assert_eq!(cli.enrolled_profiles().unwrap(), vec!["a".to_string()]);
         assert_eq!(
             recorded_args(&dir),
-            ["agent-intent", "list", "--output", "json"]
+            ["agent-intent", "list", "--output=json"]
         );
     }
 
@@ -406,28 +461,44 @@ mod tests {
             proposed.deeplink.as_deref(),
             Some("https://app.agents.ledger.com/i/int-1")
         );
-        assert!(proposed.submitted);
-        let args = recorded_args(&dir);
         assert_eq!(
-            args,
+            recorded_args(&dir),
             [
                 "agent-intent",
                 "send",
-                "--profile",
-                "agent-1",
-                "--account",
-                "solana-1",
-                "--to",
-                RECIPIENT,
-                "--amount",
-                "5 USDC",
-                "--token",
-                MINT,
-                "--description",
-                "Top up Pay",
-                "--output",
-                "json",
+                "--profile=agent-1",
+                "--account=solana-1",
+                &format!("--to={RECIPIENT}"),
+                "--amount=5 USDC",
+                &format!("--token={MINT}"),
+                "--description=Top up Pay",
+                "--output=json",
             ]
+        );
+    }
+
+    #[test]
+    fn keeps_a_flag_like_value_as_a_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = fake(
+            &dir,
+            &format!(r#"{{"status":"success","recipient":"{RECIPIENT}"}}"#),
+            0,
+        );
+        let injected = TransferProposal {
+            account: "--from=So11111111111111111111111111111111111111112",
+            ..transfer()
+        };
+        cli.propose(&injected).unwrap();
+        let args = recorded_args(&dir);
+        assert!(
+            args.contains(
+                &"--account=--from=So11111111111111111111111111111111111111112".to_string()
+            )
+        );
+        assert!(
+            !args.iter().any(|arg| arg.starts_with("--from")),
+            "{args:?}"
         );
     }
 
@@ -451,12 +522,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cli = fake(
             &dir,
-            &format!(r#"{{"status":"success","recipient":"{RECIPIENT}","submitted":false,"dryRun":true}}"#),
+            &format!(r#"{{"status":"success","recipient":"{RECIPIENT}","dryRun":true}}"#),
             0,
         )
-        .dry_run();
-        let proposed = cli.propose(&transfer()).unwrap();
-        assert!(!proposed.submitted);
+        .with_dry_run();
+        cli.propose(&transfer()).unwrap();
         assert_eq!(
             recorded_args(&dir).last().map(String::as_str),
             Some("--dry-run")
@@ -468,7 +538,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cli = fake(
             &dir,
-            r#"{"status":"success","intentId":"int-1","recipient":"So11111111111111111111111111111111111111112","submitted":true}"#,
+            r#"{"status":"success","intentId":"int-1","recipient":"So11111111111111111111111111111111111111112"}"#,
             0,
         );
         let err = cli.propose(&transfer()).unwrap_err();
@@ -486,7 +556,7 @@ mod tests {
         let err = cli.propose(&transfer()).unwrap_err();
         assert_eq!(
             err,
-            "wallet-cli agent-intent send failed: No account labeled \"x\" in session."
+            "`wallet-cli agent-intent send` failed: No account labeled \"x\" in session."
         );
     }
 
@@ -505,29 +575,58 @@ mod tests {
         assert!(err.starts_with("Failed to run"), "{err}");
     }
 
-    /// Tracer bullet against the real `wallet-cli` on `PATH`, without
-    /// submitting anything: `PAY_LEDGER_E2E_PROFILE` and
-    /// `PAY_LEDGER_E2E_ACCOUNT` name an enrolled profile and a Solana session
-    /// label. Run with `cargo test -p pay-core real_wallet_cli -- --ignored`.
+    /// Alive and not a zombie: in a container, an orphan's new parent may
+    /// never reap it.
+    fn is_running(pid: i32) -> bool {
+        // SAFETY: signal 0 only checks whether `pid` exists.
+        let exists = unsafe { libc::kill(pid, 0) } == 0;
+        let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            stat.rsplit(") ")
+                .next()
+                .is_some_and(|rest| rest.starts_with('Z'))
+        });
+        exists && !zombie
+    }
+
     #[test]
-    #[ignore = "needs a local wallet-cli with an enrolled Agent Intent profile"]
-    fn real_wallet_cli_dry_run() {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let cli = WalletCli::find_in(&path)
-            .expect("wallet-cli on PATH")
-            .dry_run();
-        let profile = std::env::var("PAY_LEDGER_E2E_PROFILE").expect("PAY_LEDGER_E2E_PROFILE");
-        let account = std::env::var("PAY_LEDGER_E2E_ACCOUNT").expect("PAY_LEDGER_E2E_ACCOUNT");
-        assert!(cli.enrolled_profiles().unwrap().contains(&profile));
-        assert!(cli.solana_accounts().unwrap().contains(&account));
-        let proposed = cli
-            .propose(&TransferProposal {
-                profile: &profile,
-                account: &account,
-                ..transfer()
-            })
+    fn timeout_stops_the_whole_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("wallet-cli");
+        let grandchild = dir.path().join("grandchild");
+        // Like the Node shim, the program runs another process and waits.
+        install_fake_program(
+            &program,
+            &format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nwait\n",
+                grandchild.display()
+            ),
+        );
+        let cli = WalletCli::at(program);
+
+        let err = cli
+            .run_json::<serde_json::Value>(
+                &args(&["agent-intent", "send"]),
+                Duration::from_secs(1),
+                " Check the app.",
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            "`wallet-cli agent-intent send` timed out after 1s. Check the app."
+        );
+
+        let pid: i32 = std::fs::read_to_string(&grandchild)
+            .unwrap()
+            .trim()
+            .parse()
             .unwrap();
-        assert!(!proposed.submitted);
-        assert_eq!(proposed.recipient, RECIPIENT);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while is_running(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "grandchild {pid} outlived the timeout"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

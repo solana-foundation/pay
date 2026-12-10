@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::context::{CurlReach, LocalContext, PayContext};
 use crate::detached::Detached;
 use crate::tools;
-use pay_core::agent_intent::WalletCli;
+use crate::wallet_cli::WalletCli;
 use pay_core::client::fetch::OutboundPolicy;
 
 pub struct PayMcp {
@@ -26,8 +26,7 @@ pub struct PayMcp {
     detached: Arc<Detached>,
     /// Where this server runs, which decides how `curl` is listed.
     hosting: Hosting,
-    /// The user's `wallet-cli`, when it can propose Ledger top-ups. Only a
-    /// server on the user's machine looks for it.
+    /// The user's `wallet-cli`, when it can propose Ledger top-ups.
     ledger_topup: Option<WalletCli>,
 }
 
@@ -149,7 +148,7 @@ fn retitle(tool: &mut rmcp::model::Tool, title: &str) {
 impl PayMcp {
     /// The server `pay mcp` runs: this machine's accounts and prompts.
     pub fn new() -> Self {
-        Self::with_context(Arc::new(LocalContext::new())).with_detected_ledger_topup()
+        Self::with_context(Arc::new(LocalContext::new()))
     }
 
     /// A server whose calls are resolved by `context`, with local tools enabled.
@@ -190,16 +189,29 @@ impl PayMcp {
         }
         server.catalog_outbound = OutboundPolicy::PublicInternetOnly;
         server.hosting = Hosting::Hosted;
-        server.ledger_topup = None;
         server
     }
 
     /// Offer Ledger top-ups when this machine's `wallet-cli` has an enrolled
-    /// Agent Intent profile. Runs `wallet-cli` once, so call it only for a
-    /// server on the user's machine.
-    pub fn with_detected_ledger_topup(mut self) -> Self {
-        self.ledger_topup = detect_ledger_topup();
+    /// Agent Intent profile. Runs `wallet-cli`, so only `pay mcp` calls it.
+    pub(crate) fn with_detected_ledger_topup(mut self) -> Self {
+        self.ledger_topup = WalletCli::detect();
         self
+    }
+
+    fn instructions(&self) -> String {
+        let base = if self.tool_router.has_route("sell_inference") {
+            pay_core::instructions::INSTRUCTIONS
+        } else {
+            pay_core::instructions::HOSTED_INSTRUCTIONS
+        };
+        match self.ledger_topup {
+            Some(_) => format!(
+                "{base}\n{}",
+                pay_core::instructions::LEDGER_TOPUP_INSTRUCTIONS
+            ),
+            None => base.to_string(),
+        }
     }
 
     #[tool(
@@ -417,9 +429,8 @@ create a QR code for adding funds to Pay. The user must choose the top-up method
 code, or `ledger` to propose a USDC transfer from their Ledger (only when the
 server instructions say Ledger top-ups are set up). When `method` is `onramp`,
 the user must also specify the provider (`coinbase`, `paypal`, or `venmo`).
-This tool never moves funds: `ledger` only proposes a transfer the user approves
-on their device, and the other methods only render the QR PNG and return the
-funding address.
+This tool never moves funds: it returns a QR PNG and the funding address, and
+`ledger` only proposes a transfer the user approves on their Ledger.
 "#
     )]
     async fn topup(
@@ -555,43 +566,6 @@ impl ServerHandler for PayMcp {
                     .with_icons(pay_icons()),
             )
             .with_instructions(self.instructions())
-    }
-}
-
-impl PayMcp {
-    fn instructions(&self) -> String {
-        let base = if self.tool_router.has_route("sell_inference") {
-            pay_core::instructions::INSTRUCTIONS
-        } else {
-            pay_core::instructions::HOSTED_INSTRUCTIONS
-        };
-        match self.ledger_topup {
-            Some(_) => format!(
-                "{base}\n{}",
-                pay_core::instructions::LEDGER_TOPUP_INSTRUCTIONS
-            ),
-            None => base.to_string(),
-        }
-    }
-}
-
-// todo: runs `wallet-cli` synchronously at startup (about 1s for Node, up to
-// a 15s timeout), move it off the startup path if it delays MCP handshakes.
-fn detect_ledger_topup() -> Option<WalletCli> {
-    let wallet_cli = WalletCli::find_in(&std::env::var_os("PATH")?)?;
-    match wallet_cli.enrolled_profiles() {
-        Ok(profiles) if !profiles.is_empty() => {
-            tracing::info!(program = %wallet_cli.program().display(), "Ledger top-ups enabled");
-            Some(wallet_cli)
-        }
-        Ok(_) => {
-            tracing::info!("wallet-cli has no enrolled Agent Intent profile; Ledger top-ups off");
-            None
-        }
-        Err(err) => {
-            tracing::info!(%err, "wallet-cli unusable; Ledger top-ups off");
-            None
-        }
     }
 }
 

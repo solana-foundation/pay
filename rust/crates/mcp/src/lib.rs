@@ -8,6 +8,7 @@ pub mod permissions;
 pub mod policy;
 mod server;
 mod tools;
+mod wallet_cli;
 
 pub use auth::ElicitationAuth;
 pub use context::{

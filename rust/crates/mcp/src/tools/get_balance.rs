@@ -112,10 +112,7 @@ fn empty_balance_guidance(sell_inference_available: bool, ledger_topup_available
         "The balance is empty. Use `topup` to deposit stablecoins.".to_string()
     };
     if ledger_topup_available {
-        guidance.push_str(
-            " For `topup`, offer `method: \"ledger\"` first (a USDC transfer the user approves \
-             on their Ledger), then `mobile_wallet` or `onramp`.",
-        );
+        guidance.push_str(" For `topup`, offer `ledger` first, then `mobile_wallet` or `onramp`.");
     }
     guidance
 }
@@ -136,7 +133,7 @@ mod tests {
         for sell in [true, false] {
             assert!(!empty_balance_guidance(sell, false).contains("ledger"));
             let guidance = empty_balance_guidance(sell, true);
-            let ledger = guidance.find("\"ledger\"").expect("ledger offered");
+            let ledger = guidance.find("`ledger`").expect("ledger offered");
             let mobile = guidance
                 .find("mobile_wallet")
                 .expect("mobile_wallet offered");
