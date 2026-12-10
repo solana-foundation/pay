@@ -1,6 +1,5 @@
 // Shared modules
 pub mod accounts;
-pub mod agent_intent;
 mod b58;
 pub mod backend;
 pub mod config;

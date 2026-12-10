@@ -2,30 +2,25 @@ use std::io::Write;
 
 use base64::{Engine as _, engine::general_purpose};
 use flate2::{Compression, write::ZlibEncoder};
-use pay_core::agent_intent::{ProposedTransfer, TransferProposal, WalletCli};
 use qrcode::{Color as QrColor, QrCode};
 use rmcp::model::CallToolResult;
 use rmcp::schemars;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::wallet_cli::{ProposedTransfer, TransferProposal, WalletCli};
+
 const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const DEFAULT_AMOUNT_USDC: f64 = 5.0;
 const DEFAULT_PIXELS_PER_MODULE: u32 = 8;
 const QUIET_ZONE_MODULES: u32 = 4;
 
-const LEDGER_UNAVAILABLE: &str = "Ledger top-ups need `wallet-cli` with an enrolled Ledger Agent \
-     Intent profile on the machine that runs a local Pay MCP server. Use `mobile_wallet` or \
-     `onramp` instead.";
-const LEDGER_INSTRUCTIONS: &str = "Send the user target_url. They review the transfer and approve \
-     it on their Ledger; nothing moves until they do. When they reply, call get_balance to confirm \
-     the USDC arrived before retrying the paid call.";
-const LEDGER_DESCRIPTION: &str = "Top up the Pay agent budget";
+const LEDGER_UNAVAILABLE: &str = "Ledger top-ups need `wallet-cli` with an enrolled Agent Intent \
+     profile on the machine running `pay mcp`. Use `mobile_wallet` or `onramp` instead.";
+const LEDGER_INSTRUCTIONS: &str = "Send the user target_url to approve the transfer on their Ledger; \
+     when they reply, call get_balance before retrying the paid call.";
+const LEDGER_DESCRIPTION: &str = "Top up Pay";
 
-/// How the user funds the Pay account: `mobile_wallet` (Solana Pay USDC QR
-/// code), `onramp` (provider URL), or `ledger` (a USDC transfer from the
-/// user's Ledger, proposed through Ledger Agent Intent and approved on the
-/// device; only on a local server where `wallet-cli` has an enrolled profile).
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TopupMethod {
@@ -72,10 +67,8 @@ impl OnrampProvider {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct Params {
-    /// Top-up flow to render. Use mobile_wallet for a Solana Pay USDC request, onramp for a
-    /// provider URL, or ledger to propose a USDC transfer the user approves on their Ledger
-    /// (returns the review link in `target_url` and the `intent_id`; nothing moves until the
-    /// user approves, so confirm with `get_balance` after they reply).
+    /// Top-up flow. Use mobile_wallet for a Solana Pay USDC request, onramp for a provider URL,
+    /// or ledger to propose a USDC transfer the user approves on their Ledger.
     pub method: TopupMethod,
     /// Required when method is onramp. Supported values: coinbase, paypal, venmo.
     #[serde(default)]
@@ -85,16 +78,14 @@ pub struct Params {
     #[serde(default)]
     pub account: Option<String>,
     /// USDC amount for mobile_wallet and ledger. Defaults to 5. Use 0 to omit the amount
-    /// (mobile_wallet only; ledger needs more than 0).
+    /// (mobile_wallet only).
     #[serde(default)]
     pub amount_usdc: Option<f64>,
-    /// Ledger only: the enrolled Agent Intent profile that proposes the transfer. Optional when
-    /// exactly one is enrolled; otherwise ask the user to pick one of the listed profiles.
+    /// Ledger only: Agent Intent profile id. Optional when only one is enrolled.
     #[serde(default)]
     pub ledger_profile: Option<String>,
-    /// Ledger only: the Solana account on the user's Ledger that sends the USDC, as a
-    /// wallet-cli label such as `solana-1`. When missing, the tool lists the choices for the
-    /// user to pick from.
+    /// Ledger only: sending Solana account on the user's Ledger, as a wallet-cli label such as
+    /// solana-1. Omit it to list the choices.
     #[serde(default)]
     pub ledger_account: Option<String>,
     /// QR PNG scale. Defaults to 8 pixels per QR module; valid range is 1..=32.
@@ -204,7 +195,7 @@ pub async fn run(
                 None,
                 proposed
                     .deeplink
-                    .unwrap_or_else(|| pay_core::agent_intent::REVIEW_APP_URL.to_string()),
+                    .unwrap_or_else(|| crate::wallet_cli::REVIEW_APP_URL.to_string()),
                 Some(amount_usdc),
                 LEDGER_INSTRUCTIONS,
             )
@@ -269,29 +260,26 @@ async fn propose_ledger_topup(
     let mainnet = pay_core::accounts::MAINNET_NETWORK;
     if let Some(network) = scope.network_override.as_deref().filter(|n| *n != mainnet) {
         return Err(format!(
-            "Ledger top-ups fund mainnet Pay accounts only; this server is forced to {network}."
+            "Ledger top-ups fund mainnet Pay accounts only; this server enforces {network}."
         ));
     }
     if !is_configured_mainnet_address(&account.address, accounts) {
         return Err(format!(
-            "Ledger top-ups only fund a mainnet Pay account configured on this machine; `{}` is \
-             not one. Run `pay account list` to see them.",
+            "Ledger top-ups fund Pay accounts configured on this machine only; `{}` is not one. \
+             Run `pay account list` to see them.",
             account.label
         ));
     }
-    if amount_usdc <= 0.0 {
-        return Err("`amount_usdc` must be greater than 0 for `ledger`".to_string());
+    let amount = format_usdc_amount(amount_usdc);
+    if amount == "0" {
+        return Err("`amount_usdc` must be at least 0.000001 for `ledger`".to_string());
     }
 
     let profile = params.ledger_profile.clone();
     let sender = params.ledger_account.clone();
     let recipient = account.address.clone();
-    let amount = format_usdc_amount(amount_usdc);
     tokio::task::spawn_blocking(move || {
-        let profile = match profile {
-            Some(profile) => profile,
-            None => only_enrolled_profile(&wallet_cli)?,
-        };
+        let profile = choose_profile(profile, wallet_cli.enrolled_profiles()?)?;
         let Some(sender) = sender else {
             return Err(missing_sender(&wallet_cli.solana_accounts()?, &profile));
         };
@@ -323,17 +311,27 @@ fn is_configured_mainnet_address(
         })
 }
 
-fn only_enrolled_profile(wallet_cli: &WalletCli) -> Result<String, String> {
-    let mut profiles = wallet_cli.enrolled_profiles()?;
-    match profiles.len() {
-        0 => Err(format!(
-            "No Ledger Agent Intent profile is enrolled in wallet-cli. {LEDGER_UNAVAILABLE}"
+/// The requested profile when it is enrolled, or the only enrolled one.
+fn choose_profile(requested: Option<String>, mut enrolled: Vec<String>) -> Result<String, String> {
+    if enrolled.is_empty() {
+        return Err(
+            "No Agent Intent profile is enrolled in `wallet-cli` any more. Use `mobile_wallet` \
+             or `onramp` instead."
+                .to_string(),
+        );
+    }
+    match requested {
+        Some(profile) if enrolled.contains(&profile) => Ok(profile),
+        None if enrolled.len() == 1 => Ok(enrolled.remove(0)),
+        Some(profile) => Err(format!(
+            "`{profile}` is not an enrolled Agent Intent profile. Ask the user which one to use: \
+             {}. Pass it as `ledger_profile`.",
+            enrolled.join(", ")
         )),
-        1 => Ok(profiles.remove(0)),
-        _ => Err(format!(
-            "Several Ledger Agent Intent profiles are enrolled: {}. Ask the user which one to \
-             use and pass it as `ledger_profile`.",
-            profiles.join(", ")
+        None => Err(format!(
+            "Several Agent Intent profiles are enrolled. Ask the user which one to use: {}. Pass \
+             it as `ledger_profile`.",
+            enrolled.join(", ")
         )),
     }
 }
@@ -341,14 +339,13 @@ fn only_enrolled_profile(wallet_cli: &WalletCli) -> Result<String, String> {
 fn missing_sender(choices: &[String], profile: &str) -> String {
     if choices.is_empty() {
         format!(
-            "No Solana account is in the wallet-cli session. Run `wallet-cli agent-intent sync \
-             --profile {profile}`, then ask the user which account sends the USDC and pass it \
-             as `ledger_account`."
+            "No Solana account is in the `wallet-cli` session. Run `wallet-cli agent-intent sync \
+             --profile {profile}`, then call `topup` again."
         )
     } else {
         format!(
-            "Ask the user which Solana account on their Ledger sends the USDC ({}) and pass it \
-             as `ledger_account`, with `ledger_profile` `{profile}`.",
+            "Ask the user which Ledger account sends the USDC: {}. Pass it as `ledger_account` \
+             with `ledger_profile` `{profile}`.",
             choices.join(", ")
         )
     }
@@ -562,10 +559,7 @@ mod tests {
                      esac\n",
                     calls = calls.display()
                 );
-                pay_core::agent_intent::install_fake_program(
-                    &dir.path().join("wallet-cli"),
-                    &script,
-                );
+                crate::wallet_cli::install_fake_program(&dir.path().join("wallet-cli"), &script);
                 Self { dir }
             }
 
@@ -679,9 +673,9 @@ mod tests {
             assert_eq!(
                 fake.sends(),
                 [format!(
-                    "agent-intent send --profile p1 --account solana-1 --to {PAY_ADDRESS} \
-                     --amount 5 USDC --token {USDC_MINT} --description {LEDGER_DESCRIPTION} \
-                     --output json"
+                    "agent-intent send --profile=p1 --account=solana-1 --to={PAY_ADDRESS} \
+                     --amount=5 USDC --token={USDC_MINT} --description={LEDGER_DESCRIPTION} \
+                     --output=json"
                 )]
             );
         }
@@ -693,7 +687,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            assert_eq!(json["target_url"], pay_core::agent_intent::REVIEW_APP_URL);
+            assert_eq!(json["target_url"], crate::wallet_cli::REVIEW_APP_URL);
             assert!(json.get("intent_id").is_none(), "{json}");
         }
 
@@ -713,7 +707,7 @@ mod tests {
             let err = call(foreign, &pay_scope(), Some(&fake.cli()))
                 .await
                 .unwrap_err();
-            assert!(err.contains("configured on this machine"), "{err}");
+            assert!(err.contains("configured on this machine only"), "{err}");
             assert!(fake.calls().is_empty(), "wallet-cli must not run");
 
             // Control: the configured account's own address is accepted.
@@ -726,17 +720,29 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn needs_an_amount_above_zero() {
+        async fn needs_an_amount_of_at_least_one_millionth() {
             let fake = FakeWalletCli::proposing(&proposed(r#""int-1""#, r#""https://x""#));
-            let zero = Params {
-                amount_usdc: Some(0.0),
+            for amount in [0.0, 0.0000004] {
+                let tiny = Params {
+                    amount_usdc: Some(amount),
+                    ..params()
+                };
+                let err = call(tiny, &pay_scope(), Some(&fake.cli()))
+                    .await
+                    .unwrap_err();
+                assert!(err.contains("at least 0.000001"), "{amount}: {err}");
+            }
+            assert!(fake.calls().is_empty());
+
+            // Control: the smallest amount wallet-cli can express is proposed.
+            let smallest = Params {
+                amount_usdc: Some(0.000001),
                 ..params()
             };
-            let err = call(zero, &pay_scope(), Some(&fake.cli()))
+            call(smallest, &pay_scope(), Some(&fake.cli()))
                 .await
-                .unwrap_err();
-            assert!(err.contains("greater than 0"), "{err}");
-            assert!(fake.calls().is_empty());
+                .unwrap();
+            assert!(fake.sends()[0].contains("--amount=0.000001 USDC"));
         }
 
         #[tokio::test]
@@ -765,15 +771,28 @@ mod tests {
             );
             assert!(fake.sends().is_empty());
 
-            // Control: naming one proposes with it, without listing profiles.
+            // Control: naming an enrolled one proposes with it.
             let fake = FakeWalletCli::new(TWO_PROFILES, &proposed("null", "null"), 0);
             let chosen = Params {
                 ledger_profile: Some("p2".to_string()),
                 ..params()
             };
             call(chosen, &pay_scope(), Some(&fake.cli())).await.unwrap();
-            assert_eq!(fake.calls().len(), 1);
-            assert!(fake.sends()[0].contains("--profile p2"));
+            assert!(fake.sends()[0].contains("--profile=p2"));
+        }
+
+        #[tokio::test]
+        async fn refuses_a_profile_that_is_not_enrolled() {
+            let fake = FakeWalletCli::proposing(&proposed(r#""int-1""#, r#""https://x""#));
+            let expired = Params {
+                ledger_profile: Some("old".to_string()),
+                ..params()
+            };
+            let err = call(expired, &pay_scope(), Some(&fake.cli()))
+                .await
+                .unwrap_err();
+            assert!(err.contains("`old` is not an enrolled"), "{err}");
+            assert!(fake.sends().is_empty());
         }
 
         #[tokio::test]
@@ -787,7 +806,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(
-                err.contains("(solana-1, solana-2)") && err.contains("`ledger_account`"),
+                err.contains(": solana-1, solana-2.") && err.contains("`ledger_account`"),
                 "{err}"
             );
             assert!(!err.contains("ethereum-1"), "{err}");
@@ -807,17 +826,14 @@ mod tests {
             assert!(err.contains("No account labeled"), "{err}");
         }
 
-        /// Tracer bullet through the real `wallet-cli` on `PATH`, with
-        /// `send --dry-run` so nothing is submitted. Set
-        /// `PAY_LEDGER_E2E_PROFILE` and `PAY_LEDGER_E2E_ACCOUNT`, then run
-        /// `cargo test -p pay-mcp real_wallet_cli -- --ignored --nocapture`.
+        /// Through the real `wallet-cli` with `send --dry-run`, so nothing is
+        /// submitted. Set `PAY_LEDGER_E2E_PROFILE` and `PAY_LEDGER_E2E_ACCOUNT`.
         #[tokio::test]
-        #[ignore = "needs a local wallet-cli with an enrolled Agent Intent profile"]
+        #[ignore = "requires a local wallet-cli with an enrolled Agent Intent profile"]
         async fn real_wallet_cli_dry_run() {
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            let cli = WalletCli::find_in(&path)
-                .expect("wallet-cli on PATH")
-                .dry_run();
+            let cli = WalletCli::detect()
+                .expect("wallet-cli with an enrolled profile")
+                .with_dry_run();
             let real = Params {
                 amount_usdc: Some(1.0),
                 ledger_profile: std::env::var("PAY_LEDGER_E2E_PROFILE").ok(),
