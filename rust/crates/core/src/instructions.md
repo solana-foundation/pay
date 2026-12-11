@@ -18,9 +18,9 @@ Never answer "Can pay do X" from memory; check `list_catalog`.
   redirects. For multipart requests, use one filesystem-authorized command:
   `pay fetch <URL> --method POST --form NAME=VALUE --form-file NAME=PATH`.
 - Balance or funds question: call `get_balance()`.
-- Top-up, deposit, add funds, or QR code for funding Pay: call `topup`; require
-  the user to choose `mobile_wallet` or `onramp`, and require an onramp provider
-  when using `onramp`.
+- Top-up, deposit, add funds, or QR code for funding Pay: call `topup`; let the
+  user choose `mobile_wallet` or `onramp` (or `ledger` when the Ledger Top-Up
+  section below is present), and require an onramp provider for `onramp`.
 - Balance empty or too low for the task: explain the shortfall and offer
   `topup` to deposit stablecoins.
 - Provider authoring or review: call `create_skill({content})`.
