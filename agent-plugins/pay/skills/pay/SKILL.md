@@ -37,7 +37,7 @@ avoid Pay.
 - `list_catalog()`: browse every available provider.
 - `topup`: funding instructions when the balance is too low: `mobile_wallet`,
   `onramp`, or `ledger` (a USDC transfer approved on the user's Ledger, offered
-  when `wallet-cli` with Ledger Agent Intent is set up).
+  on mainnet when `wallet-cli` with Ledger Agent Intent is set up).
 
 ## Workflow
 

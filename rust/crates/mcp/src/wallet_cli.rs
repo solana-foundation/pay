@@ -6,6 +6,7 @@ use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -16,6 +17,10 @@ pub(crate) const REVIEW_APP_URL: &str = "https://app.agents.ledger.com/";
 const LIST_TIMEOUT: Duration = Duration::from_secs(15);
 const SEND_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_ERROR_CHARS: usize = 500;
+const POLL: Duration = Duration::from_millis(20);
+/// How long to keep reading after the child exits, for output a process it
+/// left behind still holds open.
+const OUTPUT_GRACE: Duration = Duration::from_secs(1);
 
 #[cfg(not(windows))]
 const PROGRAM_NAMES: &[&str] = &["wallet-cli"];
@@ -250,15 +255,13 @@ impl WalletCli {
         }
         let mut child = command.spawn().map_err(RunError::Io)?;
         // Drain both pipes while waiting, so a chatty child cannot block.
-        let stdout = drain(child.stdout.take());
-        let stderr = drain(child.stderr.take());
+        let stdout = Drain::start(child.stdout.take());
+        let stderr = Drain::start(child.stderr.take());
         let deadline = Instant::now() + timeout;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL),
                 Ok(None) => {
                     kill(&mut child);
                     return Err(RunError::TimedOut);
@@ -269,10 +272,17 @@ impl WalletCli {
                 }
             }
         };
+        // A process the child left behind can hold the pipes open: take what
+        // arrived once the grace period or the deadline runs out.
+        // TODO: that process keeps both readers blocked until it exits.
+        let stop = deadline.min(Instant::now() + OUTPUT_GRACE);
+        while !(stdout.is_finished() && stderr.is_finished()) && Instant::now() < stop {
+            std::thread::sleep(POLL);
+        }
         Ok(RunOutput {
             success: status.success(),
-            stdout: stdout.join().unwrap_or_default(),
-            stderr: stderr.join().unwrap_or_default(),
+            stdout: stdout.take(),
+            stderr: stderr.take(),
         })
     }
 }
@@ -295,21 +305,54 @@ fn args(items: &[&str]) -> Vec<String> {
 fn kill(child: &mut Child) {
     #[cfg(unix)]
     if let Ok(pid) = libc::pid_t::try_from(child.id()) {
-        // SAFETY: `pid` leads the process group `run` created for this child.
+        // SAFETY: `pid` leads the process group `run` created for this child,
+        // and is not reaped yet, so the group id cannot belong to anyone else.
         unsafe { libc::kill(-pid, libc::SIGKILL) };
     }
     let _ = child.kill();
     let _ = child.wait();
 }
 
-fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut bytes);
-        }
-        bytes
-    })
+/// A child's pipe, read on its own thread so a chatty child cannot block.
+struct Drain {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    reader: std::thread::JoinHandle<()>,
+}
+
+impl Drain {
+    fn start(pipe: Option<impl Read + Send + 'static>) -> Self {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let sink = bytes.clone();
+        let reader = std::thread::spawn(move || {
+            let Some(mut pipe) = pipe else { return };
+            let mut chunk = [0; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Ok(mut bytes) = sink.lock() {
+                            bytes.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        Self { bytes, reader }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.reader.is_finished()
+    }
+
+    /// What was read so far.
+    fn take(&self) -> Vec<u8> {
+        self.bytes
+            .lock()
+            .map(|mut bytes| std::mem::take(&mut *bytes))
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(unix)]
@@ -586,6 +629,66 @@ mod tests {
                 .is_some_and(|rest| rest.starts_with('Z'))
         });
         exists && !zombie
+    }
+
+    /// A program that prints `{"ok":1}` and exits, leaving a `sleep` that
+    /// holds stdout open unless `redirect` sends it elsewhere.
+    fn exits_leaving_a_process(dir: &tempfile::TempDir, redirect: &str) -> (WalletCli, PathBuf) {
+        let program = dir.path().join("wallet-cli");
+        let leftover = dir.path().join("leftover");
+        install_fake_program(
+            &program,
+            &format!(
+                "#!/bin/sh\nsleep 5 {redirect} &\necho $! > '{}'\necho '{{\"ok\":1}}'\n",
+                leftover.display()
+            ),
+        );
+        (WalletCli::at(program), leftover)
+    }
+
+    fn stop_leftover(pid_file: &Path) {
+        let pid: i32 = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: `pid` is the test's own leftover `sleep`.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+
+    #[test]
+    fn reads_output_a_leftover_process_holds_open_within_the_deadline() {
+        let list = args(&["agent-intent", "list"]);
+        for (timeout, at_most) in [
+            (Duration::from_millis(300), Duration::from_millis(900)),
+            (
+                Duration::from_secs(10),
+                OUTPUT_GRACE + Duration::from_millis(600),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (cli, leftover) = exits_leaving_a_process(&dir, "");
+            let started = Instant::now();
+            let output = cli
+                .run_json::<serde_json::Value>(&list, timeout, "")
+                .unwrap();
+            let elapsed = started.elapsed();
+            stop_leftover(&leftover);
+            assert_eq!(output["ok"], 1);
+            assert!(elapsed < at_most, "{timeout:?}: took {elapsed:?}");
+        }
+
+        // Control: a leftover that holds no pipe does not wait out the grace period.
+        let dir = tempfile::tempdir().unwrap();
+        let (cli, leftover) = exits_leaving_a_process(&dir, ">/dev/null 2>&1");
+        let started = Instant::now();
+        let output = cli
+            .run_json::<serde_json::Value>(&list, Duration::from_secs(10), "")
+            .unwrap();
+        let elapsed = started.elapsed();
+        stop_leftover(&leftover);
+        assert_eq!(output["ok"], 1);
+        assert!(elapsed < OUTPUT_GRACE / 2, "took {elapsed:?}");
     }
 
     #[test]

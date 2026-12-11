@@ -123,6 +123,7 @@ pub async fn run(
     params: Params,
     scope: &crate::context::CallScope,
     wallet_cli: Option<&WalletCli>,
+    is_cancelled: impl Fn() -> bool + Send + 'static,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
     let accounts = match scope.accounts.load() {
         Ok(accounts) => accounts,
@@ -183,6 +184,7 @@ pub async fn run(
                 &accounts,
                 &account,
                 amount_usdc,
+                is_cancelled,
             )
             .await
             {
@@ -256,6 +258,7 @@ async fn propose_ledger_topup(
     accounts: &pay_core::accounts::AccountsFile,
     account: &ResolvedAccount,
     amount_usdc: f64,
+    is_cancelled: impl Fn() -> bool + Send + 'static,
 ) -> Result<ProposedTransfer, String> {
     let Some(wallet_cli) = wallet_cli.cloned() else {
         return Err(LEDGER_UNAVAILABLE.to_string());
@@ -286,7 +289,12 @@ async fn propose_ledger_topup(
         let Some(sender) = sender else {
             return Err(missing_sender(&wallet_cli.solana_accounts()?, &profile));
         };
-        wallet_cli.propose(&TransferProposal {
+        // rmcp drops the response of a cancelled call without stopping this
+        // task, and a proposal nobody receives the link for invites a duplicate.
+        if is_cancelled() {
+            return Err("The call was cancelled; nothing was proposed.".to_string());
+        }
+        let proposed = wallet_cli.propose(&TransferProposal {
             profile: &profile,
             account: &sender,
             recipient: &recipient,
@@ -294,7 +302,17 @@ async fn propose_ledger_topup(
             ticker: "USDC",
             mint: USDC_MINT,
             description: LEDGER_DESCRIPTION,
-        })
+        });
+        // Cancelled mid-send: an intent may exist that nobody will see.
+        if is_cancelled() {
+            tracing::warn!(
+                %profile,
+                outcome = ?proposed.as_ref().map(|proposed| &proposed.intent_id),
+                "Ledger top-up proposed for a cancelled call; reject it in the Agent Intent \
+                 app or with `wallet-cli agent-intent cancel`"
+            );
+        }
+        proposed
     })
     .await
     .map_err(|err| format!("Ledger top-up failed: {err}"))?
@@ -537,7 +555,7 @@ mod tests {
             ledger_account: None,
             pixels_per_module: None,
         };
-        let result = run(params, scope, None).await.unwrap();
+        let result = run(params, scope, None, || false).await.unwrap();
         assert_ne!(result.is_error, Some(true));
         assert!(result.content[1].as_image().is_some());
         serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap()
@@ -657,7 +675,16 @@ mod tests {
             scope: &crate::context::CallScope,
             cli: Option<&WalletCli>,
         ) -> Result<serde_json::Value, String> {
-            let result = run(params, scope, cli).await.unwrap();
+            call_cancellable(params, scope, cli, || false).await
+        }
+
+        async fn call_cancellable(
+            params: Params,
+            scope: &crate::context::CallScope,
+            cli: Option<&WalletCli>,
+            is_cancelled: impl Fn() -> bool + Send + 'static,
+        ) -> Result<serde_json::Value, String> {
+            let result = run(params, scope, cli, is_cancelled).await.unwrap();
             let text = result.content[0].as_text().unwrap().text.clone();
             if result.is_error == Some(true) {
                 return Err(text);
@@ -830,6 +857,24 @@ mod tests {
             );
             assert!(!err.contains("ethereum-1"), "{err}");
             assert!(fake.sends().is_empty());
+        }
+
+        #[tokio::test]
+        async fn proposes_nothing_once_the_call_is_cancelled() {
+            let fake = FakeWalletCli::proposing(&proposed(r#""int-1""#, r#""https://x""#));
+            let err = call_cancellable(params(), &pay_scope(), Some(&fake.cli()), || true)
+                .await
+                .unwrap_err();
+            assert!(err.contains("nothing was proposed"), "{err}");
+            // The check runs after listing profiles, right before `send`.
+            assert!(
+                fake.calls()
+                    .iter()
+                    .any(|call| call.starts_with("agent-intent list")),
+                "{:?}",
+                fake.calls()
+            );
+            assert!(fake.sends().is_empty(), "{:?}", fake.calls());
         }
 
         #[tokio::test]
