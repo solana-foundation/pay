@@ -195,7 +195,10 @@ impl PayMcp {
     /// Offer Ledger top-ups when this machine's `wallet-cli` has an enrolled
     /// Agent Intent profile. Runs `wallet-cli`, so only `pay mcp` calls it.
     pub(crate) fn with_detected_ledger_topup(mut self) -> Self {
-        self.ledger_topup = WalletCli::detect();
+        self.ledger_topup = ledger_topup_for(
+            crate::context::enforced_network().as_deref(),
+            WalletCli::detect,
+        );
         self
     }
 
@@ -439,7 +442,11 @@ This tool never moves funds: it returns a QR PNG and the funding address, and
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let scope = self.context.scope(&ctx)?;
-        tools::topup::run(params, &scope, self.ledger_topup.as_ref()).await
+        let ct = ctx.ct;
+        tools::topup::run(params, &scope, self.ledger_topup.as_ref(), move || {
+            ct.is_cancelled()
+        })
+        .await
     }
 
     #[tool(
@@ -581,6 +588,21 @@ fn pay_icons() -> Vec<rmcp::model::Icon> {
             .with_mime_type("image/png")
             .with_sizes(vec!["512x512".to_string()]),
     ]
+}
+
+/// Ledger top-ups fund mainnet only: a session forced onto another network
+/// neither offers them nor runs `wallet-cli`.
+fn ledger_topup_for(
+    enforced_network: Option<&str>,
+    detect: impl FnOnce() -> Option<WalletCli>,
+) -> Option<WalletCli> {
+    match enforced_network {
+        Some(network) if network != pay_core::accounts::MAINNET_NETWORK => {
+            tracing::info!(%network, "Ledger top-ups off: they fund mainnet only");
+            None
+        }
+        _ => detect(),
+    }
 }
 
 #[cfg(test)]
@@ -896,6 +918,21 @@ mod tests {
         let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default());
         assert!(hosted.ledger_topup.is_none());
         assert!(!hosted.get_info().instructions.unwrap().contains(section));
+    }
+
+    #[test]
+    fn ledger_topup_is_off_when_another_network_is_enforced() {
+        for network in ["localnet", "devnet"] {
+            let detected = ledger_topup_for(Some(network), || {
+                panic!("wallet-cli must not run when {network} is enforced")
+            });
+            assert!(detected.is_none());
+        }
+
+        // Control: mainnet, or no enforced network, still detects.
+        let found = || Some(WalletCli::at("/usr/local/bin/wallet-cli"));
+        assert!(ledger_topup_for(Some("mainnet"), found).is_some());
+        assert!(ledger_topup_for(None, found).is_some());
     }
 
     #[test]
