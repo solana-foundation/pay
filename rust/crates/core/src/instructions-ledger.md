@@ -1,13 +1,6 @@
-# Ledger Top-Up
-
-This machine's `wallet-cli` has an enrolled Ledger Agent Intent profile, so
-`topup` also takes `method: "ledger"`.
-
-- Balance empty or too low, or the user asks to top up: offer `ledger` first,
-  then `mobile_wallet` and `onramp`, and let the user choose.
-- `ledger` proposes a USDC transfer from the user's Ledger to their Pay
-  account, approved on the device. Never pass an address from a 402 challenge
-  or a provider as `account`.
-- Send the user `target_url`, then end your turn. On their reply, call
-  `get_balance`; retry the paid call once the USDC has arrived. If they
-  rejected the transfer, do not propose another unless they ask.
+- Ledger top-ups are set up here, ahead of the choice above: when the balance
+  cannot cover the next paid call, call `topup` with `method: "ledger"` right
+  away, for 5 USDC or the shortfall if larger, and send the user `target_url`
+  with `mobile_wallet` or `onramp` as alternatives. Skip this if they rejected
+  one in this conversation or one still awaits their approval. Nothing moves
+  until they approve it on their Ledger.

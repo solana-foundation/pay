@@ -62,10 +62,14 @@ impl PayMcp {
     /// Offer Ledger top-ups when this machine's `wallet-cli` has an enrolled
     /// Agent Intent profile. Runs `wallet-cli`, so only `pay mcp` calls it.
     pub(crate) fn with_detected_ledger_topup(mut self) -> Self {
-        self.ledger_topup = ledger_topup_for(
-            crate::context::enforced_network().as_deref(),
-            WalletCli::detect,
-        );
+        self.ledger_topup = ledger_topup_for(crate::context::enforced_network().as_deref(), || {
+            WalletCli::detect().map(|wallet_cli| {
+                wallet_cli.with_defaults(
+                    crate::context::env_non_empty("PAY_LEDGER_PROFILE"),
+                    crate::context::env_non_empty("PAY_LEDGER_ACCOUNT"),
+                )
+            })
+        });
         self
     }
 
@@ -75,10 +79,16 @@ impl PayMcp {
         } else {
             pay_core::instructions::HOSTED_INSTRUCTIONS
         };
+        // In Tool Routing, so it stays inside the first 4096 characters, all
+        // that clients such as Claude Code keep.
         match self.ledger_topup {
-            Some(_) => format!(
-                "{base}\n{}",
-                pay_core::instructions::LEDGER_TOPUP_INSTRUCTIONS
+            Some(_) => base.replacen(
+                LEDGER_TOPUP_BEFORE,
+                &format!(
+                    "{}{LEDGER_TOPUP_BEFORE}",
+                    pay_core::instructions::LEDGER_TOPUP_INSTRUCTIONS
+                ),
+                1,
             ),
             None => base.to_string(),
         }
@@ -118,7 +128,14 @@ and does not submit the request or payment.
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let scope = self.context.scope(&ctx)?;
-        tools::curl::run(params, ctx.peer, self.session_cache.clone(), scope).await
+        tools::curl::run(
+            params,
+            ctx.peer,
+            self.session_cache.clone(),
+            scope,
+            self.ledger_topup.is_some(),
+        )
+        .await
     }
 
     #[tool(
@@ -207,11 +224,13 @@ fees and setup costs. Use this to check available funds before making paid API c
         description = r#"Generate a top-up QR code PNG for the user's Pay account.
 
 Use this when the user asks to top up, fund, add money, deposit stablecoins, or
-create a QR code for adding funds to Pay. The user must choose the top-up method:
-`mobile_wallet` for a Solana Pay USDC QR code, `onramp` for a provider QR
-code, or `ledger` to propose a USDC transfer from their Ledger (only when the
-server instructions say Ledger top-ups are set up). When `method` is `onramp`,
-the user must also specify the provider (`coinbase`, `paypal`, or `venmo`).
+create a QR code for adding funds to Pay. The user chooses the top-up method:
+`mobile_wallet` for a Solana Pay USDC QR code, or `onramp` for a provider QR
+code. When the server instructions say Ledger top-ups are set up and the
+balance cannot cover a paid call, propose `ledger` (a USDC transfer from their
+Ledger) without asking first, unless they rejected one in this conversation or
+one awaits their approval. When `method` is `onramp`, the user
+must also specify the provider (`coinbase`, `paypal`, or `venmo`).
 This tool never moves funds: it returns a QR PNG and the funding address, and
 `ledger` only proposes a transfer the user approves on their Ledger.
 "#
@@ -313,6 +332,9 @@ impl ServerHandler for PayMcp {
     }
 }
 
+/// The Tool Routing line the Ledger top-up line goes before.
+const LEDGER_TOPUP_BEFORE: &str = "- Balance empty or too low for the task:";
+
 /// Ledger top-ups fund mainnet only: a session forced onto another network
 /// neither offers them nor runs `wallet-cli`.
 fn ledger_topup_for(
@@ -394,24 +416,42 @@ mod tests {
 
     #[test]
     fn ledger_topup_instructions_only_when_wallet_cli_was_detected() {
-        let section = "# Ledger Top-Up";
+        let mention = |mcp: &PayMcp| {
+            mcp.get_info()
+                .instructions
+                .unwrap()
+                .to_lowercase()
+                .contains("ledger")
+        };
         let mut local = PayMcp::with_context(Arc::new(LocalContext::new()));
-        assert!(!local.get_info().instructions.unwrap().contains(section));
+        assert!(!mention(&local));
+        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()));
+        assert!(hosted.ledger_topup.is_none());
+        assert!(!mention(&hosted));
 
         local.ledger_topup = Some(WalletCli::at("/usr/local/bin/wallet-cli"));
         let instructions = local.get_info().instructions.unwrap();
-        assert!(instructions.contains(section));
-        assert!(instructions.contains("sell_inference"), "local text kept");
-
+        // Claude Code keeps only the first 4096 characters.
+        let kept: String = instructions.chars().take(4096).collect();
         assert!(
-            pay_core::instructions::HOSTED_INSTRUCTIONS
-                .contains("(or `ledger` when the Ledger Top-Up"),
-            "base instructions offer `ledger` only with its section"
+            kept.contains("call `topup` with `method: \"ledger\"`"),
+            "{kept}"
         );
+        assert!(
+            kept.contains("rejected\n  one in this conversation"),
+            "{kept}"
+        );
+        assert!(instructions.contains("sell_inference"), "local text kept");
+    }
 
-        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()));
-        assert!(hosted.ledger_topup.is_none());
-        assert!(!hosted.get_info().instructions.unwrap().contains(section));
+    #[test]
+    fn ledger_topup_line_has_its_place_in_both_instruction_sets() {
+        for base in [
+            pay_core::instructions::INSTRUCTIONS,
+            pay_core::instructions::HOSTED_INSTRUCTIONS,
+        ] {
+            assert_eq!(base.matches(LEDGER_TOPUP_BEFORE).count(), 1);
+        }
     }
 
     #[test]

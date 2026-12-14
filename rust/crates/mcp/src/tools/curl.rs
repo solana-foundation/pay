@@ -226,6 +226,7 @@ pub async fn run(
     peer: rmcp::Peer<rmcp::service::RoleServer>,
     session_cache: Arc<SessionCache>,
     scope: crate::context::CallScope,
+    ledger_topup_available: bool,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
     if params.body.is_some() && params.body_file.is_some() {
         return Ok(super::tool_error(
@@ -276,8 +277,9 @@ pub async fn run(
     };
 
     let files = scope.local_files.clone();
-    let response = tokio::task::spawn_blocking(move || {
-        do_paid_fetch(
+    let (response, payment_network) = tokio::task::spawn_blocking(move || {
+        let mut payment_network = None;
+        let response = do_paid_fetch(
             &method,
             &url,
             &headers,
@@ -286,14 +288,23 @@ pub async fn run(
             Some(peer),
             session_cache.as_ref(),
             &scope,
-        )
+            &mut payment_network,
+        );
+        (response, payment_network)
     })
     .await
     .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
     match response {
         Ok(response) => Ok(response.into_tool_result(files.as_ref())),
-        Err(err) => Ok(pay_error_to_tool_result(err)),
+        Err(err) => {
+            // The hint is for a payment on mainnet, the only network Ledger
+            // top-ups fund; an unknown network gets none.
+            let ledger_hint = payment_network.as_deref().and_then(|network| {
+                super::topup::ledger_topup_hint(ledger_topup_available, network)
+            });
+            Ok(pay_error_to_tool_result(err, ledger_hint))
+        }
     }
 }
 
@@ -1136,6 +1147,8 @@ fn do_paid_fetch(
     peer: Option<rmcp::Peer<rmcp::service::RoleServer>>,
     session_cache: &SessionCache,
     scope: &crate::context::CallScope,
+    // Set once the 402 challenge names the network the payment goes to.
+    payment_network: &mut Option<String>,
 ) -> Result<PaidFetchResult, pay_core::Error> {
     use pay_core::client::runner::RunOutcome;
 
@@ -1231,9 +1244,10 @@ fn do_paid_fetch(
     if scope.outbound_policy == pay_core::client::fetch::OutboundPolicy::PublicInternetOnly {
         reject_cross_origin_challenge(url, &outcome)?;
     }
-    if let Some(payment_network) = outcome.payment_network(network_override.as_deref())? {
+    if let Some(network) = outcome.payment_network(network_override.as_deref())? {
         account_override =
-            prepare_hardware_account(store, &payment_network, account_override, peer.as_ref())?;
+            prepare_hardware_account(store, &network, account_override, peer.as_ref())?;
+        *payment_network = Some(network);
     }
     let signer_support = outcome.configured_signer_support(
         store,
@@ -1714,8 +1728,10 @@ fn is_json_media_type(value: &str) -> bool {
     media_type == "application/json" || media_type.ends_with("+json")
 }
 
-fn pay_error_to_tool_result(err: pay_core::Error) -> CallToolResult {
-    let message = match err {
+fn pay_error_to_tool_result(err: pay_core::Error, ledger_hint: Option<&str>) -> CallToolResult {
+    let shortfall =
+        matches!(&err, pay_core::Error::PaymentRejected(reason) if is_shortfall(reason));
+    let mut message = match err {
         pay_core::Error::RequestValidation(message) => message,
         pay_core::Error::PaymentRejected(reason) if is_user_rejection(&reason) => {
             format!(
@@ -1728,7 +1744,23 @@ fn pay_error_to_tool_result(err: pay_core::Error) -> CallToolResult {
         }
         other => format!("Pay curl failed: {other}"),
     };
+    if shortfall && let Some(hint) = ledger_hint {
+        message.push('\n');
+        message.push_str(hint);
+    }
     super::tool_error(message)
+}
+
+/// A payment the wallet cannot fund: an x402 settlement the token program
+/// refused, an MPP challenge no balance covers, or offers no funded token pays.
+fn is_shortfall(reason: &str) -> bool {
+    [
+        "insufficient funds",
+        "does not have enough balance",
+        "no advertised payment option matches a funded token",
+    ]
+    .iter()
+    .any(|shortfall| reason.contains(shortfall))
 }
 
 /// True when a `PaymentRejected` reason came from the user denying their OS
@@ -2223,6 +2255,7 @@ mod tests {
             None,
             &cache,
             &scope,
+            &mut None,
         );
         assert!(result.is_err());
     }
@@ -2320,9 +2353,10 @@ mod tests {
 
     #[test]
     fn request_validation_errors_are_returned_as_tool_content() {
-        let result = pay_error_to_tool_result(pay_core::Error::RequestValidation(
-            "body.email is required".to_string(),
-        ));
+        let result = pay_error_to_tool_result(
+            pay_core::Error::RequestValidation("body.email is required".to_string()),
+            None,
+        );
 
         assert_eq!(result.is_error, Some(true));
         let text = result.content[0].as_text().unwrap();
@@ -2331,9 +2365,10 @@ mod tests {
 
     #[test]
     fn payment_errors_are_returned_as_tool_content() {
-        let result = pay_error_to_tool_result(pay_core::Error::PaymentRejected(
-            "insufficient funds".to_string(),
-        ));
+        let result = pay_error_to_tool_result(
+            pay_core::Error::PaymentRejected("insufficient funds".to_string()),
+            None,
+        );
 
         assert_eq!(result.is_error, Some(true));
         let text = result.content[0].as_text().unwrap();
@@ -2345,9 +2380,10 @@ mod tests {
 
     #[test]
     fn user_rejection_emits_clarification_guidance_macos() {
-        let result = pay_error_to_tool_result(pay_core::Error::PaymentRejected(
-            "rejected by user at Apple Keychain".to_string(),
-        ));
+        let result = pay_error_to_tool_result(
+            pay_core::Error::PaymentRejected("rejected by user at Apple Keychain".to_string()),
+            None,
+        );
 
         assert_eq!(result.is_error, Some(true));
         let text = &result.content[0].as_text().unwrap().text;
@@ -2359,9 +2395,10 @@ mod tests {
 
     #[test]
     fn user_rejection_emits_clarification_guidance_windows() {
-        let result = pay_error_to_tool_result(pay_core::Error::PaymentRejected(
-            "rejected by user at Windows Hello".to_string(),
-        ));
+        let result = pay_error_to_tool_result(
+            pay_core::Error::PaymentRejected("rejected by user at Windows Hello".to_string()),
+            None,
+        );
         let text = &result.content[0].as_text().unwrap().text;
         assert!(text.contains("User declined"));
         assert!(text.contains("Windows Hello"));
@@ -2369,9 +2406,10 @@ mod tests {
 
     #[test]
     fn user_rejection_emits_clarification_guidance_linux() {
-        let result = pay_error_to_tool_result(pay_core::Error::PaymentRejected(
-            "rejected by user at GNOME Keyring".to_string(),
-        ));
+        let result = pay_error_to_tool_result(
+            pay_core::Error::PaymentRejected("rejected by user at GNOME Keyring".to_string()),
+            None,
+        );
         let text = &result.content[0].as_text().unwrap().text;
         assert!(text.contains("User declined"));
         assert!(text.contains("GNOME Keyring"));
@@ -2382,12 +2420,58 @@ mod tests {
         // Server-side verification_failed → must keep the original "Pay curl
         // failed" prefix so the LLM sees it as a server error, not a user
         // declination.
-        let result = pay_error_to_tool_result(pay_core::Error::PaymentRejected(
-            "wrong network: expected localnet".to_string(),
-        ));
+        let result = pay_error_to_tool_result(
+            pay_core::Error::PaymentRejected("wrong network: expected localnet".to_string()),
+            None,
+        );
         let text = &result.content[0].as_text().unwrap().text;
         assert!(text.starts_with("Pay curl failed: Payment rejected:"));
         assert!(!text.contains("User declined"));
+    }
+
+    /// Reasons the client reports when the wallet cannot pay: x402 `exact`
+    /// (seen against a local gate), MPP, and mixed offers.
+    const SHORTFALLS: [&str; 3] = [
+        "RPC error: exact settlement broadcast failed: not landed: Transaction simulation \
+         failed: Error processing Instruction 0: custom program error: 0x1: Program log: \
+         Error: insufficient funds",
+        "wallet `Payer111` does not have enough balance on `mainnet` for any advertised MPP \
+         challenge",
+        "no advertised payment option matches a funded token. offered: [10000 USDC (x402 on \
+         mainnet)]; wallet holds: [0 (EPjF on mainnet)]",
+    ];
+
+    fn failure_text(reason: &str, ledger_hint: Option<&str>) -> String {
+        let result = pay_error_to_tool_result(
+            pay_core::Error::PaymentRejected(reason.to_string()),
+            ledger_hint,
+        );
+        result.content[0].as_text().unwrap().text.clone()
+    }
+
+    #[test]
+    fn a_shortfall_points_to_ledger_top_ups_when_set_up() {
+        let hint = super::super::topup::LEDGER_TOPUP_HINT;
+        for reason in SHORTFALLS {
+            let text = failure_text(reason, Some(hint));
+            assert!(text.ends_with(hint), "{text}");
+            // Control: without Ledger top-ups the message is unchanged.
+            assert!(!failure_text(reason, None).contains("ledger"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn other_payment_failures_get_no_ledger_hint() {
+        let hint = super::super::topup::LEDGER_TOPUP_HINT;
+        for reason in [
+            "wrong network: expected localnet",
+            "rejected by user at Apple Keychain",
+        ] {
+            assert!(
+                !failure_text(reason, Some(hint)).contains("ledger"),
+                "{reason}"
+            );
+        }
     }
 
     #[test]

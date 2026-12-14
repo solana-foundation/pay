@@ -6,7 +6,7 @@
 /// Instructions shared by local and hosted MCP servers.
 pub const HOSTED_INSTRUCTIONS: &str = include_str!("instructions.md");
 
-/// Appended when a local server found the user's `wallet-cli` ready to
+/// One Tool Routing line a local server adds when the user's `wallet-cli` can
 /// propose Ledger top-ups.
 pub const LEDGER_TOPUP_INSTRUCTIONS: &str = include_str!("instructions-ledger.md");
 

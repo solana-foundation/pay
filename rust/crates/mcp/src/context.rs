@@ -217,7 +217,7 @@ pub(crate) fn enforced_network() -> Option<String> {
     env_non_empty("PAY_NETWORK_ENFORCED")
 }
 
-fn env_non_empty(name: &str) -> Option<String> {
+pub(crate) fn env_non_empty(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .map(|v| v.trim().to_string())
