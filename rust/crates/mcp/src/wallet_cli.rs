@@ -31,6 +31,10 @@ const PROGRAM_NAMES: &[&str] = &["wallet-cli.cmd", "wallet-cli.exe"];
 pub(crate) struct WalletCli {
     program: PathBuf,
     dry_run: bool,
+    /// `PAY_LEDGER_PROFILE`: the profile to propose with when the call names none.
+    default_profile: Option<String>,
+    /// `PAY_LEDGER_ACCOUNT`: the Ledger account to send from when the call names none.
+    default_account: Option<String>,
 }
 
 pub(crate) struct TransferProposal<'a> {
@@ -63,14 +67,16 @@ struct ProfileList {
     profiles: Vec<Profile>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Profile {
-    profile_id: String,
-    #[serde(default)]
-    profile_status: String,
-    #[serde(default)]
-    environment: String,
+pub(crate) struct Profile {
+    #[serde(rename = "profileId")]
+    pub id: String,
+    pub display_name: Option<String>,
+    pub source: Option<String>,
+    pub created_at: Option<String>,
+    profile_status: Option<String>,
+    environment: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -99,7 +105,10 @@ impl WalletCli {
     // TODO: runs wallet-cli synchronously (~1s, up to the 15s list timeout);
     // move it off `pay mcp` startup if it delays MCP handshakes.
     pub(crate) fn detect() -> Option<Self> {
-        let wallet_cli = Self::find_in(&std::env::var_os("PATH")?)?;
+        let wallet_cli = Self::find_in(&std::env::var_os("PATH")?)?.with_defaults(
+            crate::context::env_non_empty("PAY_LEDGER_PROFILE"),
+            crate::context::env_non_empty("PAY_LEDGER_ACCOUNT"),
+        );
         match wallet_cli.enrolled_profiles() {
             Ok(profiles) if !profiles.is_empty() => {
                 tracing::info!(program = %wallet_cli.program.display(), "Ledger top-ups enabled");
@@ -132,7 +141,27 @@ impl WalletCli {
         Self {
             program: program.into(),
             dry_run: false,
+            default_profile: None,
+            default_account: None,
         }
+    }
+
+    pub(crate) fn with_defaults(
+        mut self,
+        profile: Option<String>,
+        account: Option<String>,
+    ) -> Self {
+        self.default_profile = profile;
+        self.default_account = account;
+        self
+    }
+
+    pub(crate) fn default_profile(&self) -> Option<&str> {
+        self.default_profile.as_deref()
+    }
+
+    pub(crate) fn default_account(&self) -> Option<&str> {
+        self.default_account.as_deref()
     }
 
     /// Validate proposals without submitting them (`send --dry-run`).
@@ -142,19 +171,24 @@ impl WalletCli {
         self
     }
 
-    /// Ids of the enrolled production Agent Intent profiles.
-    pub(crate) fn enrolled_profiles(&self) -> Result<Vec<String>, String> {
+    /// The enrolled production Agent Intent profiles, newest first.
+    pub(crate) fn enrolled_profiles(&self) -> Result<Vec<Profile>, String> {
         let list: ProfileList = self.run_json(
             &args(&["agent-intent", "list", "--output=json"]),
             LIST_TIMEOUT,
             "",
         )?;
-        Ok(list
+        let mut enrolled: Vec<Profile> = list
             .profiles
             .into_iter()
-            .filter(|p| p.profile_status == "enrolled" && p.environment == "production")
-            .map(|p| p.profile_id)
-            .collect())
+            .filter(|p| {
+                p.profile_status.as_deref() == Some("enrolled")
+                    && p.environment.as_deref() == Some("production")
+            })
+            .collect();
+        // RFC 3339 UTC timestamps sort as text; undated profiles go last.
+        enrolled.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(enrolled)
     }
 
     /// Labels of the Solana accounts in the `wallet-cli` session.
@@ -456,18 +490,23 @@ mod tests {
     }
 
     #[test]
-    fn lists_only_enrolled_production_profiles() {
+    fn lists_enrolled_production_profiles_newest_first() {
         let dir = tempfile::tempdir().unwrap();
         let cli = fake(
             &dir,
             r#"{"status":"success","profiles":[
-                {"profileId":"a","profileStatus":"enrolled","environment":"production"},
-                {"profileId":"b","profileStatus":"expired","environment":"production"},
+                {"profileId":"a","createdAt":"2026-10-01T00:00:00Z","profileStatus":"enrolled","environment":"production"},
+                {"profileId":"b","displayName":null,"profileStatus":"expired","environment":null},
                 {"profileId":"c","profileStatus":"enrolled","environment":"staging"},
-                {"profileId":"d","profileStatus":"pending","environment":"production"}]}"#,
+                {"profileId":"d","profileStatus":"pending","environment":"production"},
+                {"profileId":"e","displayName":"VPS agent","source":"openclaw","createdAt":"2026-11-01T00:00:00Z","profileStatus":"enrolled","environment":"production"}]}"#,
             0,
         );
-        assert_eq!(cli.enrolled_profiles().unwrap(), vec!["a".to_string()]);
+        let profiles = cli.enrolled_profiles().unwrap();
+        let ids: Vec<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["e", "a"]);
+        assert_eq!(profiles[0].display_name.as_deref(), Some("VPS agent"));
+        assert_eq!(profiles[0].source.as_deref(), Some("openclaw"));
         assert_eq!(
             recorded_args(&dir),
             ["agent-intent", "list", "--output=json"]

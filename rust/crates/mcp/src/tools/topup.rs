@@ -8,7 +8,7 @@ use rmcp::schemars;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::wallet_cli::{ProposedTransfer, TransferProposal, WalletCli};
+use crate::wallet_cli::{Profile, ProposedTransfer, TransferProposal, WalletCli};
 
 const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const DEFAULT_AMOUNT_USDC: f64 = 5.0;
@@ -18,7 +18,8 @@ const QUIET_ZONE_MODULES: u32 = 4;
 const LEDGER_UNAVAILABLE: &str = "Ledger top-ups need `wallet-cli` with an enrolled Agent Intent \
      profile on the machine running `pay mcp`. Use `mobile_wallet` or `onramp` instead.";
 const LEDGER_INSTRUCTIONS: &str = "Send the user target_url to approve the transfer on their Ledger; \
-     when they reply, call get_balance before retrying the paid call.";
+     when they reply, call get_balance before retrying the paid call. If they rejected it, do not \
+     propose another unless they ask.";
 const LEDGER_DESCRIPTION: &str = "Top up Pay";
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, Serialize)]
@@ -85,7 +86,8 @@ pub struct Params {
     #[serde(default)]
     pub ledger_profile: Option<String>,
     /// Ledger only: sending Solana account on the user's Ledger, as a wallet-cli label such as
-    /// solana-1. Omit it to list the choices.
+    /// solana-1. Defaults to `PAY_LEDGER_ACCOUNT`, else the only Solana account; with several,
+    /// the tool lists them.
     #[serde(default)]
     pub ledger_account: Option<String>,
     /// QR PNG scale. Defaults to 8 pixels per QR module; valid range is 1..=32.
@@ -281,13 +283,18 @@ async fn propose_ledger_topup(
         return Err("`amount_usdc` must be at least 0.000001 for `ledger`".to_string());
     }
 
-    let profile = params.ledger_profile.clone();
-    let sender = params.ledger_account.clone();
+    let profile = (params.ledger_profile.as_deref())
+        .or(wallet_cli.default_profile())
+        .map(str::to_string);
+    let sender = (params.ledger_account.as_deref())
+        .or(wallet_cli.default_account())
+        .map(str::to_string);
     let recipient = account.address.clone();
     tokio::task::spawn_blocking(move || {
         let profile = choose_profile(profile, wallet_cli.enrolled_profiles()?)?;
-        let Some(sender) = sender else {
-            return Err(missing_sender(&wallet_cli.solana_accounts()?, &profile));
+        let sender = match sender {
+            Some(sender) => sender,
+            None => only_solana_account(wallet_cli.solana_accounts()?, &profile)?,
         };
         // rmcp drops the response of a cancelled call without stopping this
         // task, and a proposal nobody receives the link for invites a duplicate.
@@ -333,7 +340,7 @@ fn is_configured_mainnet_address(
 }
 
 /// The requested profile when it is enrolled, or the only enrolled one.
-fn choose_profile(requested: Option<String>, mut enrolled: Vec<String>) -> Result<String, String> {
+fn choose_profile(requested: Option<String>, enrolled: Vec<Profile>) -> Result<String, String> {
     if enrolled.is_empty() {
         return Err(
             "No Agent Intent profile is enrolled in `wallet-cli` any more. Use `mobile_wallet` \
@@ -341,34 +348,66 @@ fn choose_profile(requested: Option<String>, mut enrolled: Vec<String>) -> Resul
                 .to_string(),
         );
     }
+    let choices = describe_profiles(&enrolled);
     match requested {
-        Some(profile) if enrolled.contains(&profile) => Ok(profile),
-        None if enrolled.len() == 1 => Ok(enrolled.remove(0)),
+        Some(profile) if enrolled.iter().any(|p| p.id == profile) => Ok(profile),
+        None if enrolled.len() == 1 => Ok(enrolled
+            .into_iter()
+            .next()
+            .map(|p| p.id)
+            .unwrap_or_default()),
         Some(profile) => Err(format!(
             "`{profile}` is not an enrolled Agent Intent profile. Ask the user which one to use: \
-             {}. Pass it as `ledger_profile`.",
-            enrolled.join(", ")
+             {choices}. Pass its id as `ledger_profile`, or set `PAY_LEDGER_PROFILE` for `pay mcp`."
         )),
         None => Err(format!(
-            "Several Agent Intent profiles are enrolled. Ask the user which one to use: {}. Pass \
-             it as `ledger_profile`.",
-            enrolled.join(", ")
+            "Several Agent Intent profiles are enrolled. Ask the user which one to use: \
+             {choices}. Pass its id as `ledger_profile`, or set `PAY_LEDGER_PROFILE` for `pay mcp`."
         )),
     }
 }
 
-fn missing_sender(choices: &[String], profile: &str) -> String {
-    if choices.is_empty() {
-        format!(
+/// `id (name, source, date)` for each profile, as `wallet-cli` lists them.
+fn describe_profiles(profiles: &[Profile]) -> String {
+    let described: Vec<String> = profiles
+        .iter()
+        .map(|profile| {
+            let date = profile
+                .created_at
+                .as_deref()
+                .map(|at| at.get(..10).unwrap_or(at));
+            let details: Vec<&str> = [
+                profile.display_name.as_deref(),
+                profile.source.as_deref(),
+                date,
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|detail| !detail.is_empty())
+            .collect();
+            if details.is_empty() {
+                profile.id.clone()
+            } else {
+                format!("{} ({})", profile.id, details.join(", "))
+            }
+        })
+        .collect();
+    described.join("; ")
+}
+
+/// The only Solana account in the `wallet-cli` session.
+fn only_solana_account(mut accounts: Vec<String>, profile: &str) -> Result<String, String> {
+    match accounts.len() {
+        1 => Ok(accounts.remove(0)),
+        0 => Err(format!(
             "No Solana account is in the `wallet-cli` session. Run `wallet-cli agent-intent sync \
              --profile {profile}`, then call `topup` again."
-        )
-    } else {
-        format!(
+        )),
+        _ => Err(format!(
             "Ask the user which Ledger account sends the USDC: {}. Pass it as `ledger_account` \
-             with `ledger_profile` `{profile}`.",
-            choices.join(", ")
-        )
+             with `ledger_profile` `{profile}`, or set `PAY_LEDGER_ACCOUNT` for `pay mcp`.",
+            accounts.join(", ")
+        )),
     }
 }
 
@@ -572,8 +611,13 @@ mod tests {
             {"profileId":"p1","profileStatus":"enrolled","environment":"production"},
             {"profileId":"old","profileStatus":"expired","environment":"production"}]}"#;
         const TWO_PROFILES: &str = r#"{"status":"success","profiles":[
-            {"profileId":"p1","profileStatus":"enrolled","environment":"production"},
-            {"profileId":"p2","profileStatus":"enrolled","environment":"production"}]}"#;
+            {"profileId":"p1","displayName":"Laptop agent","source":"claude-code",
+             "createdAt":"2026-10-26T09:00:00Z","profileStatus":"enrolled","environment":"production"},
+            {"profileId":"p2","displayName":"VPS agent","source":"openclaw",
+             "createdAt":"2026-11-26T09:00:00Z","profileStatus":"enrolled","environment":"production"}]}"#;
+        const ONE_SOLANA_ACCOUNT: &str = r#"{"status":"success","accounts":[
+            {"label":"ethereum-1","descriptor":"account:2:address:ethereum:0xabc:m/44h/60h/0h/0/0"},
+            {"label":"solana-1","descriptor":"account:2:address:solana:Sender1:m/44h/501h/0h/0h"}]}"#;
         const SESSION: &str = r#"{"status":"success","accounts":[
             {"label":"ethereum-1","descriptor":"account:2:address:ethereum:0xabc:m/44h/60h/0h/0/0"},
             {"label":"solana-1","descriptor":"account:2:address:solana:Sender1:m/44h/501h/0h/0h"},
@@ -587,12 +631,16 @@ mod tests {
 
         impl FakeWalletCli {
             fn new(profiles: &str, send: &str, send_exit: i32) -> Self {
+                Self::with_session(profiles, SESSION, send, send_exit)
+            }
+
+            fn with_session(profiles: &str, session: &str, send: &str, send_exit: i32) -> Self {
                 let dir = tempfile::tempdir().unwrap();
                 let calls = dir.path().join("calls");
                 let script = format!(
                     "#!/bin/sh\necho \"$*\" >> '{calls}'\ncase \"$1 $2\" in\n\
                      'agent-intent list') cat <<'JSON'\n{profiles}\nJSON\n;;\n\
-                     'session view') cat <<'JSON'\n{SESSION}\nJSON\n;;\n\
+                     'session view') cat <<'JSON'\n{session}\nJSON\n;;\n\
                      'agent-intent send') cat <<'JSON'\n{send}\nJSON\nexit {send_exit};;\n\
                      esac\n",
                     calls = calls.display()
@@ -711,11 +759,11 @@ mod tests {
             assert_eq!(json["intent_id"], "int-1");
             assert_eq!(json["sender"], "Sender1");
             assert_eq!(json["amount_usdc"], 5.0);
+            let instructions = json["instructions"].as_str().unwrap();
+            assert!(instructions.contains("get_balance"));
             assert!(
-                json["instructions"]
-                    .as_str()
-                    .unwrap()
-                    .contains("get_balance")
+                instructions.contains("If they rejected it, do not propose another"),
+                "{instructions}"
             );
             assert_eq!(
                 fake.sends(),
@@ -813,7 +861,11 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(
-                err.contains("p1, p2") && err.contains("`ledger_profile`"),
+                err.contains(
+                    "p2 (VPS agent, openclaw, 2026-11-26); p1 (Laptop agent, claude-code, \
+                     2026-10-26)"
+                ) && err.contains("`ledger_profile`")
+                    && err.contains("PAY_LEDGER_PROFILE"),
                 "{err}"
             );
             assert!(fake.sends().is_empty());
@@ -876,6 +928,60 @@ mod tests {
                 fake.calls()
             );
             assert!(fake.sends().is_empty(), "{:?}", fake.calls());
+        }
+
+        #[tokio::test]
+        async fn sends_from_the_only_solana_account() {
+            let fake = FakeWalletCli::with_session(
+                ONE_PROFILE,
+                ONE_SOLANA_ACCOUNT,
+                &proposed(r#""int-1""#, r#""https://x""#),
+                0,
+            );
+            let unnamed = Params {
+                ledger_account: None,
+                ..params()
+            };
+            call(unnamed, &pay_scope(), Some(&fake.cli()))
+                .await
+                .unwrap();
+            assert!(
+                fake.sends()[0].contains("--account=solana-1"),
+                "{:?}",
+                fake.sends()
+            );
+        }
+
+        #[tokio::test]
+        async fn uses_the_pay_ledger_defaults_unless_the_call_names_others() {
+            let fake =
+                FakeWalletCli::new(TWO_PROFILES, &proposed(r#""int-1""#, r#""https://x""#), 0);
+            let cli = fake
+                .cli()
+                .with_defaults(Some("p2".to_string()), Some("solana-2".to_string()));
+            let unnamed = Params {
+                ledger_account: None,
+                ..params()
+            };
+            call(unnamed, &pay_scope(), Some(&cli)).await.unwrap();
+            assert!(
+                fake.sends()[0].contains("--profile=p2 --account=solana-2"),
+                "{:?}",
+                fake.sends()
+            );
+
+            // Control: the call's own choice wins over the defaults.
+            let named = Params {
+                ledger_profile: Some("p1".to_string()),
+                ledger_account: Some("solana-1".to_string()),
+                ..params()
+            };
+            call(named, &pay_scope(), Some(&cli)).await.unwrap();
+            assert!(
+                fake.sends()[1].contains("--profile=p1 --account=solana-1"),
+                "{:?}",
+                fake.sends()
+            );
         }
 
         #[tokio::test]
