@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::context::{LocalContext, PayContext};
 use crate::tools;
-use crate::wallet_cli::{LedgerTopup, WalletCli};
+use crate::wallet_cli::{LedgerState, LedgerTopup, WalletCli};
 use pay_core::client::fetch::OutboundPolicy;
 
 pub struct PayMcp {
@@ -23,7 +23,7 @@ pub struct PayMcp {
     catalog_outbound: OutboundPolicy,
     /// The user's `wallet-cli`, when it can propose Ledger top-ups now or
     /// after a one-time enrollment.
-    ledger_topup: Option<LedgerTopup>,
+    ledger_topup: LedgerState,
 }
 
 impl Default for PayMcp {
@@ -47,7 +47,7 @@ impl PayMcp {
             session_cache: Arc::new(tools::curl::SessionCache::default()),
             context,
             catalog_outbound: OutboundPolicy::Unrestricted,
-            ledger_topup: None,
+            ledger_topup: LedgerState::default(),
         }
     }
 
@@ -64,14 +64,17 @@ impl PayMcp {
     /// enrolling when it has no profile yet. Runs `wallet-cli`, so only
     /// `pay mcp` calls it.
     pub(crate) fn with_detected_ledger_topup(mut self) -> Self {
-        self.ledger_topup = ledger_topup_for(crate::context::enforced_network().as_deref(), || {
-            WalletCli::find_on_path()?
-                .with_defaults(
-                    crate::context::env_non_empty("PAY_LEDGER_PROFILE"),
-                    crate::context::env_non_empty("PAY_LEDGER_ACCOUNT"),
-                )
-                .setup()
-        });
+        self.ledger_topup = LedgerState::new(ledger_topup_for(
+            crate::context::enforced_network().as_deref(),
+            || {
+                WalletCli::find_on_path()?
+                    .with_defaults(
+                        crate::context::env_non_empty("PAY_LEDGER_PROFILE"),
+                        crate::context::env_non_empty("PAY_LEDGER_ACCOUNT"),
+                    )
+                    .setup()
+            },
+        ));
         self
     }
 
@@ -83,7 +86,7 @@ impl PayMcp {
         };
         // In Tool Routing, so it stays inside the first 4096 characters, all
         // that clients such as Claude Code keep.
-        match self.ledger_topup {
+        match self.ledger_topup.snapshot() {
             Some(LedgerTopup::Ready(_)) => base.replacen(
                 LEDGER_TOPUP_BEFORE,
                 &format!(
@@ -135,7 +138,7 @@ and does not submit the request or payment.
             ctx.peer,
             self.session_cache.clone(),
             scope,
-            self.ledger_topup.as_ref(),
+            &self.ledger_topup,
         )
         .await
     }
@@ -217,7 +220,7 @@ fees and setup costs. Use this to check available funds before making paid API c
             params,
             &scope,
             self.tool_router.has_route("sell_inference"),
-            self.ledger_topup.as_ref(),
+            self.ledger_topup.current().await.as_ref(),
         )
         .await
     }
@@ -244,7 +247,11 @@ This tool never moves funds: it returns a QR PNG and the funding address, and
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let scope = self.context.scope(&ctx)?;
         let ct = ctx.ct;
-        let wallet_cli = self.ledger_topup.as_ref().map(LedgerTopup::wallet_cli);
+        let ledger = match params.method {
+            tools::topup::TopupMethod::Ledger => self.ledger_topup.current().await,
+            _ => self.ledger_topup.snapshot(),
+        };
+        let wallet_cli = ledger.as_ref().map(LedgerTopup::wallet_cli);
         tools::topup::run(params, &scope, wallet_cli, move || ct.is_cancelled()).await
     }
 
@@ -426,18 +433,18 @@ mod tests {
         let mut local = PayMcp::with_context(Arc::new(LocalContext::new()));
         assert!(!mention(&local));
         let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()));
-        assert!(hosted.ledger_topup.is_none());
+        assert!(hosted.ledger_topup.snapshot().is_none());
         assert!(!mention(&hosted));
 
         // One enrollment away: no Ledger line yet, `get_balance` suggests enrolling.
-        local.ledger_topup = Some(LedgerTopup::NeedsEnrollment(WalletCli::at(
+        local.ledger_topup = LedgerState::new(Some(LedgerTopup::NeedsEnrollment(WalletCli::at(
             "/usr/local/bin/wallet-cli",
-        )));
+        ))));
         assert!(!mention(&local));
 
-        local.ledger_topup = Some(LedgerTopup::Ready(WalletCli::at(
+        local.ledger_topup = LedgerState::new(Some(LedgerTopup::Ready(WalletCli::at(
             "/usr/local/bin/wallet-cli",
-        )));
+        ))));
         let instructions = local.get_info().instructions.unwrap();
         // Claude Code keeps only the first 4096 characters.
         let kept: String = instructions.chars().take(4096).collect();

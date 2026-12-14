@@ -44,6 +44,61 @@ impl LedgerTopup {
     }
 }
 
+/// The Ledger top-up state of one `pay mcp` process: found at start-up, and
+/// checked again while the user is one enrollment away.
+#[derive(Debug, Default)]
+pub(crate) struct LedgerState {
+    state: std::sync::RwLock<Option<LedgerTopup>>,
+    /// When profiles were last listed again, so that runs at most once a minute.
+    rechecked: std::sync::Mutex<Option<Instant>>,
+}
+
+const ENROLLMENT_RECHECK: Duration = Duration::from_secs(60);
+
+impl LedgerState {
+    pub(crate) fn new(found: Option<LedgerTopup>) -> Self {
+        Self {
+            state: std::sync::RwLock::new(found),
+            rechecked: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The state as last seen, without running `wallet-cli`.
+    pub(crate) fn snapshot(&self) -> Option<LedgerTopup> {
+        self.state.read().map(|state| state.clone()).unwrap_or(None)
+    }
+
+    /// The state now: while one enrollment away, list profiles again (at most
+    /// once a minute), so a profile enrolled since start-up counts.
+    pub(crate) async fn current(&self) -> Option<LedgerTopup> {
+        let state = self.snapshot();
+        let Some(LedgerTopup::NeedsEnrollment(wallet_cli)) = &state else {
+            return state;
+        };
+        if let Ok(mut rechecked) = self.rechecked.lock() {
+            if rechecked.is_some_and(|at| at.elapsed() < ENROLLMENT_RECHECK) {
+                return state;
+            }
+            *rechecked = Some(Instant::now());
+        }
+        let wallet_cli = wallet_cli.clone();
+        let refreshed = tokio::task::spawn_blocking(move || wallet_cli.setup())
+            .await
+            .ok()
+            .flatten();
+        match refreshed {
+            Some(now) => {
+                if let Ok(mut slot) = self.state.write() {
+                    *slot = Some(now.clone());
+                }
+                Some(now)
+            }
+            // `wallet-cli` failed this time: keep what was found.
+            None => state,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct WalletCli {
     program: PathBuf,
@@ -688,6 +743,41 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         assert!(fake(&dir, "not json", 0).setup().is_none());
+    }
+
+    #[tokio::test]
+    async fn ledger_state_counts_a_profile_enrolled_since_start_up() {
+        let enrolled = r#"{"status":"success","profiles":[
+            {"profileId":"a","profileStatus":"enrolled","environment":"production"}]}"#;
+        let dir = tempfile::tempdir().unwrap();
+        let state = LedgerState::new(Some(LedgerTopup::NeedsEnrollment(fake(&dir, enrolled, 0))));
+        assert!(matches!(state.current().await, Some(LedgerTopup::Ready(_))));
+        assert!(matches!(state.snapshot(), Some(LedgerTopup::Ready(_))));
+
+        // Control: still none enrolled, so still one enrollment away, and the
+        // next minute does not list profiles again.
+        let none = r#"{"status":"success","profiles":[]}"#;
+        let dir = tempfile::tempdir().unwrap();
+        let state = LedgerState::new(Some(LedgerTopup::NeedsEnrollment(fake(&dir, none, 0))));
+        assert!(matches!(
+            state.current().await,
+            Some(LedgerTopup::NeedsEnrollment(_))
+        ));
+        std::fs::remove_file(dir.path().join("args")).unwrap();
+        assert!(matches!(
+            state.current().await,
+            Some(LedgerTopup::NeedsEnrollment(_))
+        ));
+        assert!(
+            !dir.path().join("args").exists(),
+            "listed again within a minute"
+        );
+
+        // Ready needs no check: `wallet-cli` does not run.
+        let dir = tempfile::tempdir().unwrap();
+        let state = LedgerState::new(Some(LedgerTopup::Ready(fake(&dir, enrolled, 0))));
+        assert!(matches!(state.current().await, Some(LedgerTopup::Ready(_))));
+        assert!(!dir.path().join("args").exists());
     }
 
     #[test]

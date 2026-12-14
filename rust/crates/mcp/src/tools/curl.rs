@@ -226,7 +226,7 @@ pub async fn run(
     peer: rmcp::Peer<rmcp::service::RoleServer>,
     session_cache: Arc<SessionCache>,
     scope: crate::context::CallScope,
-    ledger_topup: Option<&crate::wallet_cli::LedgerTopup>,
+    ledger: &crate::wallet_cli::LedgerState,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
     if params.body.is_some() && params.body_file.is_some() {
         return Ok(super::tool_error(
@@ -277,8 +277,8 @@ pub async fn run(
     };
 
     let files = scope.local_files.clone();
-    let (response, payment_network) = tokio::task::spawn_blocking(move || {
-        let mut payment_network = None;
+    let (response, payment) = tokio::task::spawn_blocking(move || {
+        let mut payment = PaymentTarget::default();
         let response = do_paid_fetch(
             &method,
             &url,
@@ -288,9 +288,9 @@ pub async fn run(
             Some(peer),
             session_cache.as_ref(),
             &scope,
-            &mut payment_network,
+            &mut payment,
         );
-        (response, payment_network)
+        (response, payment)
     })
     .await
     .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
@@ -298,14 +298,113 @@ pub async fn run(
     match response {
         Ok(response) => Ok(response.into_tool_result(files.as_ref())),
         Err(err) => {
-            // The hint is for a payment on mainnet, the only network Ledger
-            // top-ups fund; an unknown network gets none.
-            let ledger_hint = payment_network
-                .as_deref()
-                .and_then(|network| super::topup::ledger_topup_hint(ledger_topup, network));
-            Ok(pay_error_to_tool_result(err, ledger_hint))
+            let ledger_hint = if is_shortfall_error(&err) {
+                shortfall_hint(ledger.current().await.as_ref(), &payment)
+            } else {
+                None
+            };
+            Ok(pay_error_to_tool_result(err, ledger_hint.as_deref()))
         }
     }
+}
+
+/// Where a 402 asked to be paid, once its challenge says.
+#[derive(Default)]
+struct PaymentTarget {
+    network: Option<String>,
+    /// Stablecoins its offers take, in offer order.
+    offered: Vec<pay_types::Stablecoin>,
+}
+
+/// The Ledger note for a payment the wallet cannot fund: a top-up when the
+/// call takes USDC, the only coin Ledger top-ups send, on mainnet; otherwise
+/// the coins it does take.
+fn shortfall_hint(
+    ledger: Option<&crate::wallet_cli::LedgerTopup>,
+    payment: &PaymentTarget,
+) -> Option<String> {
+    let hint = super::topup::ledger_topup_hint(ledger, payment.network.as_deref()?)?;
+    if payment.offered.contains(&pay_types::Stablecoin::Usdc) {
+        return Some(hint.to_string());
+    }
+    let coins = if payment.offered.is_empty() {
+        "a coin it offers".to_string()
+    } else {
+        let symbols: Vec<&str> = payment.offered.iter().map(|coin| coin.symbol()).collect();
+        symbols.join(" or ")
+    };
+    Some(format!(
+        "Ledger top-ups send USDC, which this call does not accept: fund the Pay account in \
+         {coins}."
+    ))
+}
+
+/// The stablecoins the offers of a 402 take.
+fn offered_coins(outcome: &pay_core::client::runner::RunOutcome) -> Vec<pay_types::Stablecoin> {
+    use pay_core::client::runner::RunOutcome;
+    match outcome {
+        RunOutcome::MppChallenge {
+            advertised_challenges,
+            ..
+        }
+        | RunOutcome::SessionChallenge {
+            advertised_challenges,
+            ..
+        }
+        | RunOutcome::SubscriptionChallenge {
+            advertised_challenges,
+            ..
+        }
+        | RunOutcome::X402Challenge {
+            advertised_challenges,
+            ..
+        }
+        | RunOutcome::X402UptoChallenge {
+            advertised_challenges,
+            ..
+        }
+        | RunOutcome::X402BatchChallenge {
+            advertised_challenges,
+            ..
+        }
+        | RunOutcome::X402SignInChallenge {
+            advertised_challenges,
+            ..
+        }
+        | RunOutcome::UnknownPaymentRequired {
+            advertised_challenges,
+            ..
+        }
+        | RunOutcome::PaymentRejected {
+            advertised_challenges,
+            ..
+        } => advertised_coins(&advertised_challenges.x402, &advertised_challenges.mpp),
+        _ => Vec::new(),
+    }
+}
+
+/// x402 offers name their coin in `asset` or `currency`, MPP challenges in
+/// `request.currency`, each by mint or by symbol.
+fn advertised_coins(
+    x402: &[serde_json::Value],
+    mpp: &[serde_json::Value],
+) -> Vec<pay_types::Stablecoin> {
+    let coin = |value: &serde_json::Value| {
+        let name = value.as_str()?;
+        pay_types::Stablecoin::from_mint(name).or_else(|| pay_types::Stablecoin::parse_symbol(name))
+    };
+    let mut coins = Vec::new();
+    let named = x402
+        .iter()
+        .flat_map(|offer| [coin(&offer["asset"]), coin(&offer["currency"])])
+        .chain(mpp.iter().map(|offer| coin(&offer["request"]["currency"])))
+        .flatten();
+    for found in named {
+        if !coins.contains(&found) {
+            coins.push(found);
+        }
+    }
+    coins
 }
 
 struct ApprovedBodyFile {
@@ -1147,8 +1246,8 @@ fn do_paid_fetch(
     peer: Option<rmcp::Peer<rmcp::service::RoleServer>>,
     session_cache: &SessionCache,
     scope: &crate::context::CallScope,
-    // Set once the 402 challenge names the network the payment goes to.
-    payment_network: &mut Option<String>,
+    // Set once the 402 challenge names where the payment goes.
+    payment: &mut PaymentTarget,
 ) -> Result<PaidFetchResult, pay_core::Error> {
     use pay_core::client::runner::RunOutcome;
 
@@ -1247,7 +1346,8 @@ fn do_paid_fetch(
     if let Some(network) = outcome.payment_network(network_override.as_deref())? {
         account_override =
             prepare_hardware_account(store, &network, account_override, peer.as_ref())?;
-        *payment_network = Some(network);
+        payment.network = Some(network);
+        payment.offered = offered_coins(&outcome);
     }
     let signer_support = outcome.configured_signer_support(
         store,
@@ -1729,8 +1829,7 @@ fn is_json_media_type(value: &str) -> bool {
 }
 
 fn pay_error_to_tool_result(err: pay_core::Error, ledger_hint: Option<&str>) -> CallToolResult {
-    let shortfall =
-        matches!(&err, pay_core::Error::PaymentRejected(reason) if is_shortfall(reason));
+    let shortfall = is_shortfall_error(&err);
     let mut message = match err {
         pay_core::Error::RequestValidation(message) => message,
         pay_core::Error::PaymentRejected(reason) if is_user_rejection(&reason) => {
@@ -1749,6 +1848,10 @@ fn pay_error_to_tool_result(err: pay_core::Error, ledger_hint: Option<&str>) -> 
         message.push_str(hint);
     }
     super::tool_error(message)
+}
+
+fn is_shortfall_error(err: &pay_core::Error) -> bool {
+    matches!(err, pay_core::Error::PaymentRejected(reason) if is_shortfall(reason))
 }
 
 /// A payment the wallet cannot fund: an x402 settlement the token program
@@ -2255,7 +2358,7 @@ mod tests {
             None,
             &cache,
             &scope,
-            &mut None,
+            &mut PaymentTarget::default(),
         );
         assert!(result.is_err());
     }
@@ -2458,6 +2561,55 @@ mod tests {
             // Control: without Ledger top-ups the message is unchanged.
             assert!(!failure_text(reason, None).contains("ledger"), "{reason}");
         }
+    }
+
+    #[test]
+    fn ledger_top_ups_are_offered_only_for_a_call_that_takes_usdc() {
+        use pay_types::Stablecoin;
+        let ledger = crate::wallet_cli::LedgerTopup::Ready(crate::wallet_cli::WalletCli::at(
+            "/usr/local/bin/wallet-cli",
+        ));
+        let payment = |offered: Vec<Stablecoin>| PaymentTarget {
+            network: Some("mainnet".to_string()),
+            offered,
+        };
+        let hint = |offered| shortfall_hint(Some(&ledger), &payment(offered));
+        assert_eq!(
+            hint(vec![Stablecoin::Usdt, Stablecoin::Usdc]).as_deref(),
+            Some(super::super::topup::LEDGER_TOPUP_HINT)
+        );
+        let other = hint(vec![Stablecoin::Usdt, Stablecoin::Usdg]).unwrap();
+        assert!(
+            other.contains("does not accept") && other.ends_with("in USDT or USDG."),
+            "{other}"
+        );
+        assert!(hint(Vec::new()).unwrap().ends_with("in a coin it offers."));
+        // Control: an unknown network or no Ledger gets no note at all.
+        assert_eq!(
+            shortfall_hint(Some(&ledger), &PaymentTarget::default()),
+            None
+        );
+        assert_eq!(shortfall_hint(None, &payment(vec![Stablecoin::Usdc])), None);
+    }
+
+    #[test]
+    fn offered_coins_are_read_by_mint_or_symbol() {
+        use pay_types::Stablecoin;
+        let json = |value: &str| serde_json::from_str::<serde_json::Value>(value).unwrap();
+        let x402 = [
+            json(r#"{"asset":"Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"}"#),
+            json(r#"{"currency":"usdc"}"#),
+            json(r#"{"asset":"Unknown1111111111111111111111111111111111111"}"#),
+        ];
+        let mpp = [
+            json(r#"{"request":{"currency":"EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"}}"#),
+            json(r#"{"request":{"currency":"USDG"}}"#),
+        ];
+        assert_eq!(
+            advertised_coins(&x402, &mpp),
+            [Stablecoin::Usdt, Stablecoin::Usdc, Stablecoin::Usdg]
+        );
+        assert!(advertised_coins(&[], &[]).is_empty());
     }
 
     #[test]
