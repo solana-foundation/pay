@@ -27,6 +27,23 @@ const PROGRAM_NAMES: &[&str] = &["wallet-cli"];
 #[cfg(windows)]
 const PROGRAM_NAMES: &[&str] = &["wallet-cli.cmd", "wallet-cli.exe"];
 
+/// What `pay mcp` found at start-up.
+#[derive(Clone, Debug)]
+pub(crate) enum LedgerTopup {
+    /// `wallet-cli` with an enrolled Agent Intent profile.
+    Ready(WalletCli),
+    /// `wallet-cli` with no enrolled profile yet: one enrollment away.
+    NeedsEnrollment(WalletCli),
+}
+
+impl LedgerTopup {
+    pub(crate) fn wallet_cli(&self) -> &WalletCli {
+        match self {
+            Self::Ready(wallet_cli) | Self::NeedsEnrollment(wallet_cli) => wallet_cli,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct WalletCli {
     program: PathBuf,
@@ -101,21 +118,25 @@ struct FailureDetail {
 }
 
 impl WalletCli {
-    /// The `wallet-cli` on `PATH`, when it has an enrolled Agent Intent profile.
+    /// The `wallet-cli` on `PATH`, if any.
     // TODO: runs wallet-cli synchronously (~1s, up to the 15s list timeout);
     // move it off `pay mcp` startup if it delays MCP handshakes.
-    pub(crate) fn detect() -> Option<Self> {
-        let wallet_cli = Self::find_in(&std::env::var_os("PATH")?)?;
-        match wallet_cli.enrolled_profiles() {
+    pub(crate) fn find_on_path() -> Option<Self> {
+        Self::find_in(&std::env::var_os("PATH")?)
+    }
+
+    /// Whether this `wallet-cli` can propose top-ups now, or after enrolling.
+    pub(crate) fn setup(self) -> Option<LedgerTopup> {
+        match self.enrolled_profiles() {
             Ok(profiles) if !profiles.is_empty() => {
-                tracing::info!(program = %wallet_cli.program.display(), "Ledger top-ups enabled");
-                Some(wallet_cli)
+                tracing::info!(program = %self.program.display(), "Ledger top-ups enabled");
+                Some(LedgerTopup::Ready(self))
             }
             Ok(_) => {
                 tracing::info!(
-                    "wallet-cli has no enrolled Agent Intent profile; Ledger top-ups off"
+                    "wallet-cli has no enrolled Agent Intent profile; suggesting enrollment"
                 );
-                None
+                Some(LedgerTopup::NeedsEnrollment(self))
             }
             Err(error) => {
                 tracing::info!(%error, "wallet-cli unusable; Ledger top-ups off");
@@ -645,6 +666,28 @@ mod tests {
         let cli = fake(&dir, "not json", 0);
         let err = cli.enrolled_profiles().unwrap_err();
         assert!(err.contains("unexpected output"), "{err}");
+    }
+
+    #[test]
+    fn setup_tells_ready_from_one_enrollment_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let enrolled = r#"{"status":"success","profiles":[
+            {"profileId":"a","profileStatus":"enrolled","environment":"production"}]}"#;
+        assert!(matches!(
+            fake(&dir, enrolled, 0).setup(),
+            Some(LedgerTopup::Ready(_))
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let expired = r#"{"status":"success","profiles":[
+            {"profileId":"a","profileStatus":"expired","environment":"production"}]}"#;
+        assert!(matches!(
+            fake(&dir, expired, 0).setup(),
+            Some(LedgerTopup::NeedsEnrollment(_))
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(fake(&dir, "not json", 0).setup().is_none());
     }
 
     #[test]

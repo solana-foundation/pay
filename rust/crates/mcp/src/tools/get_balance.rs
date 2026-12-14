@@ -21,7 +21,7 @@ pub async fn run(
     params: Params,
     scope: &crate::context::CallScope,
     sell_inference_available: bool,
-    ledger_topup_available: bool,
+    ledger_topup: Option<&crate::wallet_cli::LedgerTopup>,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
     // A forced network wins over the parameter, as it does for payments.
     let network = scope.network_override.clone().unwrap_or(params.network);
@@ -94,7 +94,7 @@ pub async fn run(
         lines.push(empty_balance_guidance(sell_inference_available).to_string());
     }
     // Any balance: the next paid call may cost more than what is left.
-    if let Some(hint) = super::topup::ledger_topup_hint(ledger_topup_available, &network) {
+    if let Some(hint) = super::topup::ledger_topup_hint(ledger_topup, &network) {
         lines.push(hint.to_string());
     }
 

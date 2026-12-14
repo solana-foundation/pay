@@ -8,7 +8,7 @@ use rmcp::schemars;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::wallet_cli::{Profile, ProposedTransfer, TransferProposal, WalletCli};
+use crate::wallet_cli::{LedgerTopup, Profile, ProposedTransfer, TransferProposal, WalletCli};
 
 const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const DEFAULT_AMOUNT_USDC: f64 = 5.0;
@@ -22,6 +22,12 @@ const LEDGER_INSTRUCTIONS: &str = "Send the user target_url to approve the trans
      propose another unless they ask.";
 /// What `get_balance` and a failed paid `curl` tell the agent when Ledger
 /// top-ups are set up.
+/// The same, when `wallet-cli` is installed but has no enrolled profile.
+pub(crate) const LEDGER_ENROLL_HINT: &str = "Ledger top-ups are one step away: `wallet-cli` is \
+     installed but has no enrolled Agent Intent profile. When the balance cannot cover the next \
+     paid call and the user has a Ledger, suggest enrolling once with `wallet-cli agent-intent \
+     enroll` (see its `--help`; approved on the device); `topup` with `method: \"ledger\"` then \
+     works without restarting.";
 pub(crate) const LEDGER_TOPUP_HINT: &str = "Ledger top-ups are set up: when the balance cannot \
      cover the next paid call, call `topup` with `method: \"ledger\"` right away (5 USDC, or the \
      shortfall if larger) and send the user `target_url`, unless they rejected one in this \
@@ -350,8 +356,9 @@ fn is_configured_mainnet_address(
 fn choose_profile(requested: Option<String>, enrolled: Vec<Profile>) -> Result<String, String> {
     if enrolled.is_empty() {
         return Err(
-            "No Agent Intent profile is enrolled in `wallet-cli` any more. Use `mobile_wallet` \
-             or `onramp` instead."
+            "No Agent Intent profile is enrolled in `wallet-cli`. The user can enroll once with \
+             `wallet-cli agent-intent enroll` (see its `--help`; approved on their Ledger) and \
+             call `topup` again, or use `mobile_wallet` or `onramp`."
                 .to_string(),
         );
     }
@@ -418,10 +425,19 @@ fn only_solana_account(mut accounts: Vec<String>, profile: &str) -> Result<Strin
     }
 }
 
-/// The Ledger hint for a balance or payment on `network`, when Ledger top-ups
-/// are set up. They fund mainnet only.
-pub(crate) fn ledger_topup_hint(available: bool, network: &str) -> Option<&'static str> {
-    (available && network == pay_core::accounts::MAINNET_NETWORK).then_some(LEDGER_TOPUP_HINT)
+/// The Ledger hint for a balance or payment on `network`. Ledger top-ups fund
+/// mainnet only.
+pub(crate) fn ledger_topup_hint(
+    ledger: Option<&LedgerTopup>,
+    network: &str,
+) -> Option<&'static str> {
+    if network != pay_core::accounts::MAINNET_NETWORK {
+        return None;
+    }
+    match ledger? {
+        LedgerTopup::Ready(_) => Some(LEDGER_TOPUP_HINT),
+        LedgerTopup::NeedsEnrollment(_) => Some(LEDGER_ENROLL_HINT),
+    }
 }
 
 fn resolve_account(
@@ -799,6 +815,27 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn points_to_enrollment_until_a_profile_is_enrolled() {
+            const NONE_ENROLLED: &str = r#"{"status":"success","profiles":[
+                {"profileId":"old","profileStatus":"expired","environment":"production"}]}"#;
+            let fake =
+                FakeWalletCli::new(NONE_ENROLLED, &proposed(r#""int-1""#, r#""https://x""#), 0);
+            let err = call(params(), &pay_scope(), Some(&fake.cli()))
+                .await
+                .unwrap_err();
+            assert!(err.contains("`wallet-cli agent-intent enroll`"), "{err}");
+            assert!(err.contains("`mobile_wallet` or `onramp`"), "{err}");
+            assert!(fake.sends().is_empty());
+
+            // Control: once enrolled, the same server proposes without a restart.
+            let enrolled = FakeWalletCli::proposing(&proposed(r#""int-1""#, r#""https://x""#));
+            call(params(), &pay_scope(), Some(&enrolled.cli()))
+                .await
+                .unwrap();
+            assert_eq!(enrolled.sends().len(), 1);
+        }
+
+        #[tokio::test]
         async fn without_wallet_cli_points_to_the_other_methods() {
             let err = call(params(), &pay_scope(), None).await.unwrap_err();
             assert!(err.contains("`mobile_wallet` or `onramp`"), "{err}");
@@ -1014,8 +1051,8 @@ mod tests {
         #[tokio::test]
         #[ignore = "requires a local wallet-cli with an enrolled Agent Intent profile"]
         async fn real_wallet_cli_dry_run() {
-            let cli = WalletCli::detect()
-                .expect("wallet-cli with an enrolled profile")
+            let cli = WalletCli::find_on_path()
+                .expect("wallet-cli on PATH")
                 .with_dry_run();
             let real = Params {
                 amount_usdc: Some(1.0),
@@ -1032,12 +1069,31 @@ mod tests {
 
     #[test]
     fn ledger_topup_hint_is_for_mainnet_when_set_up() {
-        assert_eq!(ledger_topup_hint(true, "mainnet"), Some(LEDGER_TOPUP_HINT));
+        let cli = || WalletCli::at("/usr/local/bin/wallet-cli");
+        let ready = LedgerTopup::Ready(cli());
+        let enrollable = LedgerTopup::NeedsEnrollment(cli());
+        assert_eq!(
+            ledger_topup_hint(Some(&ready), "mainnet"),
+            Some(LEDGER_TOPUP_HINT)
+        );
         assert!(LEDGER_TOPUP_HINT.contains("unless they rejected one"));
         assert!(LEDGER_TOPUP_HINT.contains("still awaits their approval"));
-        assert_eq!(ledger_topup_hint(false, "mainnet"), None);
+        assert_eq!(
+            ledger_topup_hint(Some(&enrollable), "mainnet"),
+            Some(LEDGER_ENROLL_HINT)
+        );
+        assert!(LEDGER_ENROLL_HINT.contains(
+            "wallet-cli agent-intent \
+     enroll"
+        ));
+        assert_eq!(ledger_topup_hint(None, "mainnet"), None);
         for network in ["localnet", "devnet"] {
-            assert_eq!(ledger_topup_hint(true, network), None, "{network}");
+            assert_eq!(ledger_topup_hint(Some(&ready), network), None, "{network}");
+            assert_eq!(
+                ledger_topup_hint(Some(&enrollable), network),
+                None,
+                "{network}"
+            );
         }
     }
 

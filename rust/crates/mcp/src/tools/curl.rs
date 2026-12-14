@@ -226,7 +226,7 @@ pub async fn run(
     peer: rmcp::Peer<rmcp::service::RoleServer>,
     session_cache: Arc<SessionCache>,
     scope: crate::context::CallScope,
-    ledger_topup_available: bool,
+    ledger_topup: Option<&crate::wallet_cli::LedgerTopup>,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
     if params.body.is_some() && params.body_file.is_some() {
         return Ok(super::tool_error(
@@ -300,9 +300,9 @@ pub async fn run(
         Err(err) => {
             // The hint is for a payment on mainnet, the only network Ledger
             // top-ups fund; an unknown network gets none.
-            let ledger_hint = payment_network.as_deref().and_then(|network| {
-                super::topup::ledger_topup_hint(ledger_topup_available, network)
-            });
+            let ledger_hint = payment_network
+                .as_deref()
+                .and_then(|network| super::topup::ledger_topup_hint(ledger_topup, network));
             Ok(pay_error_to_tool_result(err, ledger_hint))
         }
     }

@@ -127,6 +127,16 @@ Prefer to keep no key on the machine at all? `pay` can also sign through an [Ope
 pay account new agent --backend openfort   # connect an existing Openfort backend wallet (acc_…)
 ```
 
+### 🔑 Top Up from a Ledger
+
+With Ledger's `wallet-cli` installed and an [Agent Intent](https://developers.ledger.com/docs/ai-tools/agent-intent) profile enrolled, `pay mcp` lets the agent propose a USDC transfer from your Ledger to your Pay account when the balance runs short. Nothing moves until you approve it on the device. Mainnet only.
+
+```sh
+wallet-cli agent-intent enroll    # once; approve on your Ledger (see --help)
+```
+
+Set `PAY_LEDGER_PROFILE` and `PAY_LEDGER_ACCOUNT` in the MCP server's environment to skip picking a profile and a Ledger account on each top-up.
+
 ### 📚 Open Source Catalog
 
 The paid API catalog is open source in the [`pay-skills`](https://github.com/solana-foundation/pay-skills) repo.
