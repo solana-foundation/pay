@@ -13,10 +13,10 @@
 //!   payment from the wallet;
 //! - it belongs to that wallet: every operation names the wallet of whoever
 //!   is asking, and an approval of another wallet does not exist for them;
-//! - the owner signs the message [`Approvals::prepare`] last produced: the
-//!   stored transaction with a fresh recent blockhash and nothing else
-//!   changed, because a person takes longer to approve than a blockhash
-//!   lives;
+//! - the owner signs the stored transaction's own message, byte for byte.
+//!   Nothing is changed after [`inspect`] read it, the recent blockhash
+//!   included: a payee may have chosen that blockhash and refuse any other,
+//!   so the owner has as long as a blockhash lives ([`APPROVAL_TTL`]);
 //! - a signature is accepted only if it verifies over that message under
 //!   the wallet's key, and whoever uses it checks both again.
 //!
@@ -33,7 +33,6 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
-use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 use solana_transaction::versioned::VersionedTransaction;
@@ -43,10 +42,12 @@ use crate::protocol::random_token;
 use crate::store::{Admitted, Kv, StoreError, WhenFull, ZsetAdmit, millis};
 use inspect::{Inspected, Payment, Refusal, inspect, parse_address};
 
-/// How long an owner has to approve. Long enough to find the tab, read the
-/// payment and use a passkey; short enough that an app's request is still
-/// what the owner remembers asking for.
-pub const APPROVAL_TTL: Duration = Duration::from_secs(5 * 60);
+/// How long an owner has to approve. The transaction is signed with the
+/// recent blockhash it was built with, and the network accepts a blockhash
+/// for 150 slots, about 60 seconds. The ten seconds short of that leave the
+/// signed payment time to reach its payee and land; a later approval could
+/// only produce a payment that expires on the way.
+pub const APPROVAL_TTL: Duration = Duration::from_secs(50);
 /// How long a finished or expired approval stays readable, so the page can
 /// say what happened to it rather than "unknown".
 const RETAIN_AFTER_EXPIRY: Duration = Duration::from_secs(10 * 60);
@@ -76,7 +77,8 @@ pub struct App {
 pub enum Status {
     /// Waiting for the owner.
     Pending,
-    /// Signed by the owner: the signature, base58, over `prepared_message`.
+    /// Signed by the owner: the signature, base58, over the transaction's
+    /// message.
     Signed { signature: String },
     /// Refused by the owner.
     Denied,
@@ -96,11 +98,9 @@ pub struct Approval {
     pub amount_usd_minor: Option<u64>,
     /// The transfers [`inspect`] found in the transaction.
     pub payments: Vec<Payment>,
-    /// The unsigned transaction as it was built, base64.
+    /// The unsigned transaction as it was built, base64. The owner signs
+    /// its message as it is.
     transaction: String,
-    /// The message the owner is asked to sign: `transaction`'s, with the
-    /// recent blockhash [`Approvals::prepare`] last put in. Base64.
-    prepared_message: Option<String>,
     pub status: Status,
     pub created_at_ms: u64,
     pub expires_at_ms: u64,
@@ -124,7 +124,7 @@ impl Approval {
             return Err("the approval is not signed");
         };
         let signed = Signed {
-            message: prepared_message(self).ok_or("the approval was never prepared")?,
+            message: stored_transaction(self).message.serialize(),
             signature: signature
                 .parse()
                 .map_err(|_| "the stored signature does not parse")?,
@@ -166,9 +166,6 @@ pub enum StepError {
     /// Already signed, denied, or expired.
     #[error("this payment is no longer waiting for approval")]
     NotPending,
-    /// [`Approvals::sign`] before any [`Approvals::prepare`].
-    #[error("this payment has not been prepared for signing")]
-    NotPrepared,
     #[error("the signature is not the wallet's signature of this payment")]
     InvalidSignature,
     #[error(transparent)]
@@ -231,7 +228,6 @@ impl Approvals {
             amount_usd_minor: new.amount_usd_minor,
             payments,
             transaction: STANDARD.encode(bytes),
-            prepared_message: None,
             status: Status::Pending,
             created_at_ms: now,
             expires_at_ms: now.saturating_add(millis(APPROVAL_TTL)),
@@ -304,34 +300,19 @@ impl Approvals {
             .collect())
     }
 
-    /// Ready `id` for signing: its transaction with `blockhash` as the
-    /// recent blockhash, unsigned, as wire bytes. The owner signs this
-    /// message; a later call replaces it, and only the latest can be signed.
-    pub async fn prepare(
-        &self,
-        id: &str,
-        wallet: &str,
-        blockhash: Hash,
-    ) -> Result<Vec<u8>, StepError> {
-        let now = self.kv.now();
-        let prepared = self
-            .transition(id, wallet, |approval| {
-                if !approval.is_open(now) {
-                    return Err(StepError::NotPending);
-                }
-                let mut transaction = stored_transaction(approval);
-                transaction.message.set_recent_blockhash(blockhash);
-                let mut next = approval.clone();
-                next.prepared_message = Some(STANDARD.encode(transaction.message.serialize()));
-                let wire = bincode::serialize(&transaction)
-                    .expect("an in-memory transaction always serializes");
-                Ok((Some(next), wire))
-            })
-            .await?;
-        Ok(prepared)
+    /// The transaction `wallet`'s owner is asked to sign for `id`: unsigned,
+    /// as wire bytes, exactly as it was stored.
+    pub async fn transaction_to_sign(&self, id: &str, wallet: &str) -> Result<Vec<u8>, StepError> {
+        let approval = self.get(id, wallet).await?.ok_or(StepError::Unknown)?;
+        if !approval.is_open(self.kv.now()) {
+            return Err(StepError::NotPending);
+        }
+        Ok(STANDARD
+            .decode(&approval.transaction)
+            .expect("a stored transaction was encoded here"))
     }
 
-    /// Record the owner's signature over the prepared message. Refused
+    /// Record the owner's signature over the transaction's message. Refused
     /// unless it verifies under the wallet's key.
     pub async fn sign(
         &self,
@@ -344,7 +325,7 @@ impl Approvals {
             if !approval.is_open(now) {
                 return Err(StepError::NotPending);
             }
-            let message = prepared_message(approval).ok_or(StepError::NotPrepared)?;
+            let message = stored_transaction(approval).message.serialize();
             let key = parse_address(&approval.wallet).expect("a stored wallet is an address");
             if !signature.verify(key.as_ref(), &message) {
                 return Err(StepError::InvalidSignature);
@@ -396,8 +377,7 @@ impl Approvals {
                     let signature = signature
                         .parse::<Signature>()
                         .expect("a stored signature was verified before it was stored");
-                    let message =
-                        prepared_message(&approval).expect("a signed approval was prepared");
+                    let message = stored_transaction(&approval).message.serialize();
                     return Ok(Outcome::Signed(Signed { message, signature }));
                 }
                 Status::Denied => return Ok(Outcome::Denied),
@@ -471,18 +451,10 @@ fn stored_transaction(approval: &Approval) -> VersionedTransaction {
     bincode::deserialize(&bytes).expect("a stored transaction was serialized here")
 }
 
-fn prepared_message(approval: &Approval) -> Option<Vec<u8>> {
-    approval.prepared_message.as_ref().map(|message| {
-        STANDARD
-            .decode(message)
-            .expect("a prepared message was encoded here")
-    })
-}
-
 /// Put the owner's signature on `transaction`, after checking, here and
 /// again, that it signs this transaction and nothing else: `signed.message`
-/// must be `transaction`'s own message with only the recent blockhash
-/// replaced, and the signature must verify over it under `wallet`.
+/// must be `transaction`'s own message, byte for byte, and the signature
+/// must verify over it under `wallet`.
 ///
 /// This is the last check before a payment leaves, and it trusts nothing
 /// the store returned: a tampered or misdelivered record fails here.
@@ -493,17 +465,12 @@ pub fn apply_signature(
 ) -> Result<(), &'static str> {
     let Inspected { signer_index, .. } =
         inspect(transaction, wallet).map_err(|_| "the transaction is not a plain payment")?;
-    let approved: solana_message::VersionedMessage =
-        bincode::deserialize(&signed.message).map_err(|_| "the approved message does not parse")?;
-    let mut expected = transaction.message.clone();
-    expected.set_recent_blockhash(*approved.recent_blockhash());
-    if expected.serialize() != signed.message {
+    if transaction.message.serialize() != signed.message {
         return Err("the approved message is not this transaction");
     }
     if !signed.signature.verify(wallet.as_ref(), &signed.message) {
         return Err("the signature is not the wallet's signature of this transaction");
     }
-    transaction.message = expected;
     transaction.signatures[signer_index] = signed.signature;
     Ok(())
 }
@@ -575,7 +542,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_owner_signs_the_prepared_payment_and_the_waiter_gets_it() {
+    async fn an_owner_signs_the_payment_as_built_and_the_waiter_gets_it() {
         let approvals = Approvals::new(Kv::memory());
         let owner = owner(1);
         let wallet = owner.wallet.to_string();
@@ -584,21 +551,16 @@ mod tests {
         assert_eq!(approval.payments[0].amount, 50_000);
         assert_eq!(approvals.pending(&wallet).await.unwrap().len(), 1);
 
-        let blockhash = Hash::new_from_array([9; 32]);
         let wire = approvals
-            .prepare(&approval.id, &wallet, blockhash)
+            .transaction_to_sign(&approval.id, &wallet)
             .await
             .unwrap();
-        let prepared: VersionedTransaction = bincode::deserialize(&wire).unwrap();
-        assert_eq!(*prepared.message.recent_blockhash(), blockhash);
-        assert!(
-            prepared
-                .signatures
-                .iter()
-                .all(|s| *s == Signature::default())
-        );
+        // A payee may pin the blockhash it challenged with, so the owner is
+        // shown the transaction exactly as it was built.
+        let shown: VersionedTransaction = bincode::deserialize(&wire).unwrap();
+        assert_eq!(shown, transaction);
 
-        let signature = owner.sign(&prepared.message.serialize());
+        let signature = owner.sign(&shown.message.serialize());
         approvals
             .sign(&approval.id, &wallet, signature)
             .await
@@ -612,8 +574,12 @@ mod tests {
         let Outcome::Signed(signed) = outcome else {
             panic!("expected a signature, got {outcome:?}");
         };
+        let built = transaction.message.clone();
         apply_signature(&mut transaction, &owner.wallet, &signed).unwrap();
-        assert_eq!(*transaction.message.recent_blockhash(), blockhash);
+        assert_eq!(
+            transaction.message, built,
+            "signing changes no message byte"
+        );
         let index = transaction
             .message
             .static_account_keys()
@@ -627,45 +593,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_the_latest_prepared_message_can_be_signed() {
+    async fn only_the_transactions_own_message_can_be_signed_and_only_once() {
         let approvals = Approvals::new(Kv::memory());
         let owner = owner(2);
         let wallet = owner.wallet.to_string();
-        let (approval, _) = created(&approvals, &owner.wallet).await;
+        let (approval, transaction) = created(&approvals, &owner.wallet).await;
 
-        let unprepared = owner.sign(b"anything");
-        assert_eq!(
-            approvals.sign(&approval.id, &wallet, unprepared).await,
-            Err(StepError::NotPrepared)
-        );
-        let first = approvals
-            .prepare(&approval.id, &wallet, Hash::new_from_array([1; 32]))
-            .await
-            .unwrap();
-        let second = approvals
-            .prepare(&approval.id, &wallet, Hash::new_from_array([2; 32]))
-            .await
-            .unwrap();
-        let stale = owner.sign(&message_of(&first));
-        assert_eq!(
-            approvals.sign(&approval.id, &wallet, stale).await,
-            Err(StepError::InvalidSignature)
-        );
+        // The same payment over another blockhash is another message.
+        let mut moved = transaction.clone();
+        moved
+            .message
+            .set_recent_blockhash(solana_hash::Hash::new_from_array([2; 32]));
+        for other_message in [moved.message.serialize(), b"anything".to_vec()] {
+            assert_eq!(
+                approvals
+                    .sign(&approval.id, &wallet, owner.sign(&other_message))
+                    .await,
+                Err(StepError::InvalidSignature)
+            );
+        }
+        let signature = owner.sign(&transaction.message.serialize());
         approvals
-            .sign(&approval.id, &wallet, owner.sign(&message_of(&second)))
+            .sign(&approval.id, &wallet, signature)
             .await
             .unwrap();
         // Decided once: nothing more is accepted.
         assert_eq!(
-            approvals
-                .sign(&approval.id, &wallet, owner.sign(&message_of(&second)))
-                .await,
+            approvals.sign(&approval.id, &wallet, signature).await,
             Err(StepError::NotPending)
         );
         assert_eq!(
-            approvals
-                .prepare(&approval.id, &wallet, Hash::new_from_array([3; 32]))
-                .await,
+            approvals.transaction_to_sign(&approval.id, &wallet).await,
             Err(StepError::NotPending)
         );
         assert_eq!(
@@ -683,7 +641,7 @@ mod tests {
         let other = intruder.wallet.to_string();
         let (approval, _) = created(&approvals, &owner.wallet).await;
         let wire = approvals
-            .prepare(&approval.id, &wallet, Hash::new_from_array([5; 32]))
+            .transaction_to_sign(&approval.id, &wallet)
             .await
             .unwrap();
         let message = message_of(&wire);
@@ -699,7 +657,7 @@ mod tests {
         assert!(approvals.get(&approval.id, &other).await.unwrap().is_none());
         for refused in [
             approvals
-                .prepare(&approval.id, &other, Hash::new_from_array([6; 32]))
+                .transaction_to_sign(&approval.id, &other)
                 .await
                 .map(|_| ()),
             approvals
@@ -733,7 +691,7 @@ mod tests {
         let wallet = owner.wallet.to_string();
         let (approval, _) = created(&approvals, &owner.wallet).await;
         let wire = approvals
-            .prepare(&approval.id, &wallet, Hash::new_from_array([7; 32]))
+            .transaction_to_sign(&approval.id, &wallet)
             .await
             .unwrap();
 
@@ -849,7 +807,7 @@ mod tests {
         let (signed, _) = created(&approvals, &owner.wallet).await;
         let (denied, _) = created(&approvals, &owner.wallet).await;
         let wire = approvals
-            .prepare(&signed.id, &wallet, Hash::new_from_array([7; 32]))
+            .transaction_to_sign(&signed.id, &wallet)
             .await
             .unwrap();
 
@@ -913,11 +871,8 @@ mod tests {
     #[tokio::test]
     async fn a_signature_is_applied_only_to_the_transaction_it_signs() {
         let owner = owner(9);
-        let blockhash = Hash::new_from_array([8; 32]);
         let sign = |transaction: &VersionedTransaction| {
-            let mut prepared = transaction.clone();
-            prepared.message.set_recent_blockhash(blockhash);
-            let message = prepared.message.serialize();
+            let message = transaction.message.serialize();
             Signed {
                 signature: owner.sign(&message),
                 message,
@@ -935,6 +890,15 @@ mod tests {
         );
         assert!(apply_signature(&mut other, &owner.wallet, &signed).is_err());
         assert!(other.signatures.iter().all(|s| *s == Signature::default()));
+
+        // The same payment over another blockhash: a payee that pinned the
+        // blockhash would refuse it, so it is not the approved transaction.
+        let mut moved = genuine.clone();
+        moved
+            .message
+            .set_recent_blockhash(solana_hash::Hash::new_from_array([8; 32]));
+        assert!(apply_signature(&mut moved, &owner.wallet, &signed).is_err());
+        assert!(apply_signature(&mut moved, &owner.wallet, &sign(&genuine)).is_err());
 
         // The genuine message with another key's signature.
         let intruder = super::tests::owner(10);

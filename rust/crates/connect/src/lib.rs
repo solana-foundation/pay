@@ -75,9 +75,6 @@ pub struct AppState {
     /// Payments waiting for their wallet's owner to sign.
     #[cfg(feature = "mcp")]
     approvals: approval::Approvals,
-    /// Where a recent blockhash comes from when an owner is about to sign.
-    #[cfg(feature = "privy")]
-    blockhashes: Arc<dyn approval::routes::BlockhashSource>,
     /// The durable store every table above lives in.
     #[cfg(feature = "mcp")]
     kv: store::Kv,
@@ -293,8 +290,6 @@ impl AppState {
             grants: grants::Grants::new(kv.clone()),
             #[cfg(feature = "mcp")]
             approvals: approval::Approvals::new(kv.clone()),
-            #[cfg(feature = "privy")]
-            blockhashes: Arc::new(approval::routes::RpcBlockhashes),
             #[cfg(feature = "mcp")]
             kv,
             #[cfg(feature = "privy")]
@@ -370,21 +365,6 @@ impl AppState {
     #[cfg(feature = "mcp")]
     pub fn approvals(&self) -> &approval::Approvals {
         &self.approvals
-    }
-
-    #[cfg(feature = "privy")]
-    pub fn blockhashes(&self) -> &dyn approval::routes::BlockhashSource {
-        self.blockhashes.as_ref()
-    }
-
-    /// Take recent blockhashes from somewhere other than the RPC (tests).
-    #[cfg(feature = "privy")]
-    pub fn with_blockhashes(
-        mut self,
-        blockhashes: Arc<dyn approval::routes::BlockhashSource>,
-    ) -> Self {
-        self.blockhashes = blockhashes;
-        self
     }
 
     #[cfg(feature = "mcp")]

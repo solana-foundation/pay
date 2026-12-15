@@ -197,9 +197,10 @@ enum ApprovalState {
 /// How often the CLI asks whether the owner has decided. A person takes
 /// seconds at least; once a second is prompt without being a burden.
 const APPROVAL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
-/// Polls made at most: an approval lives five minutes at pay-connect, and
-/// this allows a minute more for clock skew before giving up.
-const APPROVAL_POLLS_MAX: u32 = 360;
+/// Polls made at most: an approval lives 50 seconds at pay-connect (as
+/// long as its blockhash can still land), and this allows a minute more
+/// for clock skew before giving up.
+const APPROVAL_POLLS_MAX: u32 = 110;
 
 #[async_trait]
 impl SolanaSigner for PayConnectSigner {
@@ -321,10 +322,10 @@ fn unix_now() -> u64 {
 }
 
 /// The transaction pay-connect returned, after checking that the owner
-/// signed *this* payment: its message must be `original`'s with only the
-/// recent blockhash replaced (the owner signs over a fresh one), and the
-/// signature must verify over it under the wallet's key. pay-connect could
-/// otherwise hand back a signature over a different payment.
+/// signed *this* payment: its message must be `original`'s, byte for byte
+/// (a payee may refuse any blockhash but the one it challenged with), and
+/// the signature must verify over it under the wallet's key. pay-connect
+/// could otherwise hand back a signature over a different payment.
 fn owner_signed(
     original: &VersionedTransaction,
     wallet: &Pubkey,
@@ -336,10 +337,8 @@ fn owner_signed(
         .map_err(|error| SignerError::SerializationError(error.to_string()))?;
     let signed: VersionedTransaction = bincode::deserialize(&bytes)
         .map_err(|error| SignerError::SerializationError(error.to_string()))?;
-    let mut expected = original.message.clone();
-    expected.set_recent_blockhash(*signed.message.recent_blockhash());
     let message = signed.message.serialize();
-    if expected.serialize() != message {
+    if original.message.serialize() != message {
         return Err(SignerError::SigningFailed(
             "pay-connect returned a different transaction than the one sent".to_string(),
         ));
@@ -434,13 +433,9 @@ mod tests {
         }
     }
 
-    /// What pay-connect returns once the owner signed `transaction` over a
-    /// fresh blockhash.
+    /// What pay-connect returns once the owner signed `transaction`.
     fn approved(owner: &Owner, transaction: &VersionedTransaction) -> (String, Signature) {
         let mut signed = transaction.clone();
-        signed
-            .message
-            .set_recent_blockhash(Hash::new_from_array([7; 32]));
         let signature = Signature::from(owner.key.sign(&signed.message.serialize()).to_bytes());
         let index = signed
             .message
@@ -456,16 +451,12 @@ mod tests {
     }
 
     #[test]
-    fn the_owners_signature_over_a_fresh_blockhash_is_accepted() {
+    fn the_owners_signature_of_the_payment_as_sent_is_accepted() {
         let owner = owner(1);
         let original = payment(&owner.wallet, 1_000);
         let (transaction_b64, signature) = approved(&owner, &original);
         let signed = owner_signed(&original, &owner.wallet, &transaction_b64, &signature).unwrap();
-        assert_eq!(
-            *signed.message.recent_blockhash(),
-            Hash::new_from_array([7; 32])
-        );
-        assert_ne!(signed.message, original.message, "the blockhash changed");
+        assert_eq!(signed.message, original.message);
     }
 
     /// pay-connect must not be able to swap in another payment, another
@@ -478,6 +469,15 @@ mod tests {
         // A different payment, validly signed by the owner.
         let (other_b64, other_signature) = approved(&owner, &payment(&owner.wallet, 9_000));
         assert!(owner_signed(&original, &owner.wallet, &other_b64, &other_signature).is_err());
+
+        // This payment over another blockhash, validly signed by the owner:
+        // not what was sent, and not what its payee challenged for.
+        let mut moved = original.clone();
+        moved
+            .message
+            .set_recent_blockhash(Hash::new_from_array([7; 32]));
+        let (moved_b64, moved_signature) = approved(&owner, &moved);
+        assert!(owner_signed(&original, &owner.wallet, &moved_b64, &moved_signature).is_err());
 
         // This payment, signed by another key.
         let intruder = super::tests::owner(2);

@@ -44,7 +44,6 @@ rmcp = { workspace = true, features = ["server", "transport-streamable-http-serv
 reqwest = { workspace = true, features = ["json"], optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
-solana-hash = { workspace = true }
 solana-keychain = { workspace = true }
 solana-message = { workspace = true }
 solana-pubkey = { workspace = true }
@@ -63,4 +62,5 @@ uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
 ed25519-dalek = { workspace = true }
+solana-hash = { workspace = true }
 tower = { version = "0.5", features = ["util"] }

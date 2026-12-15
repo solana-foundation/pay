@@ -134,8 +134,8 @@ async fn request_approval(
 #[serde(rename_all = "snake_case", tag = "status")]
 pub enum ApprovalState {
     Pending,
-    /// The owner signed: the transaction, with the blockhash they signed
-    /// over and their signature in place.
+    /// The owner signed: the transaction as it was sent, with their
+    /// signature in place.
     Signed {
         transaction_b64: String,
         signature: String,
@@ -294,7 +294,6 @@ mod tests {
     use super::*;
     use crate::approval::inspect::tests::{transfer, unsigned};
     use ed25519_dalek::{Signer, SigningKey};
-    use solana_hash::Hash;
     use solana_pubkey::Pubkey;
     use solana_signature::Signature;
 
@@ -337,7 +336,7 @@ mod tests {
     }
 
     /// The CLI asks, the owner signs on connect.pay.sh, and the CLI gets a
-    /// transaction signed by the owner over the blockhash they saw.
+    /// transaction it sent, signed by the owner.
     #[tokio::test]
     async fn a_cli_payment_is_signed_by_the_owner_not_by_pay_connect() {
         let state = AppState::new("https://mcp.test").with_pages_url("https://connect.test");
@@ -355,10 +354,9 @@ mod tests {
             ApprovalState::Pending
         );
 
-        let blockhash = Hash::new_from_array([4; 32]);
         let wire = state
             .approvals()
-            .prepare(&requested.approval_id, &tenant.pubkey, blockhash)
+            .transaction_to_sign(&requested.approval_id, &tenant.pubkey)
             .await
             .unwrap();
         let prepared: VersionedTransaction = bincode::deserialize(&wire).unwrap();
@@ -381,10 +379,10 @@ mod tests {
         assert!(!complete, "the sponsor has not signed yet");
         let signed: VersionedTransaction =
             bincode::deserialize(&STANDARD.decode(transaction_b64).unwrap()).unwrap();
-        assert_eq!(*signed.message.recent_blockhash(), blockhash);
-        let mut expected = transaction.message.clone();
-        expected.set_recent_blockhash(blockhash);
-        assert_eq!(signed.message, expected, "only the blockhash changed");
+        assert_eq!(
+            signed.message, transaction.message,
+            "no message byte changed"
+        );
         let wallet: Pubkey = tenant.pubkey.parse().unwrap();
         let index = signed
             .message

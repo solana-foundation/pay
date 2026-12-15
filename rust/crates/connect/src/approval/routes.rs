@@ -3,15 +3,13 @@
 //! - `GET /api/approvals` lists the payments waiting on the caller's wallet;
 //! - `GET /api/approvals/{id}` shows one, whatever became of it;
 //! - `POST /api/approvals/{id}/prepare` returns the transaction to sign,
-//!   with a recent blockhash;
+//!   exactly as it was built;
 //! - `POST /api/approvals/{id}/sign` takes the wallet's signature over it;
 //! - `POST /api/approvals/{id}/deny` refuses it.
 //!
 //! Every route needs the caller's live Privy sign-in, and only ever touches
 //! approvals of the wallet bound to that user. An approval of another
 //! wallet answers exactly as one that does not exist.
-
-use std::time::Duration;
 
 use axum::Json;
 use axum::body::Bytes;
@@ -21,7 +19,6 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
-use solana_hash::Hash;
 use solana_signature::Signature;
 
 use super::{App, Approval, Status, StepError};
@@ -30,64 +27,6 @@ use crate::protocol::{ApiError, MAX_DECISION_BODY_BYTES, is_base64url_alphabet, 
 
 /// Longest approval id accepted in a path: ids are 43 characters.
 const ID_CHARS_MAX: usize = 128;
-/// An RPC node answers `getLatestBlockhash` in tens of milliseconds; past
-/// this the owner is told to try again rather than left on a spinner.
-const BLOCKHASH_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Where a recent blockhash comes from.
-#[async_trait::async_trait]
-pub trait BlockhashSource: Send + Sync {
-    async fn latest(&self) -> Result<Hash, String>;
-}
-
-/// The mainnet RPC's latest confirmed blockhash.
-pub struct RpcBlockhashes;
-
-#[async_trait::async_trait]
-impl BlockhashSource for RpcBlockhashes {
-    async fn latest(&self) -> Result<Hash, String> {
-        #[derive(Deserialize)]
-        struct Reply {
-            result: ReplyResult,
-        }
-        #[derive(Deserialize)]
-        struct ReplyResult {
-            value: ReplyValue,
-        }
-        #[derive(Deserialize)]
-        struct ReplyValue {
-            blockhash: String,
-        }
-        let client = reqwest::Client::builder()
-            .use_rustls_tls()
-            .timeout(BLOCKHASH_TIMEOUT)
-            .build()
-            .map_err(|error| error.to_string())?;
-        let reply: Reply = client
-            .post(pay_core::client::balance::mainnet_rpc_url())
-            .json(&serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "getLatestBlockhash",
-                "params": [{ "commitment": "confirmed" }],
-            }))
-            .send()
-            .await
-            .map_err(|error| error.to_string())?
-            .error_for_status()
-            .map_err(|error| error.to_string())?
-            .json()
-            .await
-            .map_err(|error| error.to_string())?;
-        reply
-            .result
-            .value
-            .blockhash
-            .parse::<Hash>()
-            .map_err(|error| format!("the RPC returned an invalid blockhash: {error}"))
-    }
-}
-
 /// An approval as the page sees it.
 #[derive(Debug, Serialize)]
 pub struct ApprovalView {
@@ -170,7 +109,7 @@ struct PreparedView {
 
 #[derive(Deserialize)]
 struct SignBody {
-    /// The wallet's signature over the prepared message, base58.
+    /// The wallet's signature over the transaction's message, base58.
     signature: String,
 }
 
@@ -212,23 +151,14 @@ pub async fn prepare(
 ) -> Result<Response, ApiError> {
     let wallet = caller_wallet(&state, &headers).await?;
     let id = checked_id(&id)?;
-    // Before the RPC round trip: an approval that cannot be signed needs none.
     let approval = state
         .approvals()
         .get(id, &wallet)
         .await?
         .ok_or_else(unknown)?;
-    let blockhash = state.blockhashes().latest().await.map_err(|error| {
-        tracing::error!(%error, "no recent blockhash for an approval");
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "temporarily_unavailable",
-            "pay.sh could not reach the Solana network. Try again in a moment.",
-        )
-    })?;
     let transaction = state
         .approvals()
-        .prepare(id, &wallet, blockhash)
+        .transaction_to_sign(id, &wallet)
         .await
         .map_err(step_refused)?;
     Ok(private(Json(PreparedView {
@@ -309,11 +239,6 @@ fn step_refused(error: StepError) -> ApiError {
             StatusCode::CONFLICT,
             "not_pending",
             "This payment is no longer waiting for approval.",
-        ),
-        StepError::NotPrepared => ApiError::new(
-            StatusCode::CONFLICT,
-            "not_prepared",
-            "This payment has not been prepared for signing.",
         ),
         StepError::InvalidSignature => ApiError::bad_request(
             "invalid_signature",

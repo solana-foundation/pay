@@ -301,7 +301,6 @@ mod tests {
     use crate::grants::GrantKind;
     use crate::store::Kv;
     use ed25519_dalek::{Signer, SigningKey};
-    use solana_hash::Hash;
 
     const TOKEN_PROGRAM: Pubkey =
         Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -358,7 +357,7 @@ mod tests {
     }
 
     /// Stand in for the owner's browser: wait for the approval to appear,
-    /// then prepare and sign it (or deny it).
+    /// then read and sign its transaction (or deny it).
     async fn owner_decides(fixture: &Fixture, approve: bool) {
         let wallet = fixture.signer.wallet.to_string();
         // The signer creates the approval a moment after the test starts
@@ -371,7 +370,7 @@ mod tests {
                 }
                 let wire = fixture
                     .approvals
-                    .prepare(&approval.id, &wallet, Hash::new_from_array([3; 32]))
+                    .transaction_to_sign(&approval.id, &wallet)
                     .await
                     .unwrap();
                 let prepared: VersionedTransaction = bincode::deserialize(&wire).unwrap();
@@ -394,6 +393,7 @@ mod tests {
         let fixture = fixture();
         announce(&fixture, &payment_intent()).unwrap();
         let mut tx = payment(&fixture.signer.wallet);
+        let built = tx.message.clone();
         let (signed, ()) = tokio::join!(
             fixture.signer.sign_transaction(&mut tx),
             owner_decides(&fixture, true)
@@ -404,9 +404,8 @@ mod tests {
         };
         assert!(signature.verify(fixture.signer.wallet.as_ref(), &tx.message.serialize()));
         assert_eq!(
-            *tx.message.recent_blockhash(),
-            Hash::new_from_array([3; 32]),
-            "the transaction carries the blockhash the owner signed"
+            tx.message, built,
+            "the owner signs the payment as built, its blockhash included"
         );
     }
 

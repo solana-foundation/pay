@@ -53,17 +53,23 @@ multisig. The page on connect.pay.sh decodes the same bytes with its own
 decoder (`pay-web-ui`, `apps/connect/src/lib/transaction.ts`) and shows what
 it found; where the two differ, this one is the stricter.
 
-**The owner signs over a fresh blockhash.** A person takes longer to approve
-than a blockhash lives, so `Approvals::prepare` puts a recent blockhash into
-the stored transaction when the page is about to sign, and nothing else
-changes. Only the last prepared message can be signed.
+**The owner signs the transaction exactly as it was built.** Nothing in the
+message changes after inspection, the recent blockhash included. A payee can
+pin the blockhash: an MPP charge challenge carries `recentBlockhash`, and
+pay-kit's verifier refuses a transaction over any other
+(`mpp/server/charge.rs`, "Transaction does not use the challenged
+blockhash"). An approval therefore lives 50 seconds (`APPROVAL_TTL`): a
+blockhash is accepted for about 60, and the signed payment still has to
+reach its payee and land. An earlier design put a fresh blockhash in when
+the page was about to sign, to give the owner five minutes; every charge
+with a pinned blockhash was then refused by its payee.
 
 **A signature is checked where it is accepted and again where it is used.**
-`Approvals::sign` accepts it only if it verifies over the prepared message
-under the wallet's key. `apply_signature`, the last step before a payment
-leaves, inspects the transaction again, requires the signed message to be
-that transaction's own with only the blockhash replaced, and verifies the
-signature once more. The CLI repeats that check on what pay-connect returns
+`Approvals::sign` accepts it only if it verifies over the stored
+transaction's message under the wallet's key. `apply_signature`, the last
+step before a payment leaves, inspects the transaction again, requires the
+signed message to be that transaction's own, byte for byte, and verifies
+the signature once more. The CLI repeats that check on what pay-connect returns
 (`pay-core`, `remote/payconnect.rs`), so pay-connect cannot hand it a
 signature over another payment.
 
@@ -88,10 +94,11 @@ Through the MCP connector:
    declines the link has refused the payment. A client without URL
    elicitation is not told anything: the owner finds the payment on
    connect.pay.sh's home page.
-4. The page (signed-in owner, `/api/approvals/*`) prepares, decodes, shows,
-   signs with the wallet, and posts the signature.
+4. The page (signed-in owner, `/api/approvals/*`) fetches the transaction
+   (`POST …/prepare`), decodes, shows, signs with the wallet, and posts the
+   signature.
 5. The waiting call, which polls the store, applies the signature and
-   continues the payment. After five minutes without a decision it fails
+   continues the payment. After 50 seconds without a decision it fails
    and names the link.
 
 Through the CLI: `POST /v1/wallets/{wallet}/sign-transaction` answers `202`
@@ -104,8 +111,6 @@ transaction.
 - Privy for identity and custody. Whether Privy enforces a passkey on every
   wallet signature server-side, and whether the app secret alone can reach
   a wallet with no additional signer, are not verified; see Trade-offs.
-- An RPC node for `getLatestBlockhash` (`PAY_MAINNET_RPC_URL`), at prepare
-  time.
 - The page on connect.pay.sh, in `pay-web-ui`.
 - Adding an instruction to the allowlist means adding it in two places: the
   inspector here and the decoder in the page.
@@ -127,8 +132,10 @@ transaction.
 
 - `cargo test -p pay-connect --all-features`: inspection (a plain payment
   read exactly; each drain attempt refused, several for their exact
-  reason), the approval store (only the latest prepared message signs; a
-  wrong key, another wallet, an expired or decided approval are refused),
+  reason), the approval store (only the transaction's own message signs,
+  not the same payment over another blockhash; a wrong key, another wallet,
+  an expired or decided approval are refused; a decision stands when the
+  pending index cannot be tidied, and a failed write gives its slot back),
   `apply_signature` against a different payment, a forged signature and an
   unparseable message, the signer end to end with a stand-in for the
   owner's browser, the CLI endpoints, and the Privy lookup that never
@@ -149,6 +156,12 @@ transaction.
   spike against a real Privy app before this is relied on.
 - **Hosts without URL elicitation** show nothing; the owner must know to
   open connect.pay.sh.
+- **The owner has under a minute.** That is the life of a blockhash, and
+  enough for a signed-in owner with the link in front of them; an owner who
+  has to sign in first will usually miss it and need the app to ask again.
+  A longer window needs a payment that does not expire with a blockhash (a
+  durable nonce, or a payee that re-issues its challenge after approval),
+  and both need the payee's cooperation.
 - **A timed-out approval is lost.** Asking again builds a new payment and a
   new approval; the result of an approved payment is not replayed to a
   retry.
