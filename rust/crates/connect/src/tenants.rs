@@ -13,13 +13,13 @@
 
 use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hmac::{Hmac, Mac};
 use pay_core::accounts::{Account, AccountsFile, AccountsStore, BackendKind, MAINNET_NETWORK};
 use pay_core::keystore::{AuthIntent, USD_MINOR_UNITS_PER_DOLLAR};
-use pay_core::remote::{CredentialSource, Credentials, MemoryCredentials};
+use pay_core::remote::{CredentialSource, MemoryCredentials};
 use pay_mcp::context::{CallScope, PayContext};
 use pay_mcp::policy::{MemoryLedger, PolicyGate, Reserved, SpendLedger, SpendPolicy};
 use rmcp::service::{RequestContext, RoleServer};
@@ -127,9 +127,6 @@ pub struct TenantRecord {
     pub wallet_id: String,
     /// The wallet's address.
     pub pubkey: String,
-    /// Provider credentials that sign for this wallet. Never stored: see
-    /// the module documentation.
-    pub credentials: Credentials,
     pub policy: SpendPolicy,
     /// Wallets this tenant's payments may reach.
     pub recipients: pay_mcp::ApprovedRecipients,
@@ -188,7 +185,7 @@ impl From<&TenantRecord> for StoredTenant {
 }
 
 impl StoredTenant {
-    fn into_record(self, credentials: Credentials) -> Result<TenantRecord, StoreError> {
+    fn into_record(self) -> Result<TenantRecord, StoreError> {
         let recipients = match self.recipients {
             None => pay_mcp::ApprovedRecipients::Any,
             Some(keys) => pay_mcp::ApprovedRecipients::Only(
@@ -204,7 +201,6 @@ impl StoredTenant {
             provider: self.provider,
             wallet_id: self.wallet_id,
             pubkey: self.pubkey,
-            credentials,
             policy: SpendPolicy {
                 per_call_ceiling: self.per_call_ceiling,
                 daily_cap: self.daily_cap,
@@ -268,8 +264,6 @@ pub struct TenantRegistry {
     /// Served over HTTPS: cookies are `Secure` and `__Host-` prefixed, so no
     /// sibling host can set or widen them. Plain-HTTP local runs use bare names.
     secure_cookies: bool,
-    /// Operator credentials per provider, attached to bindings on load.
-    operators: RwLock<HashMap<String, Credentials>>,
 }
 
 /// How a wallet's spend before this process started is accounted for.
@@ -376,25 +370,7 @@ impl TenantRegistry {
             ledger,
             cookies,
             secure_cookies,
-            operators: RwLock::default(),
         }
-    }
-
-    /// The credentials every binding with `provider` signs with.
-    pub fn set_operator_credentials(&self, provider: &str, credentials: Credentials) {
-        self.operators
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(provider.to_string(), credentials);
-    }
-
-    fn operator_credentials(&self, provider: &str) -> Credentials {
-        self.operators
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(provider)
-            .cloned()
-            .unwrap_or_default()
     }
 
     /// Apply a tenant's hosted spending policy to a transaction whose amount
@@ -817,8 +793,7 @@ impl TenantRegistry {
             tracing::error!(subject, "a stored binding names another subject");
             return Err(StoreError::Corrupt);
         }
-        let credentials = self.operator_credentials(&stored.provider);
-        Ok(Some(Arc::new(stored.into_record(credentials)?)))
+        Ok(Some(Arc::new(stored.into_record()?)))
     }
 
     async fn subjects_on(
@@ -1257,16 +1232,12 @@ mod tests {
     use pay_core::keystore::AuthIntent;
 
     pub(crate) fn record(subject: &str) -> TenantRecord {
-        let mut credentials = Credentials::new();
-        credentials.insert("secret_key".to_string(), "sk_test_1".to_string());
-        credentials.insert("wallet_secret".to_string(), "ws".to_string());
         TenantRecord {
             subject: subject.to_string(),
             account_name: "grok".to_string(),
             provider: "test-provider".to_string(),
             wallet_id: "acc_1".to_string(),
             pubkey: "CcZFhGwFVkZevr555EZJpWbeq4irboT6zHfrSKWKCy3Z".to_string(),
-            credentials,
             policy: SpendPolicy::dollars(1.0, 5.0),
             recipients: DEFAULT_RECIPIENTS,
         }
@@ -1393,9 +1364,6 @@ mod tests {
             vec![pay_core::remote::delegated::HANDLE_FIELD],
             "nothing a provider could sign with"
         );
-        for secret in tenant.credentials.values() {
-            assert!(!credentials.values().any(|value| value == secret));
-        }
     }
 
     /// Over HTTPS a cookie is read only under its `__Host-` name, which a
@@ -1537,8 +1505,10 @@ mod tests {
         assert!(!a.contains("pro_123"));
     }
 
+    /// A binding names a wallet. There is nothing else to store: no
+    /// provider secret exists that could sign for it.
     #[tokio::test]
-    async fn a_stored_binding_never_holds_credentials_and_takes_the_operators() {
+    async fn a_stored_binding_names_a_wallet_and_nothing_to_sign_with() {
         let kv = Kv::memory();
         let registry = TenantRegistry::with_store(
             kv.clone(),
@@ -1552,31 +1522,31 @@ mod tests {
             .await
             .unwrap()
             .expect("the binding is stored");
-        let stored = stored.to_string();
-        assert!(stored.contains("acc_1"), "{stored}");
-        for secret in ["sk_test_1", "ws", "secret_key"] {
-            assert!(
-                !stored.contains(secret),
-                "a credential reached the store: {stored}"
-            );
-        }
-        assert!(
-            registry
-                .get("sub_1")
-                .await
-                .unwrap()
-                .unwrap()
-                .credentials
-                .is_empty(),
-            "no operator is configured for this provider"
-        );
-        let mut operator = Credentials::new();
-        operator.insert("secret_key".to_string(), "sk_operator".to_string());
-        registry.set_operator_credentials("test-provider", operator);
+        let fields: Vec<&str> = stored
+            .as_object()
+            .expect("a binding is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut fields = fields;
+        fields.sort_unstable();
         assert_eq!(
-            registry.get("sub_1").await.unwrap().unwrap().credentials["secret_key"],
-            "sk_operator"
+            fields,
+            [
+                "account_name",
+                "daily_cap",
+                "per_call_ceiling",
+                "provider",
+                "pubkey",
+                "recipients",
+                "subject",
+                "wallet_id",
+            ],
+            "a binding stores only what names the wallet and its limits"
         );
+        let loaded = registry.get("sub_1").await.unwrap().unwrap();
+        assert_eq!(loaded.wallet_id, "acc_1");
+        assert_eq!(loaded.pubkey, record("sub_1").pubkey);
     }
 
     /// The headers of a browser holding `registry`'s guest cookie for

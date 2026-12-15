@@ -1,28 +1,30 @@
-//! Privy as the connector's identity and wallet.
+//! Privy as the connector's identity, and the custodian of its users' wallets.
 //!
 //! A browser-only MCP user has no CLI and no keychain. With Privy the
-//! consent page signs them in (email, passkey, social), Privy holds the
-//! wallet, and pay-connect keeps nothing secret per user:
+//! consent page signs them in (passkey, email), Privy holds the wallet for
+//! them, and pay-connect holds nothing that can sign for it:
 //!
 //! 1. The page obtains a Privy access token and posts it with Approve.
 //! 2. pay-connect verifies the token offline (ES256, the app's verification
 //!    key from the dashboard) and takes the user's DID as identity.
-//! 3. It finds the user's Solana wallet, or creates one owned by the user
-//!    with pay's key quorum as an additional signer and the configured
-//!    policy, and binds a tenant to it.
-//! 4. Tool calls sign through pay-core's `privy` provider with the app's
-//!    three operator credentials; Privy's policy and pay's spend policy
-//!    both apply.
+//! 3. It looks up the user's embedded Solana wallet, which the page created
+//!    in the browser, and binds a tenant to its address. A wallet that
+//!    lists any signer besides its owner is refused: nobody but the owner
+//!    may be able to sign for a wallet pay-connect hosts.
+//! 4. A payment is signed by the owner on connect.pay.sh (see
+//!    [`crate::approval`]). pay-connect never calls Privy to sign.
+//!
+//! The app secret is used for two reads only: the user and their wallet.
+//! pay-connect has no authorization key and no key quorum.
 //!
 //! Everything pay-connect needs is in the environment: `PRIVY_APP_ID`,
-//! `PRIVY_APP_SECRET`, `PRIVY_AUTHORIZATION_PRIVATE_KEY` (`wallet-auth:…`),
-//! `PRIVY_SIGNER_ID` (that key's quorum id), optionally `PRIVY_POLICY_ID`,
-//! `PRIVY_API_BASE_URL`, and one of `PRIVY_VERIFICATION_KEY` (a single PEM,
-//! `\n` escapes accepted) or `PRIVY_JWKS_URL` (default: the app's JWKS at
-//! auth.privy.io; it can hold several keys during a rotation). The JWKS is
-//! refetched every few minutes and replaced wholesale, so a key Privy
-//! retires stops verifying; keys due for a refetch that fails stop verifying
-//! too, and a `kid` the current set does not name never verifies.
+//! `PRIVY_APP_SECRET`, `PRIVY_API_BASE_URL`, and one of
+//! `PRIVY_VERIFICATION_KEY` (a single PEM, `\n` escapes accepted) or
+//! `PRIVY_JWKS_URL` (default: the app's JWKS at auth.privy.io; it can hold
+//! several keys during a rotation). The JWKS is refetched every few minutes
+//! and replaced wholesale, so a key Privy retires stops verifying; keys due
+//! for a refetch that fails stop verifying too, and a `kid` the current set
+//! does not name never verifies.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
@@ -38,9 +40,6 @@ pub const APP_ID_ENV: &str = "PRIVY_APP_ID";
 pub const APP_SECRET_ENV: &str = "PRIVY_APP_SECRET";
 pub const VERIFICATION_KEY_ENV: &str = "PRIVY_VERIFICATION_KEY";
 pub const JWKS_URL_ENV: &str = "PRIVY_JWKS_URL";
-pub const AUTHORIZATION_KEY_ENV: &str = "PRIVY_AUTHORIZATION_PRIVATE_KEY";
-pub const SIGNER_ID_ENV: &str = "PRIVY_SIGNER_ID";
-pub const POLICY_ID_ENV: &str = "PRIVY_POLICY_ID";
 pub const API_BASE_ENV: &str = "PRIVY_API_BASE_URL";
 const DEFAULT_API_BASE: &str = "https://api.privy.io/v1";
 /// `iss` of every Privy access token.
@@ -57,12 +56,6 @@ pub struct Config {
     /// app's JWKS from `jwks_url` instead.
     pub verification_key: Option<String>,
     pub jwks_url: String,
-    /// `wallet-auth:` P-256 private key; signs every wallet RPC.
-    pub authorization_key: String,
-    /// Key quorum id of that key, as Privy lists it on wallets.
-    pub signer_id: String,
-    /// Policy attached to wallets pay-connect creates.
-    pub policy_id: Option<String>,
     pub api_base: String,
 }
 
@@ -102,9 +95,6 @@ impl Config {
             verification_key: non_empty(std::env::var(VERIFICATION_KEY_ENV).ok())
                 .map(|k| k.replace("\\n", "\n")),
             jwks_url,
-            authorization_key: need(AUTHORIZATION_KEY_ENV)?,
-            signer_id: need(SIGNER_ID_ENV)?,
-            policy_id: non_empty(std::env::var(POLICY_ID_ENV).ok()),
             api_base: non_empty(std::env::var(API_BASE_ENV).ok())
                 .map(|u| u.trim_end_matches('/').to_string())
                 .unwrap_or_else(|| DEFAULT_API_BASE.to_string()),
@@ -151,9 +141,10 @@ pub struct SignOutBearer {
 pub struct Wallet {
     pub id: String,
     pub address: String,
-    /// Whether pay's key quorum is a signer, under the configured policy
-    /// when there is one, so tool calls can sign.
-    pub pay_can_sign: bool,
+    /// Whether the wallet lists no signer besides its owner. Only such a
+    /// wallet is hosted: anyone else able to sign could pay from it without
+    /// the owner's approval.
+    pub owner_is_sole_signer: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -439,14 +430,6 @@ impl Privy {
         &self.cfg.app_id
     }
 
-    pub fn signer_id(&self) -> &str {
-        &self.cfg.signer_id
-    }
-
-    pub fn policy_id(&self) -> Option<&str> {
-        self.cfg.policy_id.as_deref()
-    }
-
     /// The identity a token signed by the app's keys proves, under
     /// `validation`, whether or not its session is still live.
     fn decode(
@@ -523,13 +506,6 @@ impl Privy {
             .header("privy-app-id", &self.cfg.app_id)
     }
 
-    fn post(&self, path: &str) -> reqwest::RequestBuilder {
-        self.http
-            .post(format!("{}{path}", self.cfg.api_base))
-            .basic_auth(&self.cfg.app_id, Some(&self.cfg.app_secret))
-            .header("privy-app-id", &self.cfg.app_id)
-    }
-
     async fn read<T: serde::de::DeserializeOwned>(
         response: reqwest::Response,
         what: &str,
@@ -554,7 +530,7 @@ impl Privy {
     }
 
     /// The user's embedded Solana wallet, if they have one, with whether
-    /// pay may sign for it.
+    /// its owner is the only one who can sign for it.
     pub async fn solana_wallet(&self, user_id: &str) -> Result<Option<Wallet>, PrivyError> {
         let path = format!("/users/{}", urlencode(user_id));
         let user: UserResponse = Self::read(self.get(&path).send().await?, "user").await?;
@@ -591,59 +567,16 @@ impl Privy {
         Ok(Some(self.wallet_from(wallet)))
     }
 
-    /// Create a Solana wallet owned by the user, with pay's key quorum as a
-    /// signer and the configured policy. Needs only the app credentials.
-    pub async fn create_wallet(&self, user_id: &str) -> Result<Wallet, PrivyError> {
-        let mut body = json!({
-            "chain_type": "solana",
-            "owner": { "user_id": user_id },
-            "additional_signers": [{ "signer_id": self.cfg.signer_id }],
-        });
-        if let Some(policy) = &self.cfg.policy_id {
-            body["policy_ids"] = json!([policy]);
-        }
-        let wallet: WalletResponse =
-            Self::read(self.post("/wallets").json(&body).send().await?, "wallet").await?;
-        Ok(self.wallet_from(wallet))
-    }
-
-    /// The wallet a tenant for `user_id` signs with: the existing one, or a
-    /// new one.
-    pub async fn wallet_for(&self, user_id: &str) -> Result<Wallet, PrivyError> {
-        match self.solana_wallet(user_id).await? {
-            Some(wallet) => Ok(wallet),
-            None => self.create_wallet(user_id).await,
-        }
-    }
-
     fn wallet_from(&self, wallet: WalletResponse) -> Wallet {
-        let signer = wallet
-            .additional_signers
-            .iter()
-            .find(|s| s.id() == self.cfg.signer_id);
-        let is_owner = wallet.owner_id.as_deref() == Some(self.cfg.signer_id.as_str());
-        // With a policy configured, it must govern the wallet, and pay's
-        // signer must not carry overrides that replace it.
-        let policy_bound = match &self.cfg.policy_id {
-            None => true,
-            Some(policy) => {
-                wallet.policy_ids.iter().any(|p| p == policy)
-                    && signer.is_none_or(|s| {
-                        let overrides = s.override_policy_ids();
-                        overrides.is_empty() || overrides == [policy.as_str()]
-                    })
-            }
-        };
-        let pay_can_sign = (signer.is_some() || is_owner) && policy_bound;
         Wallet {
+            owner_is_sole_signer: wallet.additional_signers.is_empty(),
             id: wallet.id,
             address: wallet.address,
-            pay_can_sign,
         }
     }
 
-    /// The tenant record for a user's wallet: pay-core's `privy` provider
-    /// with the app's operator credentials, the same for every tenant.
+    /// The tenant record for a user's wallet. It names the wallet and
+    /// carries nothing that could sign for it.
     pub fn tenant_record(&self, subject: &str, wallet: &Wallet) -> TenantRecord {
         TenantRecord {
             subject: subject.to_string(),
@@ -651,29 +584,9 @@ impl Privy {
             provider: PROVIDER_ID.to_string(),
             wallet_id: wallet.id.clone(),
             pubkey: wallet.address.clone(),
-            credentials: self.operator_credentials(),
             policy: crate::tenants::DEFAULT_POLICY,
             recipients: crate::tenants::DEFAULT_RECIPIENTS,
         }
-    }
-
-    /// The app's operator credentials, which sign for every tenant's wallet.
-    /// Held in this process only; a stored binding never carries them.
-    pub fn operator_credentials(&self) -> pay_core::remote::Credentials {
-        let mut credentials = BTreeMap::new();
-        credentials.insert(
-            pay_core::remote::privy::APP_ID_FIELD.to_string(),
-            self.cfg.app_id.clone(),
-        );
-        credentials.insert(
-            pay_core::remote::privy::APP_SECRET_FIELD.to_string(),
-            self.cfg.app_secret.clone(),
-        );
-        credentials.insert(
-            pay_core::remote::privy::AUTHORIZATION_KEY_FIELD.to_string(),
-            self.cfg.authorization_key.clone(),
-        );
-        credentials
     }
 }
 
@@ -1083,42 +996,17 @@ struct WalletResponse {
     #[serde(default)]
     chain_type: Option<String>,
     #[serde(default)]
-    owner_id: Option<String>,
-    #[serde(default)]
     additional_signers: Vec<Signer>,
-    #[serde(default)]
-    policy_ids: Vec<String>,
 }
 
-/// Privy has listed signers both as bare ids and as `{ "signer_id": … }`.
+/// A signer listed on a wallet. Privy has written these both as bare ids
+/// and as objects; which signer it is does not matter here, only that there
+/// is one.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Signer {
-    Id(String),
-    Object {
-        signer_id: String,
-        #[serde(default)]
-        override_policy_ids: Vec<String>,
-    },
-}
-
-impl Signer {
-    fn id(&self) -> &str {
-        match self {
-            Signer::Id(id) => id,
-            Signer::Object { signer_id, .. } => signer_id,
-        }
-    }
-
-    fn override_policy_ids(&self) -> Vec<&str> {
-        match self {
-            Signer::Id(_) => Vec::new(),
-            Signer::Object {
-                override_policy_ids,
-                ..
-            } => override_policy_ids.iter().map(String::as_str).collect(),
-        }
-    }
+    Id(#[allow(dead_code)] String),
+    Object(#[allow(dead_code)] serde_json::Value),
 }
 
 #[cfg(test)]
@@ -1156,9 +1044,6 @@ pub(crate) mod tests {
                     app_secret: "secret_test".to_string(),
                     verification_key: Some(public),
                     jwks_url: "https://auth.test/jwks.json".to_string(),
-                    authorization_key: "wallet-auth:AAAA".to_string(),
-                    signer_id: SIGNER.to_string(),
-                    policy_id: Some("pol_1".to_string()),
                     api_base: api_base.to_string(),
                 },
             }
@@ -1213,7 +1098,13 @@ pub(crate) mod tests {
     pub(crate) struct MockPrivy {
         /// user id → (wallet id, signers)
         pub wallets: Mutex<BTreeMap<String, (String, Vec<String>)>>,
+        /// Wallet-creation requests received. pay-connect makes none: a
+        /// test that finds one here has found pay-connect creating wallets.
         pub created: Mutex<Vec<serde_json::Value>>,
+        /// Stand in for the page: a user looked up for the first time
+        /// already has the wallet their browser created at sign-up, owned
+        /// by them alone.
+        pub browser_creates_wallets: std::sync::atomic::AtomicBool,
     }
 
     /// Mock Privy users and wallets API on an ephemeral port.
@@ -1222,7 +1113,14 @@ pub(crate) mod tests {
             State(s): State<Arc<MockPrivy>>,
             Path(id): Path<String>,
         ) -> Json<serde_json::Value> {
-            let wallets = s.wallets.lock().unwrap();
+            let mut wallets = s.wallets.lock().unwrap();
+            if s.browser_creates_wallets
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && !wallets.contains_key(&id)
+            {
+                let wallet_id = format!("w_{}", wallets.len() + 1);
+                wallets.insert(id.clone(), (wallet_id, vec![]));
+            }
             let accounts = match wallets.get(&id) {
                 Some((wallet_id, _)) => json!([
                     { "type": "email", "address": "a@b.c" },
@@ -1969,15 +1867,12 @@ pub(crate) mod tests {
         let history = OnChainSpendHistory::new(format!("http://{addr}/"));
         assert_eq!(history.spent_today(ADDRESS).await, Ok(UNCOUNTABLE_SPEND));
 
-        let mut credentials = pay_core::remote::Credentials::new();
-        credentials.insert("secret_key".to_string(), "sk_test_1".to_string());
         let tenant = TenantRecord {
             subject: "sub_1".to_string(),
             account_name: "grok".to_string(),
             provider: PROVIDER_ID.to_string(),
             wallet_id: "w_1".to_string(),
             pubkey: ADDRESS.to_string(),
-            credentials,
             policy: pay_mcp::policy::SpendPolicy::dollars(1.0, 5.0),
             recipients: crate::tenants::DEFAULT_RECIPIENTS,
         };
@@ -2029,15 +1924,12 @@ pub(crate) mod tests {
             });
             OnChainSpendHistory::new(format!("http://{addr}/"))
         };
-        let mut credentials = pay_core::remote::Credentials::new();
-        credentials.insert("secret_key".to_string(), "sk_test_1".to_string());
         let tenant = TenantRecord {
             subject: "sub_1".to_string(),
             account_name: "grok".to_string(),
             provider: PROVIDER_ID.to_string(),
             wallet_id: "w_1".to_string(),
             pubkey: ADDRESS.to_string(),
-            credentials,
             policy: pay_mcp::policy::SpendPolicy::dollars(1.0, 5.0),
             recipients: crate::tenants::DEFAULT_RECIPIENTS,
         };
@@ -2126,40 +2018,30 @@ pub(crate) mod tests {
         assert_eq!(history.spent_today(ADDRESS).await, Ok(15_000));
     }
 
+    /// A wallet is hosted only when its owner is the one signer on it.
+    /// Whatever else Privy lists (a key quorum, with or without a policy)
+    /// could sign without the owner's approval.
     #[tokio::test]
-    async fn pay_signs_only_under_the_configured_policy() {
+    async fn only_a_wallet_with_no_other_signer_is_hostable() {
         let user = json!({ "id": USER, "linked_accounts": [
             { "type": "wallet", "id": "w_1", "address": ADDRESS, "chain_type": "solana",
               "connector_type": "embedded", "wallet_index": 0 }
         ]});
-        let wallet = |policies: serde_json::Value, signer: serde_json::Value| {
+        let wallet = |signers: serde_json::Value| {
             json!({ "id": "w_1", "address": ADDRESS, "chain_type": "solana",
-                    "additional_signers": [signer], "policy_ids": policies })
+                    "additional_signers": signers, "policy_ids": ["pol_1"] })
         };
-        let plain = json!({ "signer_id": SIGNER });
-        for (policies, signer, can_sign) in [
-            (json!(["pol_1"]), plain.clone(), true),
-            (json!(["pol_other", "pol_1"]), plain.clone(), true),
+        for (signers, sole) in [
+            (json!([]), true),
+            (json!([{ "signer_id": SIGNER }]), false),
+            (json!([SIGNER]), false),
             (
-                json!(["pol_1"]),
-                json!({ "signer_id": SIGNER, "override_policy_ids": ["pol_1"] }),
-                true,
-            ),
-            (json!(["pol_1"]), json!(SIGNER), true),
-            (json!([]), plain.clone(), false),
-            (json!(["pol_other"]), plain.clone(), false),
-            (
-                json!(["pol_1"]),
-                json!({ "signer_id": SIGNER, "override_policy_ids": ["pol_broad"] }),
+                json!([{ "signer_id": SIGNER, "override_policy_ids": ["pol_1"] }]),
                 false,
             ),
-            (
-                json!(["pol_1"]),
-                json!({ "signer_id": SIGNER, "override_policy_ids": ["pol_1", "pol_broad"] }),
-                false,
-            ),
+            (json!([{ "signer_id": "kq_someone_else" }]), false),
         ] {
-            let base = serve_json(user.clone(), wallet(policies.clone(), signer.clone())).await;
+            let base = serve_json(user.clone(), wallet(signers.clone())).await;
             let privy = Privy::new(FakeApp::new(&base).cfg).unwrap();
             assert_eq!(
                 privy
@@ -2167,63 +2049,67 @@ pub(crate) mod tests {
                     .await
                     .unwrap()
                     .unwrap()
-                    .pay_can_sign,
-                can_sign,
-                "{policies} {signer}"
+                    .owner_is_sole_signer,
+                sole,
+                "{signers}"
             );
         }
-        // Without a configured policy only signer membership matters.
-        let base = serve_json(user, wallet(json!([]), plain)).await;
-        let mut cfg = FakeApp::new(&base).cfg;
-        cfg.policy_id = None;
+        // A wallet response with no signer list at all has none.
+        let base = serve_json(
+            user,
+            json!({ "id": "w_1", "address": ADDRESS, "chain_type": "solana" }),
+        )
+        .await;
+        let privy = Privy::new(FakeApp::new(&base).cfg).unwrap();
         assert!(
-            Privy::new(cfg)
-                .unwrap()
+            privy
                 .solana_wallet(USER)
                 .await
                 .unwrap()
                 .unwrap()
-                .pay_can_sign
+                .owner_is_sole_signer
         );
     }
 
+    /// pay-connect reads wallets; it never creates one, and a tenant record
+    /// is an address with nothing to sign with.
     #[tokio::test]
-    async fn finds_creates_and_flags_wallets() {
+    async fn finds_wallets_and_never_creates_one() {
         let mock = Arc::new(MockPrivy::default());
         let base = mock_privy(mock.clone()).await;
-        let app = FakeApp::new(&base);
-        let privy = Privy::new(app.cfg.clone()).unwrap();
+        let privy = Privy::new(FakeApp::new(&base).cfg).unwrap();
 
         assert!(privy.solana_wallet(USER).await.unwrap().is_none());
-        let created = privy.wallet_for(USER).await.unwrap();
-        assert_eq!(created.address, ADDRESS);
-        assert!(created.pay_can_sign);
-        // Clone out: `&guard[0]` would keep the lock for the whole test.
-        let body = mock.created.lock().unwrap()[0].clone();
-        assert_eq!(body["chain_type"], "solana");
-        assert_eq!(body["owner"]["user_id"], USER);
-        assert_eq!(body["additional_signers"][0]["signer_id"], SIGNER);
-        assert_eq!(body["policy_ids"][0], "pol_1");
+        assert!(
+            mock.created.lock().unwrap().is_empty(),
+            "a user without a wallet gets none from pay-connect"
+        );
 
-        // Second time: found, not created again.
-        let found = privy.wallet_for(USER).await.unwrap();
-        assert_eq!(found.id, created.id);
-        assert_eq!(mock.created.lock().unwrap().len(), 1);
+        // The page created one in the browser, owned by the user alone.
+        mock.wallets
+            .lock()
+            .unwrap()
+            .insert(USER.to_string(), ("w_1".to_string(), vec![]));
+        let found = privy.solana_wallet(USER).await.unwrap().unwrap();
+        assert_eq!(found.address, ADDRESS);
+        assert!(found.owner_is_sole_signer);
 
-        // A wallet the user made without pay as a signer is found but
-        // flagged: the page must add the signer before approving.
+        // One that still lists another signer is found, and flagged.
         mock.wallets.lock().unwrap().insert(
             "did:privy:other".to_string(),
-            ("w_theirs".to_string(), vec!["kq_someone_else".to_string()]),
+            ("w_theirs".to_string(), vec![SIGNER.to_string()]),
         );
-        let theirs = privy.wallet_for("did:privy:other").await.unwrap();
-        assert!(!theirs.pay_can_sign);
+        let theirs = privy
+            .solana_wallet("did:privy:other")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!theirs.owner_is_sole_signer);
 
-        let record = privy.tenant_record("sub_1", &created);
+        let record = privy.tenant_record("sub_1", &found);
         assert_eq!(record.provider, "privy");
-        assert_eq!(record.wallet_id, created.id);
+        assert_eq!(record.wallet_id, found.id);
         assert_eq!(record.pubkey, ADDRESS);
-        assert_eq!(record.credentials["app_id"], "app_test");
-        assert_eq!(record.credentials["authorization_key"], "wallet-auth:AAAA");
+        assert!(mock.created.lock().unwrap().is_empty());
     }
 }

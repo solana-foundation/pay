@@ -114,6 +114,26 @@ impl Approval {
     fn is_open(&self, now_ms: u64) -> bool {
         self.status == Status::Pending && !self.is_expired(now_ms)
     }
+
+    /// The transaction with its owner's signature on it, for a signed
+    /// approval. The signature is checked against the transaction again
+    /// ([`apply_signature`]); an approval that is not signed, or whose
+    /// signature does not fit, is an error.
+    pub fn signed_transaction(&self) -> Result<VersionedTransaction, &'static str> {
+        let Status::Signed { signature } = &self.status else {
+            return Err("the approval is not signed");
+        };
+        let signed = Signed {
+            message: prepared_message(self).ok_or("the approval was never prepared")?,
+            signature: signature
+                .parse()
+                .map_err(|_| "the stored signature does not parse")?,
+        };
+        let wallet = parse_address(&self.wallet).ok_or("the stored wallet is not an address")?;
+        let mut transaction = stored_transaction(self);
+        apply_signature(&mut transaction, &wallet, &signed)?;
+        Ok(transaction)
+    }
 }
 
 /// A payment to put in front of a wallet's owner.

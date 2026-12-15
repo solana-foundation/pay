@@ -1,28 +1,40 @@
 //! Tenant-scoped wallet access for a linked CLI.
+//!
+//! The CLI on a user's computer builds a payment and asks its hosted wallet
+//! to sign it. pay-connect cannot: the wallet's owner signs, on
+//! connect.pay.sh. So a signing request becomes an approval
+//! ([`crate::approval`]): the CLI is told where the owner approves it, and
+//! polls until they have.
+//!
+//! - `GET /v1/wallets` names the wallet the CLI token stands for;
+//! - `POST /v1/wallets/{wallet}/sign-transaction` stores the payment for
+//!   approval and answers `202` with the approval's id and page;
+//! - `GET /v1/wallets/{wallet}/approvals/{id}` says where it stands, and
+//!   once the owner signed, returns the signed transaction;
+//! - `POST /v1/wallets/{wallet}/sign-message` is always refused.
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
-use solana_keychain::TransactionSigner;
-use solana_message::VersionedMessage;
-use solana_pubkey::Pubkey;
 use solana_transaction::versioned::VersionedTransaction;
 
 use crate::AppState;
-use crate::protocol::ApiError;
+use crate::approval::{App, Approval, CreateError, NewApproval, Status};
+use crate::grants::GrantKind;
+use crate::protocol::{ApiError, is_base64url_alphabet};
 use crate::tenants::TenantRecord;
 
-const MAX_TRANSACTION_BYTES: usize = 16 * 1024;
-const MAX_INSTRUCTIONS: usize = 16;
-const MAX_TRANSFERS: usize = 8;
-const MAX_COMPUTE_UNIT_LIMIT: u32 = 1_400_000;
-const MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS: u64 = 50_000;
-/// Most priority fee a fee-paying hosted wallet may be asked for: far below
-/// the one-cent minimum each transaction reserves.
-const MAX_FEE_PAYER_PRIORITY_LAMPORTS: u64 = 1_000;
+/// A serialized transaction is at most one packet (1232 bytes); this leaves
+/// room for nothing else.
+const MAX_TRANSACTION_BYTES: usize = 1_232;
+/// Longest approval id accepted in a path: ids are 43 characters.
+const ID_CHARS_MAX: usize = 128;
+/// What the owner reads above the amounts the page decodes itself.
+const CLI_SUMMARY: &str = "A payment prepared by the pay CLI on your computer";
 
 #[derive(Serialize)]
 pub struct WalletView {
@@ -46,54 +58,145 @@ pub struct SignTransactionRequest {
     transaction_b64: String,
 }
 
-#[derive(Serialize)]
-pub struct SignTransactionResponse {
-    transaction_b64: String,
-    signature: String,
-    complete: bool,
+/// Where the owner approves a payment the CLI asked for.
+#[derive(Debug, Serialize)]
+pub struct ApprovalRequested {
+    approval_id: String,
+    /// The page on connect.pay.sh where the owner signs.
+    approval_url: String,
+    /// Unix seconds: when the approval stops being signable.
+    expires_at: u64,
 }
 
+/// `POST /v1/wallets/{wallet}/sign-transaction`
 pub async fn sign_transaction(
     State(state): State<AppState>,
     Path(wallet): Path<String>,
     headers: HeaderMap,
     Json(request): Json<SignTransactionRequest>,
-) -> Result<Json<SignTransactionResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let tenant = authenticate_wallet(&state, &headers, &wallet).await?;
     let bytes = decode_bounded(&request.transaction_b64, MAX_TRANSACTION_BYTES)?;
-    let mut transaction: VersionedTransaction = bincode::deserialize(&bytes).map_err(|_| {
+    let transaction: VersionedTransaction = bincode::deserialize(&bytes).map_err(|_| {
         ApiError::bad_request(
             "invalid_transaction",
             "The transaction is not valid Solana wire data.",
         )
     })?;
-    let amount_minor = transaction_spend_minor(&transaction, &tenant.pubkey)?;
-    // The reservation covers exactly this checked message.
-    let checked_message = transaction.message.serialize();
-    let wallet: Pubkey = tenant
-        .pubkey
-        .parse()
-        .map_err(|_| signing_denied("The hosted wallet address is invalid."))?;
-    let reservation = state
-        .tenants()
-        .reserve_cli_transaction(&tenant, amount_minor)
-        .map_err(policy_denied)?;
-    let signer = connect_signer(tenant).await?;
-    let result = signer
-        .sign_transaction(&mut transaction)
-        .await
-        .map_err(provider_error)?;
-    let complete = matches!(result, solana_keychain::SignTransactionResult::Complete(_));
-    let (transaction_b64, signature) = result.into_signed_transaction();
-    verify_signed(&checked_message, &wallet, &transaction_b64, &signature)?;
-    reservation.commit();
-    Ok(Json(SignTransactionResponse {
-        transaction_b64,
-        signature: signature.to_string(),
-        complete,
-    }))
+    let requested = request_approval(&state, &tenant, &transaction).await?;
+    Ok((StatusCode::ACCEPTED, Json(requested)).into_response())
 }
 
+/// Store `transaction` for the approval of `tenant`'s wallet owner.
+async fn request_approval(
+    state: &AppState,
+    tenant: &TenantRecord,
+    transaction: &VersionedTransaction,
+) -> Result<ApprovalRequested, ApiError> {
+    let wallet = crate::approval::inspect::parse_address(&tenant.pubkey)
+        .ok_or_else(|| signing_denied("The hosted wallet address is invalid."))?;
+    let approval = state
+        .approvals()
+        .create(NewApproval {
+            wallet,
+            app: App {
+                name: "pay CLI".to_string(),
+                host: "cli".to_string(),
+                kind: GrantKind::Cli,
+            },
+            summary: CLI_SUMMARY,
+            amount_usd_minor: None,
+            transaction,
+        })
+        .await
+        .map_err(|error| match error {
+            CreateError::Refused(why) => signing_denied(format!(
+                "This transaction cannot be approved from a pay.sh wallet: {why}."
+            )),
+            CreateError::TooManyPending => ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_pending",
+                "Too many payments are waiting for approval. Approve or deny them on \
+                 connect.pay.sh first.",
+            ),
+            CreateError::Store(error) => error.into(),
+        })?;
+    tracing::info!(wallet = %tenant.pubkey, "CLI payment waiting for its owner's approval");
+    Ok(ApprovalRequested {
+        approval_url: state.approval_page_url(&approval.id),
+        expires_at: approval.expires_at_ms / 1_000,
+        approval_id: approval.id,
+    })
+}
+
+/// Where an approval the CLI asked for stands.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", tag = "status")]
+pub enum ApprovalState {
+    Pending,
+    /// The owner signed: the transaction, with the blockhash they signed
+    /// over and their signature in place.
+    Signed {
+        transaction_b64: String,
+        signature: String,
+        /// Whether every required signature is now present.
+        complete: bool,
+    },
+    Denied,
+    Expired,
+}
+
+/// `GET /v1/wallets/{wallet}/approvals/{id}`
+pub async fn approval(
+    State(state): State<AppState>,
+    Path((wallet, id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<ApprovalState>, ApiError> {
+    let tenant = authenticate_wallet(&state, &headers, &wallet).await?;
+    if id.is_empty() || id.len() > ID_CHARS_MAX || !is_base64url_alphabet(&id) {
+        return Err(unknown_approval());
+    }
+    let approval = state
+        .approvals()
+        .get(&id, &tenant.pubkey)
+        .await?
+        .ok_or_else(unknown_approval)?;
+    Ok(Json(approval_state(&approval, state.kv().now())?))
+}
+
+fn approval_state(approval: &Approval, now_ms: u64) -> Result<ApprovalState, ApiError> {
+    Ok(match &approval.status {
+        Status::Denied => ApprovalState::Denied,
+        Status::Pending if approval.is_expired(now_ms) => ApprovalState::Expired,
+        Status::Pending => ApprovalState::Pending,
+        Status::Signed { signature } => {
+            // Rebuilt and checked here, as the hosted connector does before
+            // it uses a signature: the CLI receives nothing unverified.
+            let transaction = approval.signed_transaction().map_err(|why| {
+                tracing::error!(why, "a signed approval does not match its payment");
+                ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "approval_unusable",
+                    "The approval could not be used. Ask for the payment again.",
+                )
+            })?;
+            let complete = transaction
+                .signatures
+                .iter()
+                .all(|s| *s != solana_signature::Signature::default());
+            let wire = bincode::serialize(&transaction)
+                .expect("an in-memory transaction always serializes");
+            ApprovalState::Signed {
+                transaction_b64: STANDARD.encode(wire),
+                signature: signature.clone(),
+                complete,
+            }
+        }
+    })
+}
+
+/// `POST /v1/wallets/{wallet}/sign-message`: never signed. Bytes that are
+/// not a transaction cannot be shown to the owner as what they are.
 pub async fn sign_message(
     State(state): State<AppState>,
     Path(wallet): Path<String>,
@@ -103,241 +206,23 @@ pub async fn sign_message(
     Err(ApiError::new(
         StatusCode::FORBIDDEN,
         "message_signing_not_allowed",
-        "Hosted CLI wallets only sign policy-checked payment transactions.",
+        "A pay.sh wallet signs payments only, each approved by its owner.",
     ))
 }
 
-/// Derive the USD policy amount from the transaction itself while rejecting
-/// every instruction shape that could move unaccounted funds. Hosted CLI
-/// wallets deliberately support only direct, known-stablecoin payments here;
-/// richer flows run inside the hosted MCP where their typed intent is gated.
-fn transaction_spend_minor(
-    transaction: &VersionedTransaction,
-    signer: &str,
-) -> Result<u64, ApiError> {
-    use pay_kit::mpp::protocol::solana::{is_known_stablecoin_mint, programs};
-
-    transaction
-        .message
-        .sanitize()
-        .map_err(|_| signing_denied("The transaction message is malformed."))?;
-    match &transaction.message {
-        VersionedMessage::V1(_) => {
-            return Err(signing_denied(
-                "Version 1 transactions are not enabled for hosted CLI wallets.",
-            ));
-        }
-        VersionedMessage::V0(message) if !message.address_table_lookups.is_empty() => {
-            return Err(signing_denied(
-                "Address lookup tables are not enabled for hosted CLI wallets.",
-            ));
-        }
-        VersionedMessage::Legacy(_) | VersionedMessage::V0(_) => {}
-    }
-
-    let signer: Pubkey = signer
-        .parse()
-        .map_err(|_| signing_denied("The hosted wallet address is invalid."))?;
-    let keys = transaction.message.static_account_keys();
-    let signer_index = keys
-        .iter()
-        .position(|key| key == &signer)
-        .ok_or_else(|| signing_denied("The hosted wallet is not an account in the transaction."))?;
-    if !transaction.message.is_signer(signer_index) {
-        return Err(signing_denied(
-            "The hosted wallet is not a required transaction signer.",
-        ));
-    }
-    // Account zero pays the fees; the policy accounts only for stablecoins.
-    let pays_fees = signer_index == 0;
-    // Each signature costs a base fee: the wallet signs alone when it pays
-    // fees, or beside exactly one fee-paying sponsor.
-    let required = usize::from(transaction.message.header().num_required_signatures);
-    if required != if pays_fees { 1 } else { 2 } || (!pays_fees && signer_index != 1) {
-        return Err(signing_denied(
-            "Only the hosted wallet and at most one fee-paying sponsor may sign.",
-        ));
-    }
-    if transaction.signatures.len() != required {
-        return Err(signing_denied(
-            "The transaction's signature slots do not match its signers.",
-        ));
-    }
-    let instructions = transaction.message.instructions();
-    if instructions.is_empty() || instructions.len() > MAX_INSTRUCTIONS {
-        return Err(signing_denied(
-            "The transaction has an unsupported number of instructions.",
-        ));
-    }
-
-    let mut total_raw = 0_u64;
-    let mut transfers = 0_usize;
-    let mut compute_limit_seen = false;
-    let mut compute_price_seen = false;
-    let mut compute_limit = MAX_COMPUTE_UNIT_LIMIT;
-    let mut compute_price = 0_u64;
-    for instruction in instructions {
-        let program = key_at(keys, instruction.program_id_index)?;
-        match program.to_string().as_str() {
-            programs::TOKEN_PROGRAM | programs::TOKEN_2022_PROGRAM => {
-                if instruction.accounts.len() != 4
-                    || instruction.data.len() != 10
-                    || instruction.data[0] != 12
-                    || instruction.data[9] != 6
-                {
-                    return Err(signing_denied(
-                        "Only six-decimal transfer_checked stablecoin instructions are allowed.",
-                    ));
-                }
-                let source = key_at(keys, instruction.accounts[0])?;
-                let mint = key_at(keys, instruction.accounts[1])?;
-                let authority = key_at(keys, instruction.accounts[3])?;
-                if authority != &signer {
-                    return Err(signing_denied(
-                        "Every transfer must be authorized by the hosted wallet.",
-                    ));
-                }
-                if !is_known_stablecoin_mint(&mint.to_string()) {
-                    return Err(signing_denied(
-                        "Only known stablecoin mints are allowed for hosted CLI wallets.",
-                    ));
-                }
-                let expected_source = associated_token_address(&signer, mint, program);
-                if source != &expected_source {
-                    return Err(signing_denied(
-                        "A transfer source does not belong to the hosted wallet.",
-                    ));
-                }
-                let amount = u64::from_le_bytes(
-                    instruction.data[1..9]
-                        .try_into()
-                        .map_err(|_| signing_denied("A transfer amount is malformed."))?,
-                );
-                if amount == 0 {
-                    return Err(signing_denied("Zero-value transfers are not allowed."));
-                }
-                total_raw = total_raw
-                    .checked_add(amount)
-                    .ok_or_else(|| signing_denied("The transfer total overflows."))?;
-                transfers += 1;
-                if transfers > MAX_TRANSFERS {
-                    return Err(signing_denied("The transaction has too many transfers."));
-                }
-            }
-            programs::ASSOCIATED_TOKEN_PROGRAM => {
-                return Err(signing_denied(
-                    "Hosted CLI wallets do not fund associated-token-account creation.",
-                ));
-            }
-            programs::COMPUTE_BUDGET_PROGRAM => match instruction.data.as_slice() {
-                [2, bytes @ ..] if bytes.len() == 4 && !compute_limit_seen => {
-                    compute_limit_seen = true;
-                    let limit = u32::from_le_bytes(bytes.try_into().unwrap());
-                    compute_limit = limit;
-                    if limit > MAX_COMPUTE_UNIT_LIMIT {
-                        return Err(signing_denied("The compute-unit limit is too high."));
-                    }
-                }
-                [3, bytes @ ..] if bytes.len() == 8 && !compute_price_seen => {
-                    compute_price_seen = true;
-                    let price = u64::from_le_bytes(bytes.try_into().unwrap());
-                    compute_price = price;
-                    if price > MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS {
-                        return Err(signing_denied("The compute-unit price is too high."));
-                    }
-                }
-                _ => return Err(signing_denied("The compute-budget instruction is invalid.")),
-            },
-            programs::MEMO_PROGRAM
-                if instruction.data.len() <= 566 && instruction.accounts.is_empty() => {}
-            _ => {
-                return Err(signing_denied(
-                    "The transaction contains an instruction that hosted CLI wallets do not allow.",
-                ));
-            }
-        }
-    }
-    if transfers == 0 {
-        return Err(signing_denied(
-            "The transaction does not contain a stablecoin payment.",
-        ));
-    }
-    let priority_lamports =
-        (u128::from(compute_price) * u128::from(compute_limit)).div_ceil(1_000_000);
-    if pays_fees && priority_lamports > u128::from(MAX_FEE_PAYER_PRIORITY_LAMPORTS) {
-        return Err(signing_denied(
-            "The priority fee is too high for a fee-paying hosted wallet.",
-        ));
-    }
-
-    // Stablecoins accepted above have six decimals. Policy accounting uses
-    // four decimals; round upward and charge at least one cent so dust cannot
-    // be used to exhaust the wallet through transaction fees.
-    Ok(total_raw.div_ceil(100).max(100))
-}
-
-/// The provider must have signed the exact message the policy checked, as the
-/// hosted wallet; anything else is discarded and its reservation released.
-fn verify_signed(
-    checked_message: &[u8],
-    wallet: &Pubkey,
-    transaction_b64: &str,
-    signature: &impl std::fmt::Display,
-) -> Result<(), ApiError> {
-    let mismatch = || provider_error("provider signed a different transaction");
-    let bytes = STANDARD.decode(transaction_b64).map_err(|_| mismatch())?;
-    let signed: VersionedTransaction = bincode::deserialize(&bytes).map_err(|_| mismatch())?;
-    if signed.message.serialize() != checked_message {
-        return Err(mismatch());
-    }
-    let index = signed
-        .message
-        .static_account_keys()
-        .iter()
-        .position(|key| key == wallet)
-        .ok_or_else(mismatch)?;
-    let signed_by_wallet = signed.signatures.get(index).is_some_and(|signed| {
-        signed.to_string() == signature.to_string()
-            && signed.verify(wallet.as_ref(), checked_message)
-    });
-    if !signed_by_wallet {
-        return Err(mismatch());
-    }
-    Ok(())
-}
-
-fn associated_token_address(owner: &Pubkey, mint: &Pubkey, token_program: &Pubkey) -> Pubkey {
-    use pay_kit::mpp::protocol::solana::programs;
-    let ata_program: Pubkey = programs::ASSOCIATED_TOKEN_PROGRAM
-        .parse()
-        .expect("pay-kit ATA program id is valid");
-    Pubkey::find_program_address(
-        &[owner.as_ref(), token_program.as_ref(), mint.as_ref()],
-        &ata_program,
-    )
-    .0
-}
-
-fn key_at(keys: &[Pubkey], index: u8) -> Result<&Pubkey, ApiError> {
-    keys.get(index as usize)
-        .ok_or_else(|| signing_denied("An instruction account index is out of range."))
-}
-
 fn signing_denied(message: impl Into<String>) -> ApiError {
-    ApiError::new(StatusCode::FORBIDDEN, "signing_not_allowed", message.into())
+    ApiError::new(StatusCode::FORBIDDEN, "signing_denied", message)
 }
 
-fn policy_denied(error: impl std::fmt::Display) -> ApiError {
-    tracing::warn!(error = %error, "hosted wallet policy denied transaction");
+fn unknown_approval() -> ApiError {
     ApiError::new(
-        StatusCode::FORBIDDEN,
-        "policy_denied",
-        "The transaction exceeds this wallet's spending policy.",
+        StatusCode::NOT_FOUND,
+        "unknown_approval",
+        "That payment is not waiting on this wallet.",
     )
 }
 
-/// The tenant a CLI token stands for, loaded with today's spend counted in
-/// this process, so its policy applies before anything is signed.
+/// The tenant a CLI token stands for.
 async fn authenticate(
     state: &AppState,
     headers: &HeaderMap,
@@ -356,7 +241,7 @@ async fn authenticate(
         .ok_or_else(unauthorized)?;
     state
         .tenants()
-        .load_for_payment(&subject, state.spend_history())
+        .get(&subject)
         .await?
         .ok_or_else(unauthorized)
 }
@@ -375,22 +260,6 @@ async fn authenticate_wallet(
         ));
     }
     Ok(tenant)
-}
-
-async fn connect_signer(
-    tenant: std::sync::Arc<TenantRecord>,
-) -> Result<Box<dyn TransactionSigner>, ApiError> {
-    tokio::task::spawn_blocking(move || {
-        let provider = pay_core::remote::provider(&tenant.provider).ok_or_else(|| {
-            ApiError::new(StatusCode::BAD_GATEWAY, "provider_error", "Wallet provider is unavailable.")
-        })?;
-        provider.connect(&tenant.credentials, &tenant.wallet_id).map_err(|error| {
-            tracing::warn!(provider = %tenant.provider, error = %error, "hosted wallet connection failed");
-            ApiError::new(StatusCode::BAD_GATEWAY, "provider_error", "Wallet provider is unavailable.")
-        })
-    })
-    .await
-    .map_err(|_| provider_error("wallet task failed"))?
 }
 
 fn decode_bounded(value: &str, limit: usize) -> Result<Vec<u8>, ApiError> {
@@ -420,342 +289,172 @@ fn unauthorized() -> ApiError {
     )
 }
 
-fn provider_error(error: impl std::fmt::Display) -> ApiError {
-    tracing::warn!(error = %error, "hosted wallet signing failed");
-    ApiError::new(
-        StatusCode::BAD_GATEWAY,
-        "provider_error",
-        "Wallet signing failed.",
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solana_message::{Message, MessageHeader, compiled_instruction::CompiledInstruction};
+    use crate::approval::inspect::tests::{transfer, unsigned};
+    use ed25519_dalek::{Signer, SigningKey};
+    use solana_hash::Hash;
+    use solana_pubkey::Pubkey;
+    use solana_signature::Signature;
 
-    fn payment_transaction(amount: u64) -> (VersionedTransaction, Pubkey) {
-        payment_from(Pubkey::new_unique(), Pubkey::new_unique(), amount)
+    const TOKEN_PROGRAM: Pubkey =
+        Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+
+    fn owner() -> (SigningKey, TenantRecord) {
+        let key = SigningKey::from_bytes(&[11; 32]);
+        let pubkey = Pubkey::new_from_array(key.verifying_key().to_bytes()).to_string();
+        let tenant = TenantRecord {
+            subject: "sub_cli".to_string(),
+            account_name: crate::tenants::CONNECTOR_ACCOUNT.to_string(),
+            provider: "privy".to_string(),
+            wallet_id: "wallet_1".to_string(),
+            pubkey,
+            policy: crate::tenants::DEFAULT_POLICY,
+            recipients: crate::tenants::DEFAULT_RECIPIENTS,
+        };
+        (key, tenant)
     }
 
-    fn payment_from(
-        signer: Pubkey,
-        destination: Pubkey,
-        amount: u64,
-    ) -> (VersionedTransaction, Pubkey) {
-        use pay_kit::mpp::protocol::solana::{mints, programs};
-
-        let mint: Pubkey = mints::USDC_MAINNET.parse().unwrap();
-        let token_program: Pubkey = programs::TOKEN_PROGRAM.parse().unwrap();
-        let source = associated_token_address(&signer, &mint, &token_program);
-        let mut data = vec![12];
-        data.extend_from_slice(&amount.to_le_bytes());
-        data.push(6);
-        let message = Message {
-            header: MessageHeader {
-                num_required_signatures: 1,
-                num_readonly_signed_accounts: 0,
-                num_readonly_unsigned_accounts: 2,
-            },
-            account_keys: vec![signer, source, mint, destination, token_program],
-            recent_blockhash: Default::default(),
-            instructions: vec![CompiledInstruction {
-                program_id_index: 4,
-                accounts: vec![1, 2, 3, 0],
-                data,
-            }],
-        };
-        (
-            VersionedTransaction {
-                signatures: vec![Default::default()],
-                message: VersionedMessage::Legacy(message),
-            },
-            signer,
+    fn payment(tenant: &TenantRecord) -> VersionedTransaction {
+        let wallet: Pubkey = tenant.pubkey.parse().unwrap();
+        let sponsor = Pubkey::new_from_array([201; 32]);
+        let payee = Pubkey::new_from_array([202; 32]);
+        unsigned(
+            &sponsor,
+            &[transfer(&wallet, &payee, 50_000, &TOKEN_PROGRAM)],
         )
     }
 
-    #[test]
-    fn derives_policy_amount_from_allowed_stablecoin_transfer() {
-        let (transaction, signer) = payment_transaction(123_456);
-        assert_eq!(
-            transaction_spend_minor(&transaction, &signer.to_string()).unwrap(),
-            1_235
-        );
+    async fn state_of(state: &AppState, tenant: &TenantRecord, id: &str) -> ApprovalState {
+        let approval = state
+            .approvals()
+            .get(id, &tenant.pubkey)
+            .await
+            .unwrap()
+            .expect("the approval exists");
+        approval_state(&approval, state.kv().now()).unwrap()
     }
 
-    #[test]
-    fn charges_dust_transfer_at_least_one_cent() {
-        let (transaction, signer) = payment_transaction(1);
-        assert_eq!(
-            transaction_spend_minor(&transaction, &signer.to_string()).unwrap(),
-            100
-        );
-    }
-
-    #[test]
-    fn rejects_unapproved_instruction_program() {
-        let (mut transaction, signer) = payment_transaction(100_000);
-        let system_program: Pubkey = pay_kit::mpp::protocol::solana::programs::SYSTEM_PROGRAM
-            .parse()
+    /// The CLI asks, the owner signs on connect.pay.sh, and the CLI gets a
+    /// transaction signed by the owner over the blockhash they saw.
+    #[tokio::test]
+    async fn a_cli_payment_is_signed_by_the_owner_not_by_pay_connect() {
+        let state = AppState::new("https://mcp.test").with_pages_url("https://connect.test");
+        let (key, tenant) = owner();
+        let transaction = payment(&tenant);
+        let requested = request_approval(&state, &tenant, &transaction)
+            .await
             .unwrap();
-        let VersionedMessage::Legacy(message) = &mut transaction.message else {
-            unreachable!()
-        };
-        message.account_keys.push(system_program);
-        message.instructions.push(CompiledInstruction {
-            program_id_index: 5,
-            accounts: vec![0, 3],
-            data: vec![2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
-        });
-
-        let error = transaction_spend_minor(&transaction, &signer.to_string()).unwrap_err();
-        assert_eq!(error.status, StatusCode::FORBIDDEN);
-    }
-
-    /// Append `SetComputeUnitPrice(price)`.
-    fn with_compute_price(
-        mut transaction: VersionedTransaction,
-        price: u64,
-    ) -> VersionedTransaction {
-        let compute_budget: Pubkey =
-            pay_kit::mpp::protocol::solana::programs::COMPUTE_BUDGET_PROGRAM
-                .parse()
-                .unwrap();
-        let VersionedMessage::Legacy(message) = &mut transaction.message else {
-            unreachable!()
-        };
-        message.account_keys.push(compute_budget);
-        message.header.num_readonly_unsigned_accounts += 1;
-        let mut data = vec![3];
-        data.extend_from_slice(&price.to_le_bytes());
-        message.instructions.push(CompiledInstruction {
-            program_id_index: (message.account_keys.len() - 1) as u8,
-            accounts: vec![],
-            data,
-        });
-        transaction
-    }
-
-    /// Append `SetComputeUnitLimit(limit)` after a compute-price instruction.
-    fn with_compute_limit(
-        mut transaction: VersionedTransaction,
-        limit: u32,
-    ) -> VersionedTransaction {
-        let VersionedMessage::Legacy(message) = &mut transaction.message else {
-            unreachable!()
-        };
-        let program_id_index = (message.account_keys.len() - 1) as u8;
-        let mut data = vec![2];
-        data.extend_from_slice(&limit.to_le_bytes());
-        message.instructions.push(CompiledInstruction {
-            program_id_index,
-            accounts: vec![],
-            data,
-        });
-        transaction
-    }
-
-    /// Put a separate sponsor in front as the fee payer.
-    fn sponsored(mut transaction: VersionedTransaction) -> VersionedTransaction {
-        let VersionedMessage::Legacy(message) = &mut transaction.message else {
-            unreachable!()
-        };
-        message.account_keys.splice(0..0, [Pubkey::new_unique()]);
-        message.header.num_required_signatures += 1;
-        for instruction in &mut message.instructions {
-            instruction.program_id_index += 1;
-            for account in &mut instruction.accounts {
-                *account += 1;
-            }
-        }
-        transaction.signatures.push(Default::default());
-        transaction
-    }
-
-    #[test]
-    fn a_fee_paying_hosted_wallet_has_a_bounded_priority_fee() {
-        let (transaction, signer) = payment_transaction(1);
-        let signer = signer.to_string();
-        // The audit's maxima: 50,000 µlamports over 1.4M units is 70,000 lamports.
-        let error = transaction_spend_minor(
-            &with_compute_price(transaction.clone(), MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS),
-            &signer,
-        )
-        .unwrap_err();
-        assert_eq!(error.status, StatusCode::FORBIDDEN);
-        // Without a limit the worst case is 1.4M units: 714 µlamports is the
-        // last price within 1,000 lamports, 715 is over.
-        assert!(
-            transaction_spend_minor(&with_compute_price(transaction.clone(), 714), &signer).is_ok()
-        );
-        assert!(
-            transaction_spend_minor(&with_compute_price(transaction.clone(), 715), &signer)
-                .is_err()
-        );
-        // A declared limit narrows the worst case.
-        let limited = with_compute_limit(with_compute_price(transaction.clone(), 5_000), 200_000);
-        assert!(transaction_spend_minor(&limited, &signer).is_ok());
-        let limited = with_compute_limit(with_compute_price(transaction.clone(), 5_001), 200_000);
-        assert!(transaction_spend_minor(&limited, &signer).is_err());
-        // pay-kit's default client price stays accepted.
         assert_eq!(
-            transaction_spend_minor(&with_compute_price(transaction, 1), &signer).unwrap(),
-            100
+            requested.approval_url,
+            format!("https://connect.test/a/{}", requested.approval_id)
+        );
+        assert_eq!(
+            state_of(&state, &tenant, &requested.approval_id).await,
+            ApprovalState::Pending
+        );
+
+        let blockhash = Hash::new_from_array([4; 32]);
+        let wire = state
+            .approvals()
+            .prepare(&requested.approval_id, &tenant.pubkey, blockhash)
+            .await
+            .unwrap();
+        let prepared: VersionedTransaction = bincode::deserialize(&wire).unwrap();
+        let signature = Signature::from(key.sign(&prepared.message.serialize()).to_bytes());
+        state
+            .approvals()
+            .sign(&requested.approval_id, &tenant.pubkey, signature)
+            .await
+            .unwrap();
+
+        let ApprovalState::Signed {
+            transaction_b64,
+            signature: reported,
+            complete,
+        } = state_of(&state, &tenant, &requested.approval_id).await
+        else {
+            panic!("the owner signed");
+        };
+        assert_eq!(reported, signature.to_string());
+        assert!(!complete, "the sponsor has not signed yet");
+        let signed: VersionedTransaction =
+            bincode::deserialize(&STANDARD.decode(transaction_b64).unwrap()).unwrap();
+        assert_eq!(*signed.message.recent_blockhash(), blockhash);
+        let mut expected = transaction.message.clone();
+        expected.set_recent_blockhash(blockhash);
+        assert_eq!(signed.message, expected, "only the blockhash changed");
+        let wallet: Pubkey = tenant.pubkey.parse().unwrap();
+        let index = signed
+            .message
+            .static_account_keys()
+            .iter()
+            .position(|key| *key == wallet)
+            .unwrap();
+        assert!(signed.signatures[index].verify(wallet.as_ref(), &signed.message.serialize()));
+    }
+
+    #[tokio::test]
+    async fn a_denied_or_unknown_cli_payment_yields_no_signature() {
+        let state = AppState::new("https://mcp.test");
+        let (_, tenant) = owner();
+        let requested = request_approval(&state, &tenant, &payment(&tenant))
+            .await
+            .unwrap();
+        state
+            .approvals()
+            .deny(&requested.approval_id, &tenant.pubkey)
+            .await
+            .unwrap();
+        assert_eq!(
+            state_of(&state, &tenant, &requested.approval_id).await,
+            ApprovalState::Denied
+        );
+        // Another wallet's token cannot read it.
+        let other = Pubkey::new_from_array([9; 32]).to_string();
+        assert!(
+            state
+                .approvals()
+                .get(&requested.approval_id, &other)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_transaction_that_is_not_a_plain_payment_is_refused_outright() {
+        let state = AppState::new("https://mcp.test");
+        let (_, tenant) = owner();
+        let wallet: Pubkey = tenant.pubkey.parse().unwrap();
+        let payee = Pubkey::new_from_array([202; 32]);
+        // The wallet pays the fee.
+        let transaction = unsigned(&wallet, &[transfer(&wallet, &payee, 1, &TOKEN_PROGRAM)]);
+        let refused = request_approval(&state, &tenant, &transaction)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+        assert!(
+            state
+                .approvals()
+                .pending(&tenant.pubkey)
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 
     #[test]
-    fn a_sponsor_may_pay_bounded_priority_fees() {
-        let (transaction, signer) = payment_transaction(10_000);
-        let sponsored = sponsored(transaction);
-        assert_eq!(
-            transaction_spend_minor(
-                &with_compute_price(sponsored.clone(), MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS),
-                &signer.to_string()
-            )
-            .unwrap(),
-            100
-        );
+    fn an_oversized_or_malformed_payload_is_refused() {
         assert!(
-            transaction_spend_minor(
-                &with_compute_price(sponsored, MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS + 1),
-                &signer.to_string()
+            decode_bounded(
+                &"A".repeat(MAX_TRANSACTION_BYTES * 2 + 4),
+                MAX_TRANSACTION_BYTES
             )
             .is_err()
         );
-    }
-
-    /// Append a memo whose instruction lists `signers` (new keys, signing).
-    fn with_memo(mut transaction: VersionedTransaction, signers: usize) -> VersionedTransaction {
-        let memo: Pubkey = pay_kit::mpp::protocol::solana::programs::MEMO_PROGRAM
-            .parse()
-            .unwrap();
-        let VersionedMessage::Legacy(message) = &mut transaction.message else {
-            unreachable!()
-        };
-        // New read-only signers go after the existing signers.
-        let at = usize::from(message.header.num_required_signatures);
-        for _ in 0..signers {
-            message.account_keys.splice(at..at, [Pubkey::new_unique()]);
-            for instruction in &mut message.instructions {
-                if usize::from(instruction.program_id_index) >= at {
-                    instruction.program_id_index += 1;
-                }
-                for account in &mut instruction.accounts {
-                    if usize::from(*account) >= at {
-                        *account += 1;
-                    }
-                }
-            }
-            transaction.signatures.push(Default::default());
-        }
-        message.header.num_required_signatures += signers as u8;
-        message.header.num_readonly_signed_accounts += signers as u8;
-        message.account_keys.push(memo);
-        message.header.num_readonly_unsigned_accounts += 1;
-        message.instructions.push(CompiledInstruction {
-            program_id_index: (message.account_keys.len() - 1) as u8,
-            accounts: (at..at + signers).map(|i| i as u8).collect(),
-            data: b"invoice 42".to_vec(),
-        });
-        transaction
-    }
-
-    #[test]
-    fn memos_cannot_add_signers_or_accounts() {
-        let (transaction, signer) = payment_transaction(10_000);
-        let signer = signer.to_string();
-        // A plain memo is fine.
-        assert_eq!(
-            transaction_spend_minor(&with_memo(transaction.clone(), 0), &signer).unwrap(),
-            100
-        );
-        // The audit's case: a caller-chosen memo signer adds a base fee.
-        for extra in [1, 2] {
-            let error = transaction_spend_minor(&with_memo(transaction.clone(), extra), &signer)
-                .unwrap_err();
-            assert_eq!(error.status, StatusCode::FORBIDDEN);
-        }
-        assert!(transaction_spend_minor(&with_memo(sponsored(transaction), 1), &signer).is_err());
-    }
-
-    #[test]
-    fn signer_layout_is_wallet_alone_or_one_sponsor_then_wallet() {
-        let (transaction, signer) = payment_transaction(10_000);
-        let signer = signer.to_string();
-        assert!(transaction_spend_minor(&sponsored(transaction.clone()), &signer).is_ok());
-        // Two sponsors: two unreserved base fees for someone.
-        assert!(
-            transaction_spend_minor(&sponsored(sponsored(transaction.clone())), &signer).is_err()
-        );
-        // Missing or extra signature slots.
-        let mut short = transaction.clone();
-        short.signatures.clear();
-        assert!(transaction_spend_minor(&short, &signer).is_err());
-        let mut long = transaction;
-        long.signatures.push(Default::default());
-        assert!(transaction_spend_minor(&long, &signer).is_err());
-    }
-
-    fn memory_wallet() -> pay_kit::solana_keychain::MemorySigner {
-        let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
-        let mut keypair = [0u8; 64];
-        keypair[..32].copy_from_slice(key.as_bytes());
-        keypair[32..].copy_from_slice(key.verifying_key().as_bytes());
-        pay_kit::solana_keychain::MemorySigner::from_bytes(&keypair).unwrap()
-    }
-
-    async fn provider_sign(
-        wallet: &pay_kit::solana_keychain::MemorySigner,
-        mut transaction: VersionedTransaction,
-    ) -> (String, String) {
-        use pay_kit::solana_keychain::TransactionSigner;
-        let (b64, signature) = wallet
-            .sign_transaction(&mut transaction)
-            .await
-            .unwrap()
-            .into_signed_transaction();
-        (b64, signature.to_string())
-    }
-
-    #[tokio::test]
-    async fn signed_checked_message_is_accepted() {
-        use pay_kit::solana_keychain::SolanaSigner;
-        let wallet = memory_wallet();
-        let (transaction, signer) = payment_from(wallet.pubkey(), Pubkey::new_unique(), 10_000);
-        let checked = transaction.message.serialize();
-        transaction_spend_minor(&transaction, &signer.to_string()).unwrap();
-        let (b64, signature) = provider_sign(&wallet, transaction).await;
-        verify_signed(&checked, &signer, &b64, &signature).unwrap();
-    }
-
-    #[tokio::test]
-    async fn provider_signature_over_a_redirected_recipient_is_rejected() {
-        use pay_kit::solana_keychain::SolanaSigner;
-        let wallet = memory_wallet();
-        let (checked_tx, signer) = payment_from(wallet.pubkey(), Pubkey::new_unique(), 10_000);
-        let checked = checked_tx.message.serialize();
-        transaction_spend_minor(&checked_tx, &signer.to_string()).unwrap();
-        // Same amount and source, different destination.
-        let (redirected, _) = payment_from(wallet.pubkey(), Pubkey::new_unique(), 10_000);
-        let (b64, signature) = provider_sign(&wallet, redirected).await;
-        let error = verify_signed(&checked, &signer, &b64, &signature).unwrap_err();
-        assert_eq!(error.status, StatusCode::BAD_GATEWAY);
-    }
-
-    #[tokio::test]
-    async fn unsigned_or_foreign_signature_is_rejected() {
-        use pay_kit::solana_keychain::SolanaSigner;
-        let wallet = memory_wallet();
-        let (transaction, signer) = payment_from(wallet.pubkey(), Pubkey::new_unique(), 10_000);
-        let checked = transaction.message.serialize();
-        let unsigned = STANDARD.encode(bincode::serialize(&transaction).unwrap());
-        let (_, signature) = provider_sign(&wallet, transaction.clone()).await;
-        assert!(verify_signed(&checked, &signer, &unsigned, &signature).is_err());
-        // A signature that verifies but is not the one in the transaction.
-        let (b64, _) = provider_sign(&wallet, transaction).await;
-        let other = wallet.sign_message(b"other").await.unwrap().to_string();
-        assert!(verify_signed(&checked, &signer, &b64, &other).is_err());
-        assert!(verify_signed(b"", &signer, &b64, &signature).is_err());
+        assert!(decode_bounded("not base64!", MAX_TRANSACTION_BYTES).is_err());
+        assert!(decode_bounded(&STANDARD.encode([0_u8; 8]), MAX_TRANSACTION_BYTES).is_ok());
     }
 }

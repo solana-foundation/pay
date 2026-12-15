@@ -343,8 +343,6 @@ impl AppState {
     /// as the tenant's wallet.
     #[cfg(feature = "privy")]
     pub fn with_privy(mut self, privy: privy::Privy) -> Self {
-        self.tenants
-            .set_operator_credentials(privy::PROVIDER_ID, privy.operator_credentials());
         self.privy = Some(Arc::new(privy));
         self
     }
@@ -439,6 +437,12 @@ impl AppState {
         format!("{}/connect", self.pages_url())
     }
 
+    /// The page where a wallet's owner approves the payment `approval_id`.
+    #[cfg(feature = "mcp")]
+    pub fn approval_page_url(&self, approval_id: &str) -> String {
+        format!("{}/a/{approval_id}", self.pages_url())
+    }
+
     fn pages_url(&self) -> &str {
         &self.pages_url
     }
@@ -490,6 +494,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/wallets/{wallet}/sign-transaction",
             post(wallet_api::sign_transaction),
+        )
+        .route(
+            "/v1/wallets/{wallet}/approvals/{id}",
+            get(wallet_api::approval),
         )
         .route(
             "/v1/wallets/{wallet}/sign-message",

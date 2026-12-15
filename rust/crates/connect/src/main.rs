@@ -121,8 +121,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(cfg) => {
             info!(
                 app_id = %cfg.app_id,
-                signer_id = %cfg.signer_id,
-                policy = cfg.policy_id.as_deref().unwrap_or("none"),
                 api = %cfg.api_base,
                 jwks = %cfg.jwks_url,
                 "Privy login enabled on the consent page"

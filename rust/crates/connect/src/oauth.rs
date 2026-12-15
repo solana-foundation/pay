@@ -1318,17 +1318,12 @@ pub struct PendingView {
 #[derive(Debug, Serialize)]
 pub struct PrivyLogin {
     pub app_id: String,
-    pub signer_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub policy_id: Option<String>,
 }
 
 #[cfg(feature = "privy")]
 pub(crate) fn privy_login(state: &AppState) -> Option<PrivyLogin> {
     state.privy().map(|p| PrivyLogin {
         app_id: p.app_id().to_string(),
-        signer_id: p.signer_id().to_string(),
-        policy_id: p.policy_id().map(str::to_string),
     })
 }
 
@@ -1473,10 +1468,10 @@ pub async fn approve(
         );
         return Ok(response);
     }
-    let (subject, fresh_login, bound, session) = match bearer {
+    let (subject, fresh_login, session) = match bearer {
         Some(token) => {
             let approval = approve_with_privy(&state, token).await?;
-            (approval.subject, true, approval.bound, approval.session)
+            (approval.subject, true, approval.session)
         }
         None => {
             let login = approve_with_cookie(
@@ -1491,7 +1486,7 @@ pub async fn approve(
                 .ok_or_else(unknown_request)?
                 .session;
             require_continuation(parked.as_deref(), &login.session.id)?;
-            (login.subject, false, None, login.session)
+            (login.subject, false, login.session)
         }
     };
     let cookie = fresh_login.then(|| state.tenants().subject_cookie(&subject, &session));
@@ -1506,8 +1501,7 @@ pub async fn approve(
         .await?
         .map(|t| t.pubkey.clone())
         .ok_or_else(unknown_request)?;
-    let needs_funding = fresh_login
-        && (bound == Some(Bound::Created) || state.wallet_probe().holds_nothing(&address).await);
+    let needs_funding = fresh_login && state.wallet_probe().holds_nothing(&address).await;
     if needs_funding {
         store
             .attach_session(&id, Some(&session.id))
@@ -1546,20 +1540,9 @@ pub async fn approve(
     Ok(response)
 }
 
-/// How a Privy sign-in bound its tenant, when it did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(feature = "privy"), allow(dead_code))]
-pub(crate) enum Bound {
-    /// The wallet was created just now; it holds nothing.
-    Created,
-    /// An existing Privy wallet was bound for the first time on this server.
-    Existing,
-}
-
 /// Who a Privy sign-in approved as, and in which Privy session.
 pub(crate) struct PrivyApproval {
     pub subject: String,
-    pub bound: Option<Bound>,
     pub session: crate::tenants::LoginSession,
 }
 
@@ -1653,9 +1636,10 @@ pub(crate) async fn session_is_live(
 /// A Privy access token → a bound tenant subject, and how the tenant was
 /// bound when this sign-in did it (`None` for a tenant already known).
 /// Verifies the token, then binds the user's Solana wallet on first
-/// sight. A wallet pay's key cannot sign for is reported as
-/// `signer_required` with what the page needs to add the signer
-/// client-side.
+/// sight. The wallet is the one the page created in the browser:
+/// pay-connect creates none. A user without one is answered
+/// `wallet_required`, and a wallet that lists any signer besides its owner
+/// `signer_must_be_removed`; the page fixes either and approves again.
 #[cfg(feature = "privy")]
 pub(crate) async fn approve_with_privy(
     state: &AppState,
@@ -1693,19 +1677,17 @@ pub(crate) async fn approve_with_privy(
         let unchanged = current.as_ref().is_some_and(|wallet| {
             wallet.id == existing.wallet_id
                 && wallet.address == existing.pubkey
-                && wallet.pay_can_sign
+                && wallet.owner_is_sole_signer
         });
         if unchanged {
             seed_spend(state, &existing).await;
             return Ok(PrivyApproval {
                 subject,
-                bound: None,
                 session: identity.session,
             });
         }
         invalidate_wallet_binding(state, &existing).await?;
     }
-    let mut bound = None;
     let _claim = state
         .tenants()
         .claim_provisioning(&subject)
@@ -1720,33 +1702,28 @@ pub(crate) async fn approve_with_privy(
     // A previous claimant may have completed between our first lookup and
     // this reservation.
     if state.tenants().get(&subject).await?.is_none() {
-        let wallet = match current.take() {
-            Some(existing) => {
-                bound = Some(Bound::Existing);
-                existing
-            }
-            None => {
-                bound = Some(Bound::Created);
-                privy
-                    .create_wallet(&identity.user_id)
-                    .await
-                    .map_err(provider_error)?
-            }
-        };
-        if !wallet.pay_can_sign {
+        let wallet = current.take().ok_or_else(|| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "wallet_required",
+                "Your pay wallet is not set up yet. Finish setting up on connect.pay.sh, then \
+                 approve again.",
+            )
+        })?;
+        if !wallet.owner_is_sole_signer {
+            // Someone besides the owner could sign for this wallet, which is
+            // exactly what a hosted wallet must rule out. The page removes
+            // the signer with the owner's consent.
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
-                "signer_required",
+                "signer_must_be_removed",
                 format!(
-                    "Your Privy wallet {} does not let pay sign yet. Add pay as a signer, then approve again.",
+                    "Your wallet {} still lets someone other than you sign for it. Remove that \
+                     signer on connect.pay.sh, then approve again.",
                     wallet.address
                 ),
             )
-            .with_details(serde_json::json!({
-                "address": wallet.address,
-                "signer_id": privy.signer_id(),
-                "policy_id": privy.policy_id(),
-            })));
+            .with_details(serde_json::json!({ "address": wallet.address })));
         }
         let record = privy.tenant_record(&subject, &wallet);
         seed_spend(state, &record).await;
@@ -1764,7 +1741,7 @@ pub(crate) async fn approve_with_privy(
                 "Your Privy wallet changed while it was being prepared. Approve again.",
             ));
         }
-        tracing::info!(%subject, address = %wallet.address, ?bound, "privy tenant bound");
+        tracing::info!(%subject, address = %wallet.address, "privy tenant bound");
         let stale = state.tenants().bind_owner(record).await?;
         if !stale.is_empty() {
             revoke_subjects(state, &stale).await?;
@@ -1777,7 +1754,6 @@ pub(crate) async fn approve_with_privy(
     }
     Ok(PrivyApproval {
         subject,
-        bound,
         session: identity.session,
     })
 }
@@ -2140,11 +2116,7 @@ pub async fn link_complete(
         .await
         .map_err(link_refused)?;
     let guest = claim.subject().to_string();
-    let PrivyApproval {
-        subject,
-        bound,
-        session,
-    } = approve_with_privy(&state, token).await?;
+    let PrivyApproval { subject, session } = approve_with_privy(&state, token).await?;
     let record = state
         .tenants()
         .get(&subject)
@@ -2183,8 +2155,7 @@ pub async fn link_complete(
     state.tenants().bind(linked).await?;
     claim.commit().await?;
     tracing::info!(%guest, %subject, address = %record.pubkey, "guest connection linked to a wallet");
-    let funded = !(bound == Some(Bound::Created)
-        || state.wallet_probe().holds_nothing(&record.pubkey).await);
+    let funded = !state.wallet_probe().holds_nothing(&record.pubkey).await;
     let mut response = Json(LinkResult {
         address: record.pubkey.clone(),
         funded,
@@ -4220,6 +4191,10 @@ mod tests {
 
         async fn privy_app() -> (Router, AppState, FakeApp, Arc<MockPrivy>) {
             let mock = Arc::new(MockPrivy::default());
+            // The page creates each user's wallet in the browser, owned by
+            // the user alone: pay-connect only ever finds it.
+            mock.browser_creates_wallets
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             let base = mock_privy(mock.clone()).await;
             let fake = FakeApp::new(&base);
             let state = AppState::new("https://cloud.test")
@@ -4265,14 +4240,16 @@ mod tests {
                     .unwrap(),
                 [crate::privy::subject_for_user(USER)]
             );
-            assert_eq!(mock.created.lock().unwrap().len(), 1);
+            assert!(
+                mock.created.lock().unwrap().is_empty(),
+                "pay-connect creates no wallet"
+            );
             let mut headers = HeaderMap::new();
             headers.insert(header::COOKIE, cookie.parse().unwrap());
             let subject = state.tenants().subject_from_cookie(&headers).unwrap();
             let tenant = state.tenants().get(&subject).await.unwrap().unwrap();
             assert_eq!(tenant.provider, "privy");
             assert_eq!(tenant.pubkey, ADDRESS);
-            assert_eq!(tenant.credentials["app_secret"], "secret_test");
 
             assert_eq!(
                 approved.json()["fund"]["address"],
@@ -4345,7 +4322,10 @@ mod tests {
                     .unwrap(),
                 [crate::privy::subject_for_user(USER)]
             );
-            assert_eq!(mock.created.lock().unwrap().len(), 1);
+            assert!(
+                mock.created.lock().unwrap().is_empty(),
+                "pay-connect creates no wallet"
+            );
         }
 
         /// Code and tokens for `token`'s Privy user, through the funding detour.
@@ -4445,6 +4425,8 @@ mod tests {
                 (Arc::new(crate::tenants::FixedHistory(0)), true),
             ] {
                 let mock = Arc::new(MockPrivy::default());
+                mock.browser_creates_wallets
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 let fake = FakeApp::new(&mock_privy(mock.clone()).await);
                 let state = AppState::new("https://cloud.test")
                     .with_mcp(crate::mcp::Config::new("https://cloud.test", vec![]))
@@ -4503,6 +4485,8 @@ mod tests {
                 .unwrap();
             });
             let mock = Arc::new(MockPrivy::default());
+            mock.browser_creates_wallets
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             let fake = FakeApp::new(&mock_privy(mock.clone()).await);
             let state = AppState::new("https://cloud.test")
                 .with_mcp(crate::mcp::Config::new("https://cloud.test", vec![]))
@@ -4641,10 +4625,7 @@ mod tests {
             // Another user signing in with their own wallet changes nothing.
             mock.wallets.lock().unwrap().insert(
                 "did:privy:bystander".to_string(),
-                (
-                    "w_other".to_string(),
-                    vec![crate::privy::tests::SIGNER.to_string()],
-                ),
+                ("w_other".to_string(), vec![]),
             );
             privy_tokens(&app, &client_id, &fake.token_for("did:privy:bystander")).await;
             let oauth = state.oauth().unwrap();
@@ -4706,13 +4687,12 @@ mod tests {
             }
             for moves in [false, true] {
                 let mock = Arc::new(MockPrivy::default());
-                mock.wallets.lock().unwrap().insert(
-                    USER.to_string(),
-                    (
-                        "w_moving".to_string(),
-                        vec![crate::privy::tests::SIGNER.to_string()],
-                    ),
-                );
+                mock.browser_creates_wallets
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                mock.wallets
+                    .lock()
+                    .unwrap()
+                    .insert(USER.to_string(), ("w_moving".to_string(), vec![]));
                 let fake = FakeApp::new(&mock_privy(mock.clone()).await);
                 let state = AppState::new("https://cloud.test")
                     .with_mcp(crate::mcp::Config::new("https://cloud.test", vec![]))
@@ -4767,6 +4747,8 @@ mod tests {
                 json!({ "keys": [jwk("kid_1", &first)] }).to_string(),
             )));
             let mock = Arc::new(MockPrivy::default());
+            mock.browser_creates_wallets
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             let mut cfg = FakeApp::new(&mock_privy(mock.clone()).await).cfg;
             cfg.verification_key = None;
             cfg.jwks_url = mock_jwks(doc.clone()).await;
@@ -4929,21 +4911,25 @@ mod tests {
             assert!(oauth.authenticate(&access).await.unwrap().is_some());
         }
 
-        /// A wallet created during sign-in is funded
-        /// before the host gets its code: Approve answers with the address
-        /// and the still-open request, and the funding page approves by
-        /// cookie when done.
+        /// A wallet that holds nothing, as one the browser just created
+        /// does, is funded before the host gets its code: Approve answers
+        /// with the address and the still-open request, and the funding
+        /// page approves by cookie when done.
         #[tokio::test]
-        async fn a_new_wallet_is_funded_before_the_host_gets_its_code() {
+        async fn an_empty_wallet_is_funded_before_the_host_gets_its_code() {
             let mock = Arc::new(MockPrivy::default());
+            // The page creates each user's wallet in the browser, owned by
+            // the user alone: pay-connect only ever finds it.
+            mock.browser_creates_wallets
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             let base = mock_privy(mock.clone()).await;
             let fake = FakeApp::new(&base);
             let state = AppState::new("https://cloud.test")
                 .with_mcp(crate::mcp::Config::new("https://cloud.test", vec![]))
                 .with_privy(crate::privy::Privy::new(fake.cfg.clone()).unwrap())
                 .with_spend_history(std::sync::Arc::new(crate::tenants::FixedHistory(0)))
-                // Once created, the wallet is treated as funded.
-                .with_wallet_probe(Arc::new(crate::FixedProbe(false)));
+                // The wallet the browser just created holds nothing.
+                .with_wallet_probe(Arc::new(crate::FixedProbe(true)));
             let app = crate::router(state.clone());
             let client_id = register_grok(&app).await;
             let request_id = start_authorization(&app, &client_id, None).await;
@@ -4993,13 +4979,10 @@ mod tests {
                     .is_none()
             );
 
-            // A returning user whose wallet holds something is never detoured.
-            let again = start_authorization(&app, &client_id, None).await;
-            let third =
-                post_json_with(&app, &approve_path(&again), json!({}), None, Some(&token)).await;
-            assert_eq!(third.status, StatusCode::OK, "{}", third.body);
-            assert!(third.json()["redirect"].as_str().unwrap().contains("code="));
-            assert_eq!(mock.created.lock().unwrap().len(), 1);
+            assert!(
+                mock.created.lock().unwrap().is_empty(),
+                "pay-connect creates no wallet"
+            );
         }
 
         /// A guest connects with no wallet, browses, and is handed a link the
@@ -5121,7 +5104,10 @@ mod tests {
             assert_eq!(linked.json()["address"], ADDRESS);
             assert_eq!(linked.json()["funded"], false, "new wallets need funding");
             assert!(cookie_of(&linked).starts_with("__Host-pay_subject=sub_"));
-            assert_eq!(mock.created.lock().unwrap().len(), 1);
+            assert!(
+                mock.created.lock().unwrap().is_empty(),
+                "pay-connect creates no wallet"
+            );
             let bound = state
                 .tenants()
                 .wallet_subjects(&crate::privy::subject_for_user(USER))
@@ -5308,13 +5294,12 @@ mod tests {
         #[tokio::test]
         async fn an_existing_empty_wallet_is_funded_first() {
             let mock = Arc::new(MockPrivy::default());
-            mock.wallets.lock().unwrap().insert(
-                USER.to_string(),
-                (
-                    "w_existing".to_string(),
-                    vec![crate::privy::tests::SIGNER.to_string()],
-                ),
-            );
+            mock.browser_creates_wallets
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            mock.wallets
+                .lock()
+                .unwrap()
+                .insert(USER.to_string(), ("w_existing".to_string(), vec![]));
             let base = mock_privy(mock.clone()).await;
             let fake = FakeApp::new(&base);
             let state = AppState::new("https://cloud.test")
@@ -5410,12 +5395,8 @@ mod tests {
             )
             .await;
             assert_eq!(conflict.status, StatusCode::CONFLICT, "{}", conflict.body);
-            assert_eq!(conflict.json()["error"], "signer_required");
+            assert_eq!(conflict.json()["error"], "signer_must_be_removed");
             assert_eq!(conflict.json()["details"]["address"], ADDRESS);
-            assert_eq!(
-                conflict.json()["details"]["signer_id"],
-                crate::privy::tests::SIGNER
-            );
             assert!(
                 state
                     .tenants()
@@ -5702,6 +5683,8 @@ mod tests {
         #[tokio::test]
         async fn connections_survive_a_restart() {
             let mock = Arc::new(MockPrivy::default());
+            mock.browser_creates_wallets
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             let fake = FakeApp::new(&mock_privy(mock.clone()).await);
             let kv = crate::store::Kv::memory();
             let cookies = crate::store::CookieKeys::random();

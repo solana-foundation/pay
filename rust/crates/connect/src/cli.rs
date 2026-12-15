@@ -869,22 +869,6 @@ mod tests {
         )
         .with_pages_url("https://pages.test")
         .with_privy(privy());
-        let credentials = [
-            (
-                "app_id".to_string(),
-                "test_app_id_not_a_real_credential".to_string(),
-            ),
-            (
-                "app_secret".to_string(),
-                "test_app_secret_not_a_real_credential".to_string(),
-            ),
-            (
-                "authorization_key".to_string(),
-                "test_authorization_key_not_a_real_credential".to_string(),
-            ),
-        ]
-        .into_iter()
-        .collect();
         state
             .tenants()
             .bind(crate::tenants::TenantRecord {
@@ -893,7 +877,6 @@ mod tests {
                 provider: "privy".to_string(),
                 wallet_id: WALLET.to_string(),
                 pubkey: ADDRESS.to_string(),
-                credentials,
                 policy: SpendPolicy::dollars(1.0, 10.0),
                 recipients: crate::tenants::DEFAULT_RECIPIENTS,
             })
