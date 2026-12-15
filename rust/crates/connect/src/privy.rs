@@ -24,7 +24,7 @@
 //! retires stops verifying; keys due for a refetch that fails stop verifying
 //! too, and a `kid` the current set does not name never verifies.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -49,22 +49,6 @@ const ISSUER: &str = "privy.io";
 const JWKS_REFRESH_AFTER: Duration = Duration::from_secs(5 * 60);
 /// Least time between refetches, so unknown `kid`s cannot hammer Privy.
 const JWKS_RETRY_AFTER: Duration = Duration::from_secs(30);
-/// How long a revoked session is remembered: past the lifetime of any
-/// access token issued for it.
-const REVOKED_SESSION_TTL: Duration = Duration::from_secs(2 * 60 * 60);
-/// Most sign-outs one user is remembered by, session by session. One more
-/// refuses every token of theirs issued so far instead, in a single entry,
-/// so no one user can fill the list.
-const MAX_SIGN_OUTS_PER_USER: usize = 8;
-/// Most sign-outs by expired tokens one user is remembered by, session by
-/// session. They do not count toward [`MAX_SIGN_OUTS_PER_USER`], so a few
-/// old leaked tokens cannot sign the user out everywhere; past this many the
-/// user falls back to the same one-entry floor, so no one user can fill the
-/// list either.
-const MAX_EXPIRED_SIGN_OUTS_PER_USER: usize = 64;
-/// Most revoked sessions remembered at once.
-pub(crate) const MAX_REVOKED_SESSIONS: usize = 65_536;
-
 #[derive(Clone)]
 pub struct Config {
     pub app_id: String,
@@ -159,7 +143,7 @@ struct Claims {
 /// who it proves, and whether the token had already expired.
 pub struct SignOutBearer {
     pub identity: Identity,
-    expired: bool,
+    pub expired: bool,
 }
 
 /// A user's Solana wallet at Privy.
@@ -261,190 +245,6 @@ impl Keys {
     }
 }
 
-/// Sign-outs this process remembers, each until no token it refuses can
-/// still be live. Both maps together hold at most [`MAX_REVOKED_SESSIONS`].
-#[derive(Default)]
-struct SignOuts {
-    /// Signed-out sessions by `sid`: whose (the subject), and when.
-    sessions: HashMap<String, (String, Instant)>,
-    /// The same sessions by subject, so a user's share is counted without
-    /// scanning everyone's.
-    by_user: HashMap<String, Vec<String>>,
-    /// Sessions signed out by expired tokens, by subject: counted toward
-    /// [`MAX_EXPIRED_SIGN_OUTS_PER_USER`] instead.
-    expired_by_user: HashMap<String, Vec<String>>,
-    /// Users who signed out more than [`MAX_SIGN_OUTS_PER_USER`] sessions:
-    /// the unix second before which none of their tokens is accepted, and
-    /// when it was set.
-    users: HashMap<String, (u64, Instant)>,
-}
-
-fn remembered(at: &Instant, now: Instant) -> bool {
-    now.saturating_duration_since(*at) <= REVOKED_SESSION_TTL
-}
-
-impl SignOuts {
-    fn len(&self) -> usize {
-        self.sessions.len() + self.users.len()
-    }
-
-    fn refuses(&self, subject: &str, session: &LoginSession) -> bool {
-        let now = Instant::now();
-        self.sessions
-            .get(&session.id)
-            .is_some_and(|(_, at)| remembered(at, now))
-            || self
-                .users
-                .get(subject)
-                .is_some_and(|(floor, at)| remembered(at, now) && session.issued_at < *floor)
-    }
-
-    /// Remember that `subject` signed `session` out. Returns false, holding
-    /// nothing new, when every entry is a live sign-out of someone else.
-    fn insert(&mut self, subject: &str, session: &str, now: Instant) -> bool {
-        // Forget this user's expired sign-outs, then count what is left.
-        let sessions = &mut self.sessions;
-        let theirs = self.by_user.entry(subject.to_string()).or_default();
-        theirs.retain(|sid| {
-            let keep = sessions
-                .get(sid)
-                .is_some_and(|(owner, at)| owner == subject && remembered(at, now));
-            if !keep && sessions.get(sid).is_some_and(|(owner, _)| owner == subject) {
-                sessions.remove(sid);
-            }
-            keep
-        });
-        if let Some((_, at)) = sessions.get_mut(session) {
-            *at = now;
-            if theirs.is_empty() {
-                self.by_user.remove(subject);
-            }
-            return true;
-        }
-        if theirs.len() >= MAX_SIGN_OUTS_PER_USER {
-            // One user signing out session after session is remembered by
-            // one entry: every token of theirs issued so far is refused.
-            for sid in theirs.drain(..) {
-                sessions.remove(&sid);
-            }
-            self.by_user.remove(subject);
-            let floor = unix_now() + 1;
-            let entry = self
-                .users
-                .entry(subject.to_string())
-                .or_insert((floor, now));
-            *entry = (entry.0.max(floor), now);
-            return true;
-        }
-        if self.len() >= MAX_REVOKED_SESSIONS {
-            self.sessions.retain(|_, (_, at)| remembered(at, now));
-            self.users.retain(|_, (_, at)| remembered(at, now));
-            let sessions = &self.sessions;
-            for lists in [&mut self.by_user, &mut self.expired_by_user] {
-                lists.retain(|_, sids| {
-                    sids.retain(|sid| sessions.contains_key(sid));
-                    !sids.is_empty()
-                });
-            }
-            if self.len() >= MAX_REVOKED_SESSIONS {
-                return false;
-            }
-        }
-        self.sessions
-            .insert(session.to_string(), (subject.to_string(), now));
-        self.by_user
-            .entry(subject.to_string())
-            .or_default()
-            .push(session.to_string());
-        true
-    }
-
-    /// Remember that `subject` signed `session` out without counting it
-    /// toward their [`MAX_SIGN_OUTS_PER_USER`] share. Returns false as
-    /// [`Self::insert`] does.
-    fn insert_uncounted(&mut self, subject: &str, session: &str, now: Instant) -> bool {
-        let sessions = &mut self.sessions;
-        let theirs = self.expired_by_user.entry(subject.to_string()).or_default();
-        theirs.retain(|sid| {
-            sessions
-                .get(sid)
-                .is_some_and(|(owner, at)| owner == subject && remembered(at, now))
-        });
-        if let Some((_, at)) = sessions.get_mut(session) {
-            *at = now;
-            if theirs.is_empty() {
-                self.expired_by_user.remove(subject);
-            }
-            return true;
-        }
-        if theirs.len() >= MAX_EXPIRED_SIGN_OUTS_PER_USER {
-            // Past their share, one entry refuses every token of theirs
-            // issued so far, as for live sign-outs.
-            for sid in theirs.drain(..) {
-                sessions.remove(&sid);
-            }
-            self.expired_by_user.remove(subject);
-            let floor = unix_now() + 1;
-            let entry = self
-                .users
-                .entry(subject.to_string())
-                .or_insert((floor, now));
-            *entry = (entry.0.max(floor), now);
-            return true;
-        }
-        if self.len() >= MAX_REVOKED_SESSIONS {
-            self.sessions.retain(|_, (_, at)| remembered(at, now));
-            self.users.retain(|_, (_, at)| remembered(at, now));
-            let sessions = &self.sessions;
-            for lists in [&mut self.by_user, &mut self.expired_by_user] {
-                lists.retain(|_, sids| {
-                    sids.retain(|sid| sessions.contains_key(sid));
-                    !sids.is_empty()
-                });
-            }
-            if self.len() >= MAX_REVOKED_SESSIONS {
-                return false;
-            }
-        }
-        self.sessions
-            .insert(session.to_string(), (subject.to_string(), now));
-        self.expired_by_user
-            .entry(subject.to_string())
-            .or_default()
-            .push(session.to_string());
-        true
-    }
-
-    /// Forget the oldest remembered session to make room.
-    fn evict_oldest(&mut self) {
-        let Some((sid, owner)) = self
-            .sessions
-            .iter()
-            .min_by_key(|(_, (_, at))| *at)
-            .map(|(sid, (owner, _))| (sid.clone(), owner.clone()))
-        else {
-            let oldest = self
-                .users
-                .iter()
-                .min_by_key(|(_, (_, at))| *at)
-                .map(|(subject, _)| subject.clone());
-            if let Some(subject) = oldest {
-                self.users.remove(&subject);
-            }
-            return;
-        };
-        self.sessions.remove(&sid);
-        for lists in [&mut self.by_user, &mut self.expired_by_user] {
-            if let Some(sids) = lists.get_mut(&owner) {
-                sids.retain(|other| *other != sid);
-                if sids.is_empty() {
-                    lists.remove(&owner);
-                }
-            }
-        }
-    }
-}
-
 /// The Privy client pay-connect holds: app credentials and the verifier.
 pub struct Privy {
     cfg: Config,
@@ -459,13 +259,6 @@ pub struct Privy {
     validation: jsonwebtoken::Validation,
     /// [`Privy::validation`] without the expiry check, for sign-outs.
     sign_out_validation: jsonwebtoken::Validation,
-    /// Sign-outs remembered in this process.
-    revoked: std::sync::Mutex<SignOuts>,
-    /// Unix second before which no token is accepted. Sign-outs are
-    /// remembered in this process only, so a token issued before it started
-    /// may belong to a session signed out on a previous run: it is refused,
-    /// and its holder signs in again.
-    not_before: std::sync::atomic::AtomicU64,
 }
 
 impl Privy {
@@ -521,8 +314,6 @@ impl Privy {
             refresh_failed: std::sync::atomic::AtomicBool::new(false),
             validation,
             sign_out_validation,
-            revoked: Default::default(),
-            not_before: std::sync::atomic::AtomicU64::new(unix_now()),
         })
     }
 
@@ -535,10 +326,23 @@ impl Privy {
     }
 
     /// Verify a token against keys refreshed from the JWKS when they have
-    /// aged or do not name the token's `kid`.
-    pub async fn authenticate(&self, access_token: &str) -> Result<Identity, String> {
+    /// aged or do not name the token's `kid`, and refuse it when its login
+    /// session was signed out (`grants` holds every sign-out, durably).
+    pub async fn authenticate(
+        &self,
+        access_token: &str,
+        grants: &crate::grants::Grants,
+    ) -> Result<Identity, String> {
         self.refresh_keys_for(access_token).await?;
-        self.verify(access_token)
+        let identity = self.decode(access_token, &self.validation)?;
+        let live = grants
+            .session_is_live(&subject_for_user(&identity.user_id), &identity.session)
+            .await
+            .map_err(|error| format!("the session could not be checked: {error}"))?;
+        if !live {
+            return Err("the Privy session was signed out".to_string());
+        }
+        Ok(identity)
     }
 
     /// Who a sign-out bearer proves, and which session to end: a token
@@ -554,29 +358,6 @@ impl Privy {
             identity,
             expired: exp <= unix_now(),
         })
-    }
-
-    /// Sign out the session `bearer` proves. An expired bearer still ends
-    /// its session, but does not count toward the user's share of
-    /// remembered sign-outs: otherwise a handful of old leaked tokens, each
-    /// for its own session, would raise the floor that signs the user out
-    /// everywhere, again and again.
-    pub fn sign_out(&self, bearer: &SignOutBearer) {
-        let subject = subject_for_user(&bearer.identity.user_id);
-        let session = &bearer.identity.session.id;
-        if !bearer.expired {
-            return self.revoke_session(&subject, session);
-        }
-        let now = Instant::now();
-        let mut revoked = self.revoked.lock().unwrap_or_else(|p| p.into_inner());
-        if revoked.insert_uncounted(&subject, session, now) {
-            return;
-        }
-        self.not_before
-            .fetch_max(unix_now() + 1, std::sync::atomic::Ordering::SeqCst);
-        tracing::warn!("too many Privy sign-outs to remember; every earlier token is refused");
-        revoked.evict_oldest();
-        revoked.insert_uncounted(&subject, session, now);
     }
 
     async fn refresh_keys_for(&self, access_token: &str) -> Result<(), String> {
@@ -634,17 +415,6 @@ impl Privy {
 
     pub fn policy_id(&self) -> Option<&str> {
         self.cfg.policy_id.as_deref()
-    }
-
-    /// Verify an access token the browser obtained from Privy: signature,
-    /// issuer, audience (this app), expiry. The subject is the user. Only
-    /// [`Privy::authenticate`] calls this, after refreshing what is due.
-    fn verify(&self, access_token: &str) -> Result<Identity, String> {
-        let identity = self.decode(access_token, &self.validation)?;
-        if !self.session_is_live(&subject_for_user(&identity.user_id), &identity.session) {
-            return Err("the Privy session was signed out".to_string());
-        }
-        Ok(identity)
     }
 
     /// The identity a token signed by the app's keys proves, under
@@ -714,36 +484,6 @@ impl Privy {
             },
             data.claims.exp,
         ))
-    }
-
-    /// Whether credentials may still be derived from `session`, a login of
-    /// `subject`: it was not signed out here, and was proven by a token
-    /// issued since this process began remembering sign-outs.
-    pub fn session_is_live(&self, subject: &str, session: &LoginSession) -> bool {
-        session.issued_at >= self.not_before.load(std::sync::atomic::Ordering::SeqCst)
-            && !self
-                .revoked
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .refuses(subject, session)
-    }
-
-    /// Refuse further sign-ins with `session`, a login of `subject`, for as
-    /// long as its access tokens can live.
-    pub fn revoke_session(&self, subject: &str, session: &str) {
-        let now = Instant::now();
-        let mut revoked = self.revoked.lock().unwrap_or_else(|p| p.into_inner());
-        if revoked.insert(subject, session, now) {
-            return;
-        }
-        // Only sign-outs by many distinct users fill the list. Forgetting
-        // one must not revive its tokens: first refuse every token issued
-        // so far, which signs everyone out, then make room.
-        self.not_before
-            .fetch_max(unix_now() + 1, std::sync::atomic::Ordering::SeqCst);
-        tracing::warn!("too many Privy sign-outs to remember; every earlier token is refused");
-        revoked.evict_oldest();
-        revoked.insert(subject, session, now);
     }
 
     fn get(&self, path: &str) -> reqwest::RequestBuilder {
@@ -875,6 +615,21 @@ impl Privy {
     /// The tenant record for a user's wallet: pay-core's `privy` provider
     /// with the app's operator credentials, the same for every tenant.
     pub fn tenant_record(&self, subject: &str, wallet: &Wallet) -> TenantRecord {
+        TenantRecord {
+            subject: subject.to_string(),
+            account_name: crate::tenants::CONNECTOR_ACCOUNT.to_string(),
+            provider: PROVIDER_ID.to_string(),
+            wallet_id: wallet.id.clone(),
+            pubkey: wallet.address.clone(),
+            credentials: self.operator_credentials(),
+            policy: crate::tenants::DEFAULT_POLICY,
+            recipients: crate::tenants::DEFAULT_RECIPIENTS,
+        }
+    }
+
+    /// The app's operator credentials, which sign for every tenant's wallet.
+    /// Held in this process only; a stored binding never carries them.
+    pub fn operator_credentials(&self) -> pay_core::remote::Credentials {
         let mut credentials = BTreeMap::new();
         credentials.insert(
             pay_core::remote::privy::APP_ID_FIELD.to_string(),
@@ -888,16 +643,7 @@ impl Privy {
             pay_core::remote::privy::AUTHORIZATION_KEY_FIELD.to_string(),
             self.cfg.authorization_key.clone(),
         );
-        TenantRecord {
-            subject: subject.to_string(),
-            account_name: crate::tenants::CONNECTOR_ACCOUNT.to_string(),
-            provider: PROVIDER_ID.to_string(),
-            wallet_id: wallet.id.clone(),
-            pubkey: wallet.address.clone(),
-            credentials,
-            policy: crate::tenants::DEFAULT_POLICY,
-            recipients: crate::tenants::DEFAULT_RECIPIENTS,
-        }
+        credentials
     }
 }
 
@@ -1505,56 +1251,68 @@ pub(crate) mod tests {
         format!("http://{addr}")
     }
 
+    /// Signature, issuer, audience, expiry and session claims only, as
+    /// [`Privy::authenticate`] checks them before asking the store.
+    fn verify(privy: &Privy, token: &str) -> Result<Identity, String> {
+        privy.decode(token, &privy.validation)
+    }
+
+    /// A process-local store of sign-outs.
+    pub(crate) fn grants() -> crate::grants::Grants {
+        crate::grants::Grants::new(crate::store::Kv::memory())
+    }
+
     #[test]
     fn tokens_are_checked_for_signature_audience_issuer_and_expiry() {
         let app = FakeApp::new("http://unused");
         let privy = Privy::new(app.cfg.clone()).unwrap();
-        let identity = privy.verify(&app.token_for(USER)).unwrap();
+        let identity = verify(&privy, &app.token_for(USER)).unwrap();
         assert_eq!(identity.user_id, USER);
         assert_eq!(identity.session.id, "sess_1");
 
         let other_app = FakeApp::new("http://unused");
         assert!(
-            privy.verify(&other_app.token_for(USER)).is_err(),
+            verify(&privy, &other_app.token_for(USER)).is_err(),
             "other key"
         );
         let wrong_aud = app.token(json!({
             "sub": USER, "aud": "app_other", "iss": ISSUER, "exp": unix() + 60
         }));
-        assert!(privy.verify(&wrong_aud).is_err());
+        assert!(verify(&privy, &wrong_aud).is_err());
         let wrong_iss = app.token(json!({
             "sub": USER, "aud": "app_test", "iss": "evil.io", "exp": unix() + 60
         }));
-        assert!(privy.verify(&wrong_iss).is_err());
+        assert!(verify(&privy, &wrong_iss).is_err());
         let expired = app.token(json!({
             "sub": USER, "aud": "app_test", "iss": ISSUER, "exp": unix() - 120
         }));
-        assert!(privy.verify(&expired).is_err());
+        assert!(verify(&privy, &expired).is_err());
         let not_a_user = app.token(json!({
             "sub": "acct_1", "aud": "app_test", "iss": ISSUER, "exp": unix() + 60
         }));
-        assert!(privy.verify(&not_a_user).is_err());
-        assert!(privy.verify("garbage").is_err());
+        assert!(verify(&privy, &not_a_user).is_err());
+        assert!(verify(&privy, "garbage").is_err());
     }
 
-    #[test]
-    fn tokens_need_a_live_privy_session() {
+    #[tokio::test]
+    async fn tokens_need_a_live_privy_session() {
         let app = FakeApp::new("http://unused");
         let privy = Privy::new(app.cfg.clone()).unwrap();
+        let grants = grants();
         let sessionless = app.token(json!({
             "sub": USER, "aud": "app_test", "iss": ISSUER, "exp": unix() + 60
         }));
-        assert!(privy.verify(&sessionless).is_err());
+        assert!(privy.authenticate(&sessionless, &grants).await.is_err());
         let blank = app.token(json!({
             "sub": USER, "aud": "app_test", "iss": ISSUER, "sid": " ", "exp": unix() + 60
         }));
-        assert!(privy.verify(&blank).is_err());
+        assert!(privy.authenticate(&blank, &grants).await.is_err());
 
         let token = app.token_for(USER);
-        assert!(privy.verify(&token).is_ok());
-        privy.revoke_session(&subject_for_user(USER), "sess_1");
+        assert!(privy.authenticate(&token, &grants).await.is_ok());
+        grants.revoke_session("sess_1").await.unwrap();
         assert!(
-            privy.verify(&token).is_err(),
+            privy.authenticate(&token, &grants).await.is_err(),
             "a signed-out session is refused"
         );
         let other = app.token(json!({
@@ -1562,75 +1320,96 @@ pub(crate) mod tests {
             "iat": unix()
         }));
         assert!(
-            privy.verify(&other).is_ok(),
+            privy.authenticate(&other, &grants).await.is_ok(),
             "other sessions are unaffected"
         );
     }
 
-    /// Sign-outs live in this process only; a token issued before it began
-    /// may belong to a session signed out on a previous run, so it is
-    /// refused rather than trusted.
-    #[test]
-    fn tokens_from_before_this_process_are_refused() {
+    /// Sign-outs made before the store became durable were held in process
+    /// memory and are lost: a token issued before then is refused rather
+    /// than trusted.
+    #[tokio::test]
+    async fn tokens_from_before_the_store_was_durable_are_refused() {
         let app = FakeApp::new("http://unused");
         let privy = Privy::new(app.cfg.clone()).unwrap();
+        let grants = grants();
+        grants.mark_durable_since(unix()).await.unwrap();
         let token = |iat: u64| {
             app.token(json!({
                 "sub": USER, "aud": "app_test", "iss": ISSUER, "sid": "sess_1",
                 "exp": unix() + 600, "iat": iat
             }))
         };
-        assert!(privy.verify(&token(unix())).is_ok());
-        assert!(privy.verify(&token(unix() - 120)).is_err());
+        assert!(privy.authenticate(&token(unix()), &grants).await.is_ok());
+        assert!(
+            privy
+                .authenticate(&token(unix() - 120), &grants)
+                .await
+                .is_err()
+        );
         let undated = app.token(json!({
             "sub": USER, "aud": "app_test", "iss": ISSUER, "sid": "sess_1", "exp": unix() + 600
         }));
-        assert!(privy.verify(&undated).is_err(), "no iat, no placement");
+        assert!(
+            privy.authenticate(&undated, &grants).await.is_err(),
+            "no iat, no placement"
+        );
         let cookie_session = |issued_at| LoginSession {
             id: "sess_1".to_string(),
             issued_at,
         };
         let subject = subject_for_user(USER);
-        assert!(privy.session_is_live(&subject, &cookie_session(unix())));
-        assert!(!privy.session_is_live(&subject, &cookie_session(unix() - 120)));
+        assert!(
+            grants
+                .session_is_live(&subject, &cookie_session(unix()))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !grants
+                .session_is_live(&subject, &cookie_session(unix() - 120))
+                .await
+                .unwrap()
+        );
     }
 
-    /// A full sign-out list never forgets a sign-out in a way that lets its
-    /// token back in: it refuses every token issued so far instead. Only
-    /// sign-outs by many distinct users fill it.
-    #[test]
-    fn a_full_sign_out_list_refuses_rather_than_forgets() {
+    /// Every sign-out is its own durable tombstone: many sign-outs never
+    /// push an earlier one out, and never sign anyone else out.
+    #[tokio::test]
+    async fn sign_outs_are_never_forgotten_and_never_spread() {
+        // Far past the old in-process list's per-user share.
+        const SIGN_OUTS: usize = 512;
+        const OTHER: &str = "did:privy:someone-else";
         let app = FakeApp::new("http://unused");
         let privy = Privy::new(app.cfg.clone()).unwrap();
-        let token = |sid: &str, iat: u64| {
+        let grants = grants();
+        let token = |sub: &str, sid: &str| {
             app.token(json!({
-                "sub": USER, "aud": "app_test", "iss": ISSUER, "sid": sid,
-                "exp": unix() + 600, "iat": iat
+                "sub": sub, "aud": "app_test", "iss": ISSUER, "sid": sid,
+                "exp": unix() + 600, "iat": unix()
             }))
         };
-        let victim = token("sess_victim", unix());
-        let bystander = token("sess_bystander", unix());
-        privy.revoke_session(&subject_for_user(USER), "sess_victim");
-        for i in 1..MAX_REVOKED_SESSIONS {
-            privy.revoke_session(&format!("sub_{i}"), &format!("sess_{i}"));
+        let first = token(USER, "sess_0");
+        let untouched = token(USER, "sess_kept");
+        let bystander = token(OTHER, "sess_bystander");
+        for i in 0..SIGN_OUTS {
+            grants.revoke_session(&format!("sess_{i}")).await.unwrap();
         }
-        assert!(privy.verify(&victim).is_err());
-        assert!(privy.verify(&bystander).is_ok(), "not full yet");
-
-        privy.revoke_session("sub_one_too_many", "sess_one_too_many");
-        assert!(privy.verify(&victim).is_err(), "the evicted sign-out holds");
-        assert!(privy.verify(&bystander).is_err(), "everyone signs in again");
-        assert!(privy.verify(&token("sess_new", unix() + 2)).is_ok());
+        assert!(
+            privy.authenticate(&first, &grants).await.is_err(),
+            "the first holds"
+        );
+        assert!(privy.authenticate(&untouched, &grants).await.is_ok());
+        assert!(privy.authenticate(&bystander, &grants).await.is_ok());
     }
 
-    /// A sign-out proven by an expired token still ends its session, but
-    /// does not count toward the user's share: old leaked tokens, each for
-    /// its own session, must not raise the floor that signs the user out of
-    /// every session.
+    /// A sign-out proven by an expired token still ends its own session,
+    /// and only that one.
     #[tokio::test]
-    async fn expired_sign_out_bearers_do_not_sign_the_user_out_everywhere() {
+    async fn an_expired_sign_out_bearer_ends_only_its_own_session() {
         let app = FakeApp::new("http://unused");
         let privy = Privy::new(app.cfg.clone()).unwrap();
+        let grants = grants();
         let token = |sid: &str, iat: u64, exp: u64| {
             app.token(json!({
                 "sub": USER, "aud": "app_test", "iss": ISSUER, "sid": sid,
@@ -1638,113 +1417,21 @@ pub(crate) mod tests {
             }))
         };
         let live = token("sess_live", unix(), unix() + 600);
-        for i in 0..=2 * MAX_SIGN_OUTS_PER_USER {
-            let leaked = token(&format!("sess_old_{i}"), unix() - 7_200, unix() - 3_600);
-            let bearer = privy.identify_for_sign_out(&leaked).await.unwrap();
-            privy.sign_out(&bearer);
-        }
+        let leaked = token("sess_old", unix() - 7_200, unix() - 3_600);
+        let bearer = privy.identify_for_sign_out(&leaked).await.unwrap();
+        assert!(bearer.expired);
+        grants
+            .revoke_session(&bearer.identity.session.id)
+            .await
+            .unwrap();
         assert!(
             privy
-                .verify(&token("sess_old_0", unix(), unix() + 600))
+                .authenticate(&token("sess_old", unix(), unix() + 600), &grants)
+                .await
                 .is_err(),
             "an expired bearer still ends its own session"
         );
-        assert!(
-            privy.verify(&live).is_ok(),
-            "expired bearers do not sign the user out of other sessions"
-        );
-
-        // Positive control: the same number of live sign-outs does.
-        for i in 0..=MAX_SIGN_OUTS_PER_USER {
-            let current = token(&format!("sess_new_{i}"), unix(), unix() + 600);
-            let bearer = privy.identify_for_sign_out(&current).await.unwrap();
-            privy.sign_out(&bearer);
-        }
-        assert!(
-            privy.verify(&live).is_err(),
-            "live sign-outs past the share raise the floor"
-        );
-    }
-
-    /// One user's expired-token sign-outs never fill the list: past their
-    /// share they fall back to the per-user floor, which signs out only them.
-    #[tokio::test]
-    async fn one_users_expired_sign_outs_never_fill_the_list() {
-        let app = FakeApp::new("http://unused");
-        let privy = Privy::new(app.cfg.clone()).unwrap();
-        let token = |sub: &str, sid: &str, iat: u64, exp: u64| {
-            app.token(json!({
-                "sub": sub, "aud": "app_test", "iss": ISSUER, "sid": sid,
-                "exp": exp, "iat": iat
-            }))
-        };
-        let bystander = token(
-            "did:privy:someone-else",
-            "sess_bystander",
-            unix(),
-            unix() + 600,
-        );
-        for i in 0..4 * MAX_EXPIRED_SIGN_OUTS_PER_USER {
-            let leaked = token(
-                USER,
-                &format!("sess_old_{i}"),
-                unix() - 7_200,
-                unix() - 3_600,
-            );
-            let bearer = privy.identify_for_sign_out(&leaked).await.unwrap();
-            privy.sign_out(&bearer);
-        }
-        assert!(
-            privy.revoked.lock().unwrap().len() <= MAX_EXPIRED_SIGN_OUTS_PER_USER + 1,
-            "one user's expired sign-outs grew the list"
-        );
-        assert!(privy.verify(&bystander).is_ok(), "nobody else signs out");
-        assert!(
-            privy
-                .verify(&token(USER, "sess_fresh", unix() + 2, unix() + 600))
-                .is_ok(),
-            "a later sign-in works"
-        );
-    }
-
-    /// One user signing out session after session never fills the list:
-    /// past their share they are remembered by one entry that refuses all
-    /// of their earlier tokens, and nobody else is signed out.
-    #[test]
-    fn one_user_signing_out_repeatedly_signs_out_only_themselves() {
-        const OTHER: &str = "did:privy:someone-else";
-        let app = FakeApp::new("http://unused");
-        let privy = Privy::new(app.cfg.clone()).unwrap();
-        let token = |sub: &str, sid: &str, iat: u64| {
-            app.token(json!({
-                "sub": sub, "aud": "app_test", "iss": ISSUER, "sid": sid,
-                "exp": unix() + 600, "iat": iat
-            }))
-        };
-        let bystander = token(OTHER, "sess_bystander", unix());
-        let first = token(USER, "sess_0", unix());
-        let untouched = token(USER, "sess_kept", unix());
-        let subject = subject_for_user(USER);
-        for i in 0..MAX_SIGN_OUTS_PER_USER {
-            privy.revoke_session(&subject, &format!("sess_{i}"));
-        }
-        assert!(privy.verify(&first).is_err());
-        assert!(privy.verify(&untouched).is_ok(), "within their share");
-
-        for i in MAX_SIGN_OUTS_PER_USER..2 * MAX_REVOKED_SESSIONS {
-            privy.revoke_session(&subject, &format!("sess_{i}"));
-        }
-        assert!(privy.revoked.lock().unwrap().len() <= MAX_SIGN_OUTS_PER_USER + 1);
-        assert!(privy.verify(&first).is_err(), "earlier sign-outs hold");
-        assert!(
-            privy.verify(&untouched).is_err(),
-            "past their share every earlier token of theirs is refused"
-        );
-        assert!(privy.verify(&bystander).is_ok(), "nobody else signs out");
-        assert!(
-            privy.verify(&token(USER, "sess_fresh", unix() + 2)).is_ok(),
-            "they sign in again"
-        );
+        assert!(privy.authenticate(&live, &grants).await.is_ok());
     }
 
     #[test]
@@ -1754,7 +1441,7 @@ pub(crate) mod tests {
         cfg.verification_key = None;
         let privy = Privy::with_jwks(cfg.clone(), &app.jwks()).unwrap();
         assert_eq!(privy.key_count(), 2, "the RSA entry is skipped");
-        assert_eq!(privy.verify(&app.token_for(USER)).unwrap().user_id, USER);
+        assert_eq!(verify(&privy, &app.token_for(USER)).unwrap().user_id, USER);
         // A token with an unknown kid is tried against every key.
         let unlabeled = {
             let pem = app
@@ -1770,12 +1457,8 @@ pub(crate) mod tests {
             )
             .unwrap()
         };
-        assert!(privy.verify(&unlabeled).is_ok());
-        assert!(
-            privy
-                .verify(&FakeApp::new("http://x").token_for(USER))
-                .is_err()
-        );
+        assert!(verify(&privy, &unlabeled).is_ok());
+        assert!(verify(&privy, &FakeApp::new("http://x").token_for(USER)).is_err());
         assert!(matches!(
             Privy::with_jwks(cfg.clone(), r#"{"keys":[]}"#),
             Err(ConfigError::Jwks { .. })
@@ -1841,7 +1524,7 @@ pub(crate) mod tests {
         let victim = "did:privy:victim";
         assert!(
             privy
-                .authenticate(&signed_by(&retired, "kid_retired", victim))
+                .authenticate(&signed_by(&retired, "kid_retired", victim), &grants())
                 .await
                 .is_ok()
         );
@@ -1852,11 +1535,11 @@ pub(crate) mod tests {
         privy.refresh_after = Duration::ZERO;
         privy.retry_after = Duration::ZERO;
         let forged = signed_by(&retired, "kid_retired", victim);
-        assert!(privy.authenticate(&forged).await.is_err());
+        assert!(privy.authenticate(&forged, &grants()).await.is_err());
         assert_eq!(privy.key_count(), 1);
         assert_eq!(
             privy
-                .authenticate(&signed_by(&current, "kid_current", victim))
+                .authenticate(&signed_by(&current, "kid_current", victim), &grants())
                 .await
                 .unwrap()
                 .user_id,
@@ -1878,13 +1561,13 @@ pub(crate) mod tests {
         *doc.lock().unwrap() = Some(json!({ "keys": [jwk("kid_2", &rotated)] }).to_string());
         assert!(
             privy
-                .authenticate(&signed_by(&rotated, "kid_2", USER))
+                .authenticate(&signed_by(&rotated, "kid_2", USER), &grants())
                 .await
                 .is_ok()
         );
         assert!(
             privy
-                .authenticate(&signed_by(&first, "kid_1", USER))
+                .authenticate(&signed_by(&first, "kid_1", USER), &grants())
                 .await
                 .is_err()
         );
@@ -1903,23 +1586,33 @@ pub(crate) mod tests {
         let token = signed_by(&key, "kid_1", USER);
         *doc.lock().unwrap() = None;
         // Keys not yet due for a refetch need no JWKS.
-        assert!(privy.authenticate(&token).await.is_ok());
+        assert!(privy.authenticate(&token, &grants()).await.is_ok());
         // Once due, a failed refetch fails closed: the key may be retired.
         privy.refresh_after = Duration::ZERO;
         privy.retry_after = Duration::ZERO;
-        assert!(privy.authenticate(&token).await.is_err(), "fails closed");
+        assert!(
+            privy.authenticate(&token, &grants()).await.is_err(),
+            "fails closed"
+        );
         // Also while refetches are throttled after the failure.
         privy.retry_after = Duration::from_secs(60);
-        assert!(privy.authenticate(&token).await.is_err(), "still closed");
+        assert!(
+            privy.authenticate(&token, &grants()).await.is_err(),
+            "still closed"
+        );
         // A working refetch restores sign-ins.
         privy.retry_after = Duration::ZERO;
         *doc.lock().unwrap() = Some(json!({ "keys": [jwk("kid_1", &key)] }).to_string());
-        assert!(privy.authenticate(&token).await.is_ok());
+        assert!(privy.authenticate(&token, &grants()).await.is_ok());
         // A configured PEM never ages.
         let app = FakeApp::new("http://unused");
         let mut pem = Privy::new(app.cfg.clone()).unwrap();
         pem.refresh_after = Duration::ZERO;
-        assert!(pem.authenticate(&app.token_for(USER)).await.is_ok());
+        assert!(
+            pem.authenticate(&app.token_for(USER), &grants())
+                .await
+                .is_ok()
+        );
     }
 
     #[test]

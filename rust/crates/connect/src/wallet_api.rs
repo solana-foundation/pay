@@ -34,7 +34,7 @@ pub async fn list(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<WalletView>>, ApiError> {
-    let tenant = authenticate(&state, &headers)?;
+    let tenant = authenticate(&state, &headers).await?;
     Ok(Json(vec![WalletView {
         id: tenant.wallet_id.clone(),
         address: tenant.pubkey.clone(),
@@ -59,7 +59,7 @@ pub async fn sign_transaction(
     headers: HeaderMap,
     Json(request): Json<SignTransactionRequest>,
 ) -> Result<Json<SignTransactionResponse>, ApiError> {
-    let tenant = authenticate_wallet(&state, &headers, &wallet)?;
+    let tenant = authenticate_wallet(&state, &headers, &wallet).await?;
     let bytes = decode_bounded(&request.transaction_b64, MAX_TRANSACTION_BYTES)?;
     let mut transaction: VersionedTransaction = bincode::deserialize(&bytes).map_err(|_| {
         ApiError::bad_request(
@@ -99,7 +99,7 @@ pub async fn sign_message(
     Path(wallet): Path<String>,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
-    authenticate_wallet(&state, &headers, &wallet)?;
+    authenticate_wallet(&state, &headers, &wallet).await?;
     Err(ApiError::new(
         StatusCode::FORBIDDEN,
         "message_signing_not_allowed",
@@ -336,7 +336,9 @@ fn policy_denied(error: impl std::fmt::Display) -> ApiError {
     )
 }
 
-fn authenticate(
+/// The tenant a CLI token stands for, loaded with today's spend counted in
+/// this process, so its policy applies before anything is signed.
+async fn authenticate(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<std::sync::Arc<TenantRecord>, ApiError> {
@@ -347,16 +349,24 @@ fn authenticate(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(unauthorized)?;
-    let subject = state.cli().authenticate(token).ok_or_else(unauthorized)?;
-    state.tenants().get(&subject).ok_or_else(unauthorized)
+    let subject = state
+        .cli()
+        .authenticate(token)
+        .await?
+        .ok_or_else(unauthorized)?;
+    state
+        .tenants()
+        .load_for_payment(&subject, state.spend_history())
+        .await?
+        .ok_or_else(unauthorized)
 }
 
-fn authenticate_wallet(
+async fn authenticate_wallet(
     state: &AppState,
     headers: &HeaderMap,
     wallet: &str,
 ) -> Result<std::sync::Arc<TenantRecord>, ApiError> {
-    let tenant = authenticate(state, headers)?;
+    let tenant = authenticate(state, headers).await?;
     if tenant.wallet_id != wallet {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,

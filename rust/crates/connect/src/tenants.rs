@@ -1,17 +1,20 @@
 //! Tenants: who a connector session acts for, and with what.
 //!
 //! A tenant is an OAuth subject bound to one remote wallet: the account
-//! entry, the provider credentials that sign for it, and a spending policy.
+//! entry, the provider that signs for it, and a spending policy.
 //! [`CloudContext`] turns each MCP call into a [`CallScope`] for its tenant,
-//! so pay-mcp's tools run unchanged against a per-tenant accounts store
-//! whose credentials live here rather than in a keystore.
+//! so pay-mcp's tools run unchanged against a per-tenant accounts store.
 //!
-//! This is the in-memory registry; the Postgres-backed store replaces it
-//! without changing the context.
+//! Bindings live in the durable store, sealed. A stored binding never holds
+//! signing credentials: the provider's operator credentials (Privy's app
+//! secret and authorization key) are the same for every tenant and are
+//! attached from this process's configuration when a binding is loaded, so
+//! the store never holds the key that signs for every wallet.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::collections::HashMap;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use hmac::{Hmac, Mac};
 use pay_core::accounts::{Account, AccountsFile, AccountsStore, BackendKind, MAINNET_NETWORK};
@@ -22,8 +25,11 @@ use pay_mcp::policy::{
     MemoryLedger, PolicyApproval, PolicyGate, Reserved, SpendLedger, SpendPolicy,
 };
 use rmcp::service::{RequestContext, RoleServer};
+use serde::{Deserialize, Serialize};
 
 use crate::mcp::Tenant;
+use crate::protocol::sha256_hex;
+use crate::store::{Admitted, CookieKeys, Kv, StoreError, WhenFull, ZsetAdmit, millis};
 
 /// What a fresh connector wallet may spend until its owner changes it:
 /// a dollar a call, ten a day. Enough for a demo, small enough to lose.
@@ -37,14 +43,17 @@ pub const CONNECTOR_ACCOUNT: &str = "connector";
 
 /// How long a wallet-link ticket handed to a guest stays valid.
 pub const LINK_TTL: Duration = Duration::from_secs(30 * 60);
-/// Link tickets held at once. An unclaimed ticket is a request anyone can
-/// get again, so a burst of them displaces itself; a claimed one (a link
-/// being completed) is never displaced.
-const LINK_LIMITS: crate::capacity::Limits = crate::capacity::Limits {
-    rows: 4096,
-    per_owner: 1,
-    anonymous: crate::capacity::Anonymous::EvictOldest,
-};
+/// How long a claimed link or a wallet being provisioned is held. A claim
+/// is released when its request ends; this bounds the wait if the process
+/// dies mid-request. Privy wallet creation takes a few seconds.
+const CLAIM_TTL: Duration = Duration::from_secs(60);
+/// Most subjects bound to one wallet: its owner plus the guest connections
+/// they linked. Real users link a handful; past this, linking is refused
+/// rather than dropping a subject from the index that unbinding relies on.
+const SUBJECTS_PER_WALLET: usize = 64;
+/// Bindings and wallet indexes outlive any credential that uses them and
+/// are refreshed on every sign-in; an abandoned one goes after a year.
+const BINDING_TTL: Duration = Duration::from_secs(400 * 24 * 60 * 60);
 
 /// Guests one browser remembers approving, newest last.
 const GUESTS_PER_BROWSER: usize = 4;
@@ -57,6 +66,19 @@ pub enum LinkRefused {
     /// Live, but its guest was approved in another browser: whoever sent
     /// the link would get the wallet.
     OtherBrowser,
+}
+
+/// Why a link could not be used, or the store failing.
+#[derive(Debug)]
+pub enum LinkError {
+    Refused(LinkRefused),
+    Store(StoreError),
+}
+
+impl From<StoreError> for LinkError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
 }
 
 /// Subjects minted for guests: connected, no wallet yet.
@@ -107,7 +129,8 @@ pub struct TenantRecord {
     pub wallet_id: String,
     /// The wallet's address.
     pub pubkey: String,
-    /// Provider credentials that sign for this wallet.
+    /// Provider credentials that sign for this wallet. Never stored: see
+    /// the module documentation.
     pub credentials: Credentials,
     pub policy: SpendPolicy,
     /// Wallets this tenant's payments may reach.
@@ -150,22 +173,82 @@ impl TenantRecord {
     }
 }
 
-/// A one-time ticket letting a browser attach a wallet to a subject that
-/// has none: minted when a guest's tool call needs to pay, redeemed by the
-/// pages app after a sign-in. Keyed by the ticket's hash.
-struct LinkTicket {
+/// A binding as stored: everything but the credentials.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredTenant {
     subject: String,
-    created_at: Instant,
-    claimed: bool,
+    account_name: String,
+    provider: String,
+    wallet_id: String,
+    pubkey: String,
+    per_call_ceiling: Option<u64>,
+    daily_cap: Option<u64>,
+    /// `None` for [`pay_mcp::ApprovedRecipients::Any`].
+    recipients: Option<Vec<String>>,
 }
 
-impl crate::capacity::Row for LinkTicket {
-    fn owner(&self) -> Option<&str> {
-        self.claimed.then_some(self.subject.as_str())
+impl From<&TenantRecord> for StoredTenant {
+    fn from(record: &TenantRecord) -> Self {
+        Self {
+            subject: record.subject.clone(),
+            account_name: record.account_name.clone(),
+            provider: record.provider.clone(),
+            wallet_id: record.wallet_id.clone(),
+            pubkey: record.pubkey.clone(),
+            per_call_ceiling: record.policy.per_call_ceiling,
+            daily_cap: record.policy.daily_cap,
+            recipients: match &record.recipients {
+                pay_mcp::ApprovedRecipients::Any => None,
+                pay_mcp::ApprovedRecipients::Only(keys) => {
+                    Some(keys.iter().map(ToString::to_string).collect())
+                }
+            },
+        }
     }
-    fn created_at(&self) -> Instant {
-        self.created_at
+}
+
+impl StoredTenant {
+    fn into_record(self, credentials: Credentials) -> Result<TenantRecord, StoreError> {
+        let recipients = match self.recipients {
+            None => pay_mcp::ApprovedRecipients::Any,
+            Some(keys) => pay_mcp::ApprovedRecipients::Only(
+                keys.iter()
+                    .map(|key| solana_pubkey::Pubkey::from_str(key))
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| StoreError::Corrupt)?,
+            ),
+        };
+        Ok(TenantRecord {
+            subject: self.subject,
+            account_name: self.account_name,
+            provider: self.provider,
+            wallet_id: self.wallet_id,
+            pubkey: self.pubkey,
+            credentials,
+            policy: SpendPolicy {
+                per_call_ceiling: self.per_call_ceiling,
+                daily_cap: self.daily_cap,
+            },
+            recipients,
+        })
     }
+}
+
+/// A one-time ticket letting a browser attach a wallet to a subject that
+/// has none: minted when a guest's tool call needs to pay, redeemed by the
+/// pages app after a sign-in. Keyed by the ticket's hash; the subject's
+/// live ticket is also kept, sealed, so every paying call in its lifetime
+/// hands out the same link.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LinkTicket {
+    subject: String,
+    expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LiveLink {
+    ticket: String,
+    expires_at_ms: u64,
 }
 
 /// What a wallet has already paid out, from a record that outlives this
@@ -196,13 +279,17 @@ impl SpendHistory for FixedHistory {
 
 /// Every bound tenant, by subject, plus the link tickets outstanding.
 pub struct TenantRegistry {
-    tenants: Mutex<HashMap<String, Arc<TenantRecord>>>,
-    links: Mutex<HashMap<String, LinkTicket>>,
-    provisioning: Mutex<HashSet<String>>,
+    kv: Kv,
     /// Ledger keys whose spend before this process started is accounted for.
+    /// The ledger itself is per process; see [`TenantRegistry::seed_spend`].
     seeded: Mutex<HashMap<String, Seed>>,
     ledger: Arc<dyn SpendLedger>,
-    cookie_key: [u8; 32],
+    cookies: CookieKeys,
+    /// Served over HTTPS: cookies are `Secure` and `__Host-` prefixed, so no
+    /// sibling host can set or widen them. Plain-HTTP local runs use bare names.
+    secure_cookies: bool,
+    /// Operator credentials per provider, attached to bindings on load.
+    operators: RwLock<HashMap<String, Credentials>>,
 }
 
 /// How a wallet's spend before this process started is accounted for.
@@ -260,23 +347,74 @@ impl Default for TenantRegistry {
     }
 }
 
+fn tenant_key(subject: &str) -> String {
+    format!("tenant:{subject}")
+}
+
+fn wallet_key(provider: &str, wallet_id: &str) -> String {
+    format!("wallet:{}", sha256_hex(&format!("{provider}:{wallet_id}")))
+}
+
+fn link_key(ticket: &str) -> String {
+    format!("link:{}", sha256_hex(ticket))
+}
+
+fn live_link_key(subject: &str) -> String {
+    format!("link:subject:{subject}")
+}
+
+fn link_claim_key(ticket: &str) -> String {
+    format!("link:claim:{}", sha256_hex(ticket))
+}
+
+// Only Privy sign-ins provision wallets.
+#[cfg(feature = "privy")]
+fn provisioning_key(subject: &str) -> String {
+    format!("provisioning:{subject}")
+}
+
 impl TenantRegistry {
+    /// A process-local registry, for tests.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// A process-local registry over `ledger`, for tests.
     pub fn with_ledger(ledger: Arc<dyn SpendLedger>) -> Self {
-        use rand::RngCore;
-        let mut cookie_key = [0_u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut cookie_key);
+        Self::with_store(Kv::memory(), CookieKeys::random(), ledger, true)
+    }
+
+    pub fn with_store(
+        kv: Kv,
+        cookies: CookieKeys,
+        ledger: Arc<dyn SpendLedger>,
+        secure_cookies: bool,
+    ) -> Self {
         Self {
-            tenants: Mutex::default(),
-            links: Mutex::default(),
-            provisioning: Mutex::default(),
+            kv,
             seeded: Mutex::default(),
             ledger,
-            cookie_key,
+            cookies,
+            secure_cookies,
+            operators: RwLock::default(),
         }
+    }
+
+    /// The credentials every binding with `provider` signs with.
+    pub fn set_operator_credentials(&self, provider: &str, credentials: Credentials) {
+        self.operators
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(provider.to_string(), credentials);
+    }
+
+    fn operator_credentials(&self, provider: &str) -> Credentials {
+        self.operators
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(provider)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Apply a tenant's hosted spending policy to a transaction whose amount
@@ -291,6 +429,11 @@ impl TenantRegistry {
         let fraction = amount_minor % USD_MINOR_UNITS_PER_DOLLAR;
         let amount = format!("${whole}.{fraction:04}");
         let key = tenant.ledger_key();
+        // A wallet this process never counted must not spend: its ledger
+        // would start at zero and hand out a second daily allowance.
+        if !matches!(self.seeded.lock().unwrap().get(&key), Some(Seed::Counted)) {
+            return Err("today's spend for this wallet is not counted yet; try again".to_string());
+        }
         let reserved = PolicyGate::new(&key, tenant.policy, self.ledger.clone())
             .reserve(&AuthIntent::authorize_payment_details(
                 &amount,
@@ -308,6 +451,10 @@ impl TenantRegistry {
 
     /// Record what `tenant`'s wallet already spent today before this process
     /// saw it, once per wallet. The in-process ledger covers the rest.
+    ///
+    /// The ledger is per process: bindings outlive a process, spend counts
+    /// do not. Every path that pays loads its tenant through
+    /// [`TenantRegistry::load_for_payment`], which seeds first.
     pub async fn seed_spend(&self, tenant: &TenantRecord, history: &dyn SpendHistory) -> Seeded {
         let key = tenant.ledger_key();
         if matches!(self.seeded.lock().unwrap().get(&key), Some(Seed::Counted)) {
@@ -337,9 +484,25 @@ impl TenantRegistry {
         }
     }
 
-    fn mac_hex(&self, purpose: &[u8], value: &str) -> String {
-        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&self.cookie_key)
-            .expect("HMAC accepts a key of any size");
+    /// The binding of `subject`, with today's spend counted in this process
+    /// before anything can be paid from it.
+    pub async fn load_for_payment(
+        &self,
+        subject: &str,
+        history: &dyn SpendHistory,
+    ) -> Result<Option<Arc<TenantRecord>>, StoreError> {
+        let Some(record) = self.get(subject).await? else {
+            return Ok(None);
+        };
+        if let Seeded::Held { why } = self.seed_spend(&record, history).await {
+            tracing::warn!(error = %why, wallet = %record.pubkey, "wallet spend history unavailable; no spend until it is read");
+        }
+        Ok(Some(record))
+    }
+
+    fn mac_hex(&self, key: &[u8; 32], purpose: &[u8], value: &str) -> String {
+        let mut mac =
+            Hmac::<sha2::Sha256>::new_from_slice(key).expect("HMAC accepts a key of any size");
         mac.update(purpose);
         mac.update(&[0]);
         mac.update(value.as_bytes());
@@ -351,26 +514,37 @@ impl TenantRegistry {
     }
 
     fn sign_cookie_value(&self, purpose: &[u8], value: &str) -> String {
-        format!("{value}.{}", self.mac_hex(purpose, value))
-    }
-
-    /// Derive the opaque tenant subject from a provider-authenticated
-    /// identity. The server secret makes this safe even when the identity is
-    /// itself a credential, and the in-memory registry resets with the key.
-    pub fn provider_subject(&self, provider_id: &str, identity: &str) -> String {
-        let digest = self.mac_hex(b"provider_identity", &format!("{provider_id}:{identity}"));
-        format!("sub_{}", &digest[..32])
+        format!(
+            "{value}.{}",
+            self.mac_hex(self.cookies.signing(), purpose, value)
+        )
     }
 
     fn verify_cookie_value(&self, purpose: &[u8], signed: &str) -> Option<String> {
         let (value, signature) = signed.rsplit_once('.')?;
         let signature = hex_decode(signature)?;
-        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&self.cookie_key).ok()?;
-        mac.update(purpose);
-        mac.update(&[0]);
-        mac.update(value.as_bytes());
-        mac.verify_slice(&signature).ok()?;
-        Some(value.to_string())
+        self.cookies.verifying().find_map(|key| {
+            let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).ok()?;
+            mac.update(purpose);
+            mac.update(&[0]);
+            mac.update(value.as_bytes());
+            mac.verify_slice(&signature).ok()?;
+            Some(value.to_string())
+        })
+    }
+
+    /// A cookie's name as this deployment sets and reads it.
+    fn cookie_name(&self, base: &str) -> String {
+        cookie::name(base, self.secure_cookies)
+    }
+
+    fn set_cookie(&self, base: &str, value: &str) -> axum::http::HeaderValue {
+        cookie::set(&self.cookie_name(base), value, self.secure_cookies)
+    }
+
+    /// `Set-Cookie` that deletes this browser's subject cookie.
+    pub fn clear_subject_cookie(&self) -> axum::http::HeaderValue {
+        cookie::clear(&self.cookie_name(cookie::SUBJECT_NAME), self.secure_cookies)
     }
 
     /// Read a server-authenticated browser subject. Unsigned and tampered
@@ -380,10 +554,10 @@ impl TenantRegistry {
     }
 
     /// Who this browser signed in as, and in which login session. Whether
-    /// that session is still live is the caller's question to the provider.
+    /// that session is still live is the caller's question to the store.
     pub fn login_from_cookie(&self, headers: &axum::http::HeaderMap) -> Option<BrowserLogin> {
         use base64::Engine;
-        let signed = cookie::value(headers, cookie::SUBJECT_NAME)?;
+        let signed = cookie::value(headers, &self.cookie_name(cookie::SUBJECT_NAME))?;
         let value = self.verify_cookie_value(b"subject", &signed)?;
         let mut parts = value.split('~');
         let (Some(subject), Some(id), Some(issued_at), None) =
@@ -410,69 +584,72 @@ impl TenantRegistry {
 
     /// Remember a browser as `subject`, signed in during `session`: the
     /// cookie can approve again only while that session is live.
-    pub fn subject_cookie(
-        &self,
-        subject: &str,
-        session: &LoginSession,
-        secure: bool,
-    ) -> axum::http::HeaderValue {
+    pub fn subject_cookie(&self, subject: &str, session: &LoginSession) -> axum::http::HeaderValue {
         use base64::Engine;
         let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&session.id);
         let value = format!("{subject}~{id}~{}", session.issued_at);
-        cookie::set(
+        self.set_cookie(
             cookie::SUBJECT_NAME,
             &self.sign_cookie_value(b"subject", &value),
-            secure,
         )
     }
 
     /// Bind link completion to the browser that deliberately opened the
     /// confirmation view. Only the ticket hash is placed in the cookie.
-    pub fn link_cookie(&self, ticket: &str, secure: bool) -> axum::http::HeaderValue {
-        let ticket_hash = crate::protocol::sha256_hex(ticket);
-        cookie::set(
+    pub fn link_cookie(&self, ticket: &str) -> axum::http::HeaderValue {
+        let ticket_hash = sha256_hex(ticket);
+        self.set_cookie(
             cookie::LINK_NAME,
             &self.sign_cookie_value(b"link", &ticket_hash),
-            secure,
         )
     }
 
     pub fn link_cookie_matches(&self, headers: &axum::http::HeaderMap, ticket: &str) -> bool {
-        let Some(signed) = cookie::value(headers, cookie::LINK_NAME) else {
+        let Some(signed) = cookie::value(headers, &self.cookie_name(cookie::LINK_NAME)) else {
             return false;
         };
-        self.verify_cookie_value(b"link", &signed).as_deref()
-            == Some(crate::protocol::sha256_hex(ticket).as_str())
+        self.verify_cookie_value(b"link", &signed).as_deref() == Some(sha256_hex(ticket).as_str())
     }
 
-    /// A fresh ticket for `subject`; `None` while it holds a live one, or
-    /// when the table is full of links being completed. The plaintext goes
-    /// into the tool error, only its hash stays.
-    pub fn mint_link(&self, subject: &str) -> Option<String> {
-        let ticket = crate::protocol::random_token();
-        let now = Instant::now();
-        let mut links = self.links.lock().unwrap();
-        let expired = |t: &LinkTicket| now.saturating_duration_since(t.created_at) > LINK_TTL;
-        if links
-            .values()
-            .any(|ticket| ticket.subject == subject && !expired(ticket))
+    /// The live link ticket for `subject`, minting one when it has none.
+    /// The plaintext goes into the tool error; the ticket is stored by its
+    /// hash, and the subject's copy is sealed.
+    pub async fn live_link(&self, subject: &str) -> Result<String, StoreError> {
+        assert!(!subject.is_empty());
+        let now = self.kv.now();
+        if let Some(live) = self.kv.read::<LiveLink>(&live_link_key(subject)).await?
+            && now < live.expires_at_ms
         {
-            return None;
+            return Ok(live.ticket);
+        }
+        let ticket = crate::protocol::random_token();
+        let expires_at_ms = now.saturating_add(millis(LINK_TTL));
+        let live = LiveLink {
+            ticket: ticket.clone(),
+            expires_at_ms,
+        };
+        // Of two concurrent mints for one subject, one wins and both hand
+        // out the winner's ticket.
+        if !self
+            .kv
+            .write_new(&live_link_key(subject), &live, expires_at_ms)
+            .await?
+        {
+            return self
+                .kv
+                .read::<LiveLink>(&live_link_key(subject))
+                .await?
+                .map(|live| live.ticket)
+                .ok_or_else(|| StoreError::Unavailable("link ticket vanished".to_string()));
         }
         let row = LinkTicket {
             subject: subject.to_string(),
-            created_at: now,
-            claimed: false,
+            expires_at_ms,
         };
-        crate::capacity::admit(
-            &mut links,
-            crate::protocol::sha256_hex(&ticket),
-            row,
-            LINK_LIMITS,
-            expired,
-        )
-        .ok()?;
-        Some(ticket)
+        self.kv
+            .write(&link_key(&ticket), &row, expires_at_ms)
+            .await?;
+        Ok(ticket)
     }
 
     /// Remember that this browser approved guest `subject`, beside the
@@ -482,205 +659,304 @@ impl TenantRegistry {
         &self,
         headers: &axum::http::HeaderMap,
         subject: &str,
-        secure: bool,
     ) -> axum::http::HeaderValue {
         let mut guests = self.guests_from_cookie(headers);
         guests.retain(|guest| guest != subject);
         guests.push(subject.to_string());
         let keep = guests.len().saturating_sub(GUESTS_PER_BROWSER);
-        cookie::set(
+        self.set_cookie(
             cookie::GUEST_NAME,
             &self.sign_cookie_value(b"guest", &guests[keep..].join("~")),
-            secure,
         )
     }
 
     fn guests_from_cookie(&self, headers: &axum::http::HeaderMap) -> Vec<String> {
-        cookie::value(headers, cookie::GUEST_NAME)
+        cookie::value(headers, &self.cookie_name(cookie::GUEST_NAME))
             .and_then(|signed| self.verify_cookie_value(b"guest", &signed))
             .map(|value| value.split('~').map(str::to_string).collect())
             .unwrap_or_default()
     }
 
+    async fn live_ticket(&self, ticket: &str) -> Result<Option<LinkTicket>, StoreError> {
+        if ticket.len() > 256 {
+            return Ok(None);
+        }
+        let row = self.kv.read::<LinkTicket>(&link_key(ticket)).await?;
+        Ok(row.filter(|row| self.kv.now() < row.expires_at_ms))
+    }
+
     /// The subject a live ticket is for, without consuming it, when this
     /// browser is the one that approved that guest.
-    pub fn peek_link(
+    pub async fn peek_link(
         &self,
         ticket: &str,
         headers: &axum::http::HeaderMap,
-    ) -> Result<String, LinkRefused> {
-        let subject = {
-            let links = self.links.lock().unwrap();
-            let t = links
-                .get(&crate::protocol::sha256_hex(ticket))
-                .ok_or(LinkRefused::Unknown)?;
-            if t.claimed || Instant::now().saturating_duration_since(t.created_at) > LINK_TTL {
-                return Err(LinkRefused::Unknown);
-            }
-            t.subject.clone()
-        };
-        self.guests_from_cookie(headers)
-            .contains(&subject)
-            .then_some(subject)
-            .ok_or(LinkRefused::OtherBrowser)
+    ) -> Result<String, LinkError> {
+        let row = self
+            .live_ticket(ticket)
+            .await?
+            .ok_or(LinkError::Refused(LinkRefused::Unknown))?;
+        if self
+            .kv
+            .read::<String>(&link_claim_key(ticket))
+            .await?
+            .is_some()
+        {
+            return Err(LinkError::Refused(LinkRefused::Unknown));
+        }
+        if self.guests_from_cookie(headers).contains(&row.subject) {
+            Ok(row.subject)
+        } else {
+            Err(LinkError::Refused(LinkRefused::OtherBrowser))
+        }
     }
 
     /// Reserve a live ticket before external provisioning, when this
     /// browser approved its guest. Dropping the claim releases it for a
     /// retry; committing consumes it.
-    pub(crate) fn claim_link<'a>(
-        &'a self,
+    pub(crate) async fn claim_link(
+        &self,
         ticket: &str,
         headers: &axum::http::HeaderMap,
-    ) -> Result<LinkClaim<'a>, LinkRefused> {
+    ) -> Result<LinkClaim, LinkError> {
         let guests = self.guests_from_cookie(headers);
-        let key = crate::protocol::sha256_hex(ticket);
-        let mut links = self.links.lock().unwrap();
-        let entry = links.get_mut(&key).ok_or(LinkRefused::Unknown)?;
-        if entry.claimed || Instant::now().saturating_duration_since(entry.created_at) > LINK_TTL {
-            return Err(LinkRefused::Unknown);
+        let row = self
+            .live_ticket(ticket)
+            .await?
+            .ok_or(LinkError::Refused(LinkRefused::Unknown))?;
+        if !guests.contains(&row.subject) {
+            return Err(LinkError::Refused(LinkRefused::OtherBrowser));
         }
-        if !guests.contains(&entry.subject) {
-            return Err(LinkRefused::OtherBrowser);
+        let held_until = self.kv.now().saturating_add(millis(CLAIM_TTL));
+        if !self
+            .kv
+            .write_new(&link_claim_key(ticket), &row.subject, held_until)
+            .await?
+        {
+            return Err(LinkError::Refused(LinkRefused::Unknown));
         }
-        entry.claimed = true;
         Ok(LinkClaim {
-            registry: self,
-            key,
-            subject: entry.subject.clone(),
+            kv: self.kv.clone(),
+            ticket: ticket.to_string(),
+            subject: row.subject,
             committed: false,
         })
     }
 
-    /// Reserve first-time provisioning for one stable provider subject.
-    pub(crate) fn claim_provisioning<'a>(&'a self, subject: &str) -> Option<ProvisioningClaim<'a>> {
-        let mut provisioning = self.provisioning.lock().unwrap();
-        if !provisioning.insert(subject.to_string()) {
-            return None;
+    // Only Privy sign-ins provision wallets.
+    #[cfg(feature = "privy")]
+    /// Reserve first-time provisioning for one stable provider subject,
+    /// across every process sharing the store.
+    pub(crate) async fn claim_provisioning(
+        &self,
+        subject: &str,
+    ) -> Result<Option<ProvisioningClaim>, StoreError> {
+        let held_until = self.kv.now().saturating_add(millis(CLAIM_TTL));
+        let key = provisioning_key(subject);
+        if !self
+            .kv
+            .write_new(&key, &subject.to_string(), held_until)
+            .await?
+        {
+            return Ok(None);
         }
-        Some(ProvisioningClaim {
-            registry: self,
-            subject: subject.to_string(),
-        })
+        Ok(Some(ProvisioningClaim {
+            kv: self.kv.clone(),
+            key,
+        }))
     }
 
-    /// Bind (or rebind) a subject to a wallet.
-    pub fn bind(&self, record: TenantRecord) {
-        self.tenants
-            .lock()
-            .unwrap()
-            .insert(record.subject.clone(), Arc::new(record));
-    }
-
-    /// Bind the provider wallet's owner, in one step unbinding every other
-    /// subject still on that wallet: a former owner, or connections that
-    /// former owner linked. Returns those subjects, whose credentials the
-    /// caller must revoke.
-    pub fn bind_owner(&self, record: TenantRecord) -> Vec<String> {
-        let mut tenants = self.tenants.lock().unwrap();
-        let stale: Vec<String> = tenants
-            .values()
-            .filter(|t| {
-                t.provider == record.provider
-                    && t.wallet_id == record.wallet_id
-                    && t.subject != record.subject
+    /// Bind (or rebind) a subject to a wallet. Refused when the wallet
+    /// already carries [`SUBJECTS_PER_WALLET`] subjects.
+    pub async fn bind(&self, record: TenantRecord) -> Result<(), StoreError> {
+        let expires_at = self.kv.now().saturating_add(millis(BINDING_TTL));
+        let previous = self.get(&record.subject).await?;
+        let admitted = self
+            .kv
+            .backend()
+            .zset_admit(ZsetAdmit {
+                key: &wallet_key(&record.provider, &record.wallet_id),
+                member: &record.subject,
+                score: expires_at,
+                live_after: self.kv.now(),
+                cap: SUBJECTS_PER_WALLET,
+                when_full: WhenFull::Refuse,
+                expires_at,
             })
-            .map(|t| t.subject.clone())
+            .await?;
+        if admitted == Admitted::Full {
+            return Err(StoreError::Full);
+        }
+        self.kv
+            .write(
+                &tenant_key(&record.subject),
+                &StoredTenant::from(&record),
+                expires_at,
+            )
+            .await?;
+        if let Some(previous) = previous
+            && (previous.provider != record.provider || previous.wallet_id != record.wallet_id)
+        {
+            self.kv
+                .backend()
+                .zset_remove(
+                    &wallet_key(&previous.provider, &previous.wallet_id),
+                    &record.subject,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Bind the provider wallet's owner, unbinding every other subject still
+    /// on that wallet: a former owner, or connections that former owner
+    /// linked. Returns those subjects, whose credentials the caller must
+    /// revoke.
+    pub async fn bind_owner(&self, record: TenantRecord) -> Result<Vec<String>, StoreError> {
+        let stale: Vec<String> = self
+            .subjects_on(&record.provider, &record.wallet_id)
+            .await?
+            .into_iter()
+            .filter(|subject| *subject != record.subject)
             .collect();
         for subject in &stale {
-            tenants.remove(subject);
+            self.remove(subject).await?;
         }
-        tenants.insert(record.subject.clone(), Arc::new(record));
-        stale
+        self.bind(record).await?;
+        Ok(stale)
     }
 
-    pub fn get(&self, subject: &str) -> Option<Arc<TenantRecord>> {
-        self.tenants.lock().unwrap().get(subject).cloned()
+    pub async fn get(&self, subject: &str) -> Result<Option<Arc<TenantRecord>>, StoreError> {
+        if subject.is_empty() || subject.len() > 128 {
+            return Ok(None);
+        }
+        let Some(stored) = self.kv.read::<StoredTenant>(&tenant_key(subject)).await? else {
+            return Ok(None);
+        };
+        if stored.subject != subject {
+            tracing::error!(subject, "a stored binding names another subject");
+            return Err(StoreError::Corrupt);
+        }
+        let credentials = self.operator_credentials(&stored.provider);
+        Ok(Some(Arc::new(stored.into_record(credentials)?)))
+    }
+
+    async fn subjects_on(
+        &self,
+        provider: &str,
+        wallet_id: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        self.kv
+            .backend()
+            .zset_live(
+                &wallet_key(provider, wallet_id),
+                self.kv.now(),
+                SUBJECTS_PER_WALLET,
+            )
+            .await
     }
 
     /// Unbind every subject on one provider wallet; returns those subjects.
-    pub fn remove_wallet(&self, provider: &str, wallet_id: &str) -> Vec<String> {
-        let mut tenants = self.tenants.lock().unwrap();
-        let subjects: Vec<String> = tenants
-            .values()
-            .filter(|t| t.provider == provider && t.wallet_id == wallet_id)
-            .map(|t| t.subject.clone())
-            .collect();
-        for subject in &subjects {
-            tenants.remove(subject);
-        }
-        subjects
-    }
-
-    pub fn remove(&self, subject: &str) -> Option<Arc<TenantRecord>> {
-        self.tenants.lock().unwrap().remove(subject)
-    }
-
-    /// Replace a tenant's credentials in place (a returning user's rotated
-    /// key). `None` when the subject is unknown.
-    pub fn update_credentials(
+    pub async fn remove_wallet(
         &self,
-        subject: &str,
-        update: impl FnOnce(&mut Credentials),
-    ) -> Option<Arc<TenantRecord>> {
-        let mut tenants = self.tenants.lock().unwrap();
-        let current = tenants.get(subject)?;
-        let mut record = (**current).clone();
-        update(&mut record.credentials);
-        let record = Arc::new(record);
-        tenants.insert(subject.to_string(), record.clone());
-        Some(record)
+        provider: &str,
+        wallet_id: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let subjects = self.subjects_on(provider, wallet_id).await?;
+        for subject in &subjects {
+            self.remove(subject).await?;
+        }
+        Ok(subjects)
     }
 
-    pub fn len(&self) -> usize {
-        self.tenants.lock().unwrap().len()
+    /// Unbind one subject; returns what it was bound to.
+    pub async fn remove(&self, subject: &str) -> Result<Option<Arc<TenantRecord>>, StoreError> {
+        let Some(record) = self.get(subject).await? else {
+            return Ok(None);
+        };
+        self.kv.backend().delete(&[tenant_key(subject)]).await?;
+        self.kv
+            .backend()
+            .zset_remove(&wallet_key(&record.provider, &record.wallet_id), subject)
+            .await?;
+        Ok(Some(record))
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
+    /// Every subject bound to the wallet `subject` is bound to, itself
+    /// included: the connections one person controls.
+    pub async fn wallet_subjects(&self, subject: &str) -> Result<Vec<String>, StoreError> {
+        let Some(record) = self.get(subject).await? else {
+            return Ok(vec![subject.to_string()]);
+        };
+        let mut subjects = self
+            .subjects_on(&record.provider, &record.wallet_id)
+            .await?;
+        if !subjects.iter().any(|other| other == subject) {
+            subjects.push(subject.to_string());
+        }
+        Ok(subjects)
     }
 }
 
-pub(crate) struct LinkClaim<'a> {
-    registry: &'a TenantRegistry,
-    key: String,
+/// A reserved link ticket; see [`TenantRegistry::claim_link`].
+pub(crate) struct LinkClaim {
+    kv: Kv,
+    ticket: String,
     subject: String,
     committed: bool,
 }
 
-impl LinkClaim<'_> {
+impl LinkClaim {
     pub fn subject(&self) -> &str {
         &self.subject
     }
 
-    pub fn commit(mut self) {
-        self.registry.links.lock().unwrap().remove(&self.key);
+    /// Consume the ticket: it can never be used again.
+    pub async fn commit(mut self) -> Result<(), StoreError> {
         self.committed = true;
+        let keys = [
+            link_key(&self.ticket),
+            live_link_key(&self.subject),
+            link_claim_key(&self.ticket),
+        ];
+        self.kv.backend().delete(&keys).await
     }
 }
 
-impl Drop for LinkClaim<'_> {
+impl Drop for LinkClaim {
     fn drop(&mut self) {
-        if !self.committed
-            && let Some(ticket) = self.registry.links.lock().unwrap().get_mut(&self.key)
-        {
-            ticket.claimed = false;
+        if !self.committed {
+            release_later(self.kv.clone(), link_claim_key(&self.ticket));
         }
     }
 }
 
-pub(crate) struct ProvisioningClaim<'a> {
-    registry: &'a TenantRegistry,
-    subject: String,
+// Only Privy sign-ins provision wallets.
+#[cfg(feature = "privy")]
+/// A reserved first-time provisioning; see
+/// [`TenantRegistry::claim_provisioning`]. Released when dropped.
+pub(crate) struct ProvisioningClaim {
+    kv: Kv,
+    key: String,
 }
 
-impl Drop for ProvisioningClaim<'_> {
+// Only Privy sign-ins provision wallets.
+#[cfg(feature = "privy")]
+impl Drop for ProvisioningClaim {
     fn drop(&mut self) {
-        self.registry
-            .provisioning
-            .lock()
-            .unwrap()
-            .remove(&self.subject);
+        release_later(self.kv.clone(), self.key.clone());
+    }
+}
+
+/// Release a claim from a destructor, which cannot wait on the store. When
+/// no runtime is left to run it, the claim's own expiry releases it.
+fn release_later(kv: Kv, key: String) {
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn(async move {
+            if let Err(error) = kv.backend().delete(&[key]).await {
+                tracing::warn!(%error, "a claim could not be released; it expires on its own");
+            }
+        });
     }
 }
 
@@ -744,7 +1020,18 @@ pub mod cookie {
             .filter(|v| !v.is_empty() && v.len() <= 256)
     }
 
-    /// `Set-Cookie` for `subject`. `Secure` when the site is served over
+    /// The name a cookie carries. Over HTTPS the `__Host-` prefix makes the
+    /// browser refuse it unless it is `Secure`, `Path=/` and has no `Domain`:
+    /// no other host under the same site can set, read or widen it.
+    pub(super) fn name(base: &str, secure: bool) -> String {
+        if secure {
+            format!("__Host-{base}")
+        } else {
+            base.to_string()
+        }
+    }
+
+    /// `Set-Cookie` for `name`. `Secure` when the site is served over
     /// https; a local http server would otherwise never see it back.
     pub(super) fn set(name: &str, value: &str, secure: bool) -> HeaderValue {
         let mut cookie =
@@ -755,9 +1042,9 @@ pub mod cookie {
         HeaderValue::from_str(&cookie).expect("cookie is ascii")
     }
 
-    /// `Set-Cookie` that deletes the subject cookie.
-    pub fn clear(secure: bool) -> HeaderValue {
-        let mut cookie = format!("{SUBJECT_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax");
+    /// `Set-Cookie` that deletes the cookie `name`.
+    pub(super) fn clear(name: &str, secure: bool) -> HeaderValue {
+        let mut cookie = format!("{name}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax");
         if secure {
             cookie.push_str("; Secure");
         }
@@ -778,15 +1065,27 @@ fn hex_decode(value: &str) -> Option<Vec<u8>> {
 /// pay-mcp context for the hosted connector.
 pub struct CloudContext {
     registry: Arc<TenantRegistry>,
+    /// Counts a wallet's spend today before this process lets it pay.
+    history: Arc<dyn SpendHistory>,
     /// The page where a wallet-less subject attaches a wallet; the ticket
     /// goes in `?link=`. `None` leaves the error without a link.
     link_page: Option<String>,
 }
 
+/// What the bearer middleware resolved a request's tenant to, before the
+/// (synchronous) tool call runs: its wallet binding, or for a wallet-less
+/// subject the message that tells the user how to attach one.
+#[derive(Clone)]
+pub enum ResolvedTenant {
+    Bound(Arc<TenantRecord>),
+    NoWallet { message: String },
+}
+
 impl CloudContext {
-    pub fn new(registry: Arc<TenantRegistry>) -> Self {
+    pub fn new(registry: Arc<TenantRegistry>, history: Arc<dyn SpendHistory>) -> Self {
         Self {
             registry,
+            history,
             link_page: None,
         }
     }
@@ -797,27 +1096,32 @@ impl CloudContext {
         self
     }
 
-    /// What a paying call tells a subject with no wallet. Guests get a
-    /// one-time link to attach one; the wording is for the host's user.
-    fn no_wallet_message(&self, subject: &str) -> String {
-        let link = self
-            .link_page
-            .as_deref()
-            .and_then(|page| Some(format!("{page}?link={}", self.registry.mint_link(subject)?)));
-        match link {
-            Some(url) => format!(
-                "This connection has no pay wallet yet, so it cannot pay for this call. \
-                 Set one up in a minute at {url} (sign in with your email, add USDC with a \
-                 card), then ask again. Browsing the catalog works without a wallet."
-            ),
-            None => "This connection has no wallet yet. Finish setting up your pay account at \
-                     connect.pay.sh, then try again."
-                .to_string(),
+    /// Load `tenant`'s binding, with its spend counted, or the message for
+    /// a subject that has none.
+    pub async fn resolve(&self, tenant: &Tenant) -> Result<ResolvedTenant, StoreError> {
+        if let Some(record) = self
+            .registry
+            .load_for_payment(&tenant.id, self.history.as_ref())
+            .await?
+        {
+            return Ok(ResolvedTenant::Bound(record));
         }
+        let message = match &self.link_page {
+            Some(page) if is_guest(&tenant.id) => {
+                let url = format!("{page}?link={}", self.registry.live_link(&tenant.id).await?);
+                format!(
+                    "This connection has no pay wallet yet, so it cannot pay for this call. \
+                     Set one up in a minute at {url} (sign in with your email, add USDC with a \
+                     card), then ask again. Browsing the catalog works without a wallet."
+                )
+            }
+            _ => "This connection has no wallet yet. Finish setting up your pay account at \
+                  connect.pay.sh, then try again."
+                .to_string(),
+        };
+        Ok(ResolvedTenant::NoWallet { message })
     }
-}
 
-impl CloudContext {
     fn approval(&self, record: &TenantRecord) -> PolicyApproval {
         PolicyApproval {
             subject: record.ledger_key(),
@@ -827,25 +1131,28 @@ impl CloudContext {
     }
 }
 
-/// The tenant the bearer middleware attached to this request.
-fn tenant_of(call: &RequestContext<RoleServer>) -> Option<Tenant> {
+/// What the bearer middleware resolved for this request.
+fn resolved_of(call: &RequestContext<RoleServer>) -> Option<ResolvedTenant> {
     call.extensions
         .get::<http::request::Parts>()
-        .and_then(|parts| parts.extensions.get::<Tenant>())
+        .and_then(|parts| parts.extensions.get::<ResolvedTenant>())
         .cloned()
 }
 
 impl PayContext for CloudContext {
     fn scope(&self, call: &RequestContext<RoleServer>) -> Result<CallScope, rmcp::ErrorData> {
-        let tenant = tenant_of(call).ok_or_else(|| {
-            rmcp::ErrorData::invalid_request(
-                "This call carries no authenticated tenant.".to_string(),
-                None,
-            )
-        })?;
-        let record = self.registry.get(&tenant.id).ok_or_else(|| {
-            rmcp::ErrorData::invalid_request(self.no_wallet_message(&tenant.id), None)
-        })?;
+        let record = match resolved_of(call) {
+            Some(ResolvedTenant::Bound(record)) => record,
+            Some(ResolvedTenant::NoWallet { message }) => {
+                return Err(rmcp::ErrorData::invalid_request(message, None));
+            }
+            None => {
+                return Err(rmcp::ErrorData::invalid_request(
+                    "This call carries no authenticated tenant.".to_string(),
+                    None,
+                ));
+            }
+        };
         Ok(CallScope {
             accounts: Arc::new(TenantAccounts::new(&record)),
             // Hosted wallets live on mainnet and there is exactly one.
@@ -870,6 +1177,7 @@ impl PayContext for CloudContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::conformance::manual_clock;
     use pay_core::backend::Gate;
     use pay_core::keystore::AuthIntent;
 
@@ -886,6 +1194,22 @@ mod tests {
             credentials,
             policy: SpendPolicy::dollars(1.0, 5.0),
             recipients: DEFAULT_RECIPIENTS,
+        }
+    }
+
+    /// Count `tenant`'s wallet as having spent nothing yet today, as a
+    /// sign-in or `load_for_payment` does before anything is reserved.
+    async fn counted(registry: &TenantRegistry, tenant: &TenantRecord) {
+        assert_eq!(
+            registry.seed_spend(tenant, &FixedHistory(0)).await,
+            Seeded::Counted
+        );
+    }
+
+    /// Let claims released from destructors (a spawned delete) land.
+    async fn settle() {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
         }
     }
 
@@ -955,6 +1279,66 @@ mod tests {
         assert_eq!(creds["secret_key"], "sk_test_1");
     }
 
+    /// Over HTTPS a cookie is read only under its `__Host-` name, which a
+    /// browser refuses unless this host set it. A validly signed cookie
+    /// under the bare name (what a sibling `*.pay.sh` host could plant with
+    /// `Domain=pay.sh`) is ignored; plain-HTTP local runs keep bare names.
+    #[test]
+    fn https_cookies_are_host_only_and_bare_names_are_ignored() {
+        use axum::http::{HeaderMap, header};
+        let keys = CookieKeys::random();
+        let secure = TenantRegistry::with_store(
+            Kv::memory(),
+            keys.clone(),
+            Arc::new(MemoryLedger::new()),
+            true,
+        );
+        let local =
+            TenantRegistry::with_store(Kv::memory(), keys, Arc::new(MemoryLedger::new()), false);
+        let session = LoginSession {
+            id: "sess_1".to_string(),
+            issued_at: 1_700_000_000,
+        };
+        let pair = |value: axum::http::HeaderValue| {
+            value
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        let host_only = pair(secure.subject_cookie("sub_abc", &session));
+        let bare = pair(local.subject_cookie("sub_abc", &session));
+        assert!(host_only.starts_with("__Host-pay_subject="));
+        assert!(bare.starts_with("pay_subject="));
+        let headers = |cookie: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::COOKIE, cookie.parse().unwrap());
+            headers
+        };
+        assert_eq!(
+            secure.subject_from_cookie(&headers(&host_only)).as_deref(),
+            Some("sub_abc")
+        );
+        assert_eq!(
+            secure.subject_from_cookie(&headers(&bare)),
+            None,
+            "the same signature under a plantable name is not accepted"
+        );
+        assert_eq!(
+            local.subject_from_cookie(&headers(&bare)).as_deref(),
+            Some("sub_abc")
+        );
+        assert!(
+            !local
+                .subject_cookie("sub_abc", &session)
+                .to_str()
+                .unwrap()
+                .contains("Secure")
+        );
+    }
+
     #[test]
     fn subject_cookie_round_trips() {
         use axum::http::{HeaderMap, header};
@@ -963,20 +1347,16 @@ mod tests {
             id: "sess_1".to_string(),
             issued_at: 1_700_000_000,
         };
-        let value = registry.subject_cookie("sub_abc", &session, true);
+        let value = registry.subject_cookie("sub_abc", &session);
         let text = value.to_str().unwrap();
-        assert!(text.starts_with("pay_subject=sub_abc~"), "{text}");
+        assert!(text.starts_with("__Host-pay_subject=sub_abc~"), "{text}");
         assert!(text.ends_with("; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax; Secure"));
-        assert!(
-            !registry
-                .subject_cookie("s", &session, false)
-                .to_str()
-                .unwrap()
-                .contains("Secure")
-        );
         assert_eq!(
-            cookie::clear(true).to_str().unwrap(),
-            "pay_subject=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure"
+            TenantRegistry::new()
+                .clear_subject_cookie()
+                .to_str()
+                .unwrap(),
+            "__Host-pay_subject=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure"
         );
 
         let mut headers = HeaderMap::new();
@@ -1004,7 +1384,7 @@ mod tests {
         sessionless.insert(
             header::COOKIE,
             format!(
-                "pay_subject={}",
+                "__Host-pay_subject={}",
                 registry.sign_cookie_value(b"subject", "sub_abc")
             )
             .parse()
@@ -1038,25 +1418,46 @@ mod tests {
         assert!(!a.contains("pro_123"));
     }
 
-    #[test]
-    fn credentials_can_be_refreshed_in_place() {
-        let registry = TenantRegistry::new();
-        registry.bind(record("sub_1"));
-        let updated = registry
-            .update_credentials("sub_1", |c| {
-                c.insert("secret_key".to_string(), "sk_rotated".to_string());
-            })
-            .unwrap();
-        assert_eq!(updated.credentials["secret_key"], "sk_rotated");
-        assert_eq!(
-            updated.credentials["wallet_secret"], "ws",
-            "untouched fields stay"
+    #[tokio::test]
+    async fn a_stored_binding_never_holds_credentials_and_takes_the_operators() {
+        let kv = Kv::memory();
+        let registry = TenantRegistry::with_store(
+            kv.clone(),
+            CookieKeys::random(),
+            Arc::new(MemoryLedger::new()),
+            true,
         );
-        assert_eq!(
-            registry.get("sub_1").unwrap().credentials["secret_key"],
-            "sk_rotated"
+        registry.bind(record("sub_1")).await.unwrap();
+        let stored = kv
+            .read::<serde_json::Value>(&tenant_key("sub_1"))
+            .await
+            .unwrap()
+            .expect("the binding is stored");
+        let stored = stored.to_string();
+        assert!(stored.contains("acc_1"), "{stored}");
+        for secret in ["sk_test_1", "ws", "secret_key"] {
+            assert!(
+                !stored.contains(secret),
+                "a credential reached the store: {stored}"
+            );
+        }
+        assert!(
+            registry
+                .get("sub_1")
+                .await
+                .unwrap()
+                .unwrap()
+                .credentials
+                .is_empty(),
+            "no operator is configured for this provider"
         );
-        assert!(registry.update_credentials("sub_x", |_| {}).is_none());
+        let mut operator = Credentials::new();
+        operator.insert("secret_key".to_string(), "sk_operator".to_string());
+        registry.set_operator_credentials("test-provider", operator);
+        assert_eq!(
+            registry.get("sub_1").await.unwrap().unwrap().credentials["secret_key"],
+            "sk_operator"
+        );
     }
 
     /// The headers of a browser holding `registry`'s guest cookie for
@@ -1064,60 +1465,80 @@ mod tests {
     fn browser_of(registry: &TenantRegistry, subjects: &[&str]) -> axum::http::HeaderMap {
         let mut headers = axum::http::HeaderMap::new();
         for subject in subjects {
-            let set = registry.guest_cookie(&headers, subject, true);
+            let set = registry.guest_cookie(&headers, subject);
             let pair = set.to_str().unwrap().split(';').next().unwrap().to_string();
             headers.insert(axum::http::header::COOKIE, pair.parse().unwrap());
         }
         headers
     }
 
-    #[test]
-    fn link_tickets_are_single_use_and_name_their_subject() {
+    fn refused(result: Result<String, LinkError>) -> Option<LinkRefused> {
+        match result {
+            Err(LinkError::Refused(why)) => Some(why),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn link_tickets_are_single_use_and_name_their_subject() {
         let registry = TenantRegistry::new();
         let browser = browser_of(&registry, &["guest_1"]);
-        let ticket = registry.mint_link("guest_1").unwrap();
+        let ticket = registry.live_link("guest_1").await.unwrap();
         assert!(ticket.len() >= 32);
         assert_eq!(
-            registry.peek_link(&ticket, &browser).as_deref(),
-            Ok("guest_1")
+            registry.peek_link(&ticket, &browser).await.unwrap(),
+            "guest_1"
         );
-        let claim = registry.claim_link(&ticket, &browser).unwrap();
+        let claim = registry.claim_link(&ticket, &browser).await.unwrap();
         assert_eq!(claim.subject(), "guest_1");
         assert_eq!(
-            registry.peek_link(&ticket, &browser),
-            Err(LinkRefused::Unknown),
+            refused(registry.peek_link(&ticket, &browser).await),
+            Some(LinkRefused::Unknown),
             "claimed"
         );
-        drop(claim);
         assert!(
-            registry.peek_link(&ticket, &browser).is_ok(),
+            registry.claim_link(&ticket, &browser).await.is_err(),
+            "one claim at a time"
+        );
+        drop(claim);
+        settle().await;
+        assert!(
+            registry.peek_link(&ticket, &browser).await.is_ok(),
             "released for retry"
         );
-        registry.claim_link(&ticket, &browser).unwrap().commit();
+        registry
+            .claim_link(&ticket, &browser)
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
         assert_eq!(
-            registry.peek_link(&ticket, &browser),
-            Err(LinkRefused::Unknown),
+            refused(registry.peek_link(&ticket, &browser).await),
+            Some(LinkRefused::Unknown),
             "consumed"
         );
-        assert!(registry.claim_link("nope", &browser).is_err());
+        assert!(registry.claim_link("nope", &browser).await.is_err());
         assert!(is_guest("guest_abc") && !is_guest("sub_abc"));
+        let next = registry.live_link("guest_1").await.unwrap();
+        assert_ne!(next, ticket, "a consumed ticket is never handed out again");
     }
 
     /// connect/07: a ticket is good only in the browser that approved its
     /// guest, so whoever forwards it cannot have someone else link a wallet.
-    #[test]
-    fn a_link_ticket_works_only_in_the_guests_own_browser() {
+    #[tokio::test]
+    async fn a_link_ticket_works_only_in_the_guests_own_browser() {
         let registry = TenantRegistry::new();
-        let ticket = registry.mint_link("guest_attacker").unwrap();
+        let ticket = registry.live_link("guest_attacker").await.unwrap();
         let victim = browser_of(&registry, &["guest_victim"]);
         for headers in [axum::http::HeaderMap::new(), victim] {
             assert_eq!(
-                registry.peek_link(&ticket, &headers),
-                Err(LinkRefused::OtherBrowser)
+                refused(registry.peek_link(&ticket, &headers).await),
+                Some(LinkRefused::OtherBrowser)
             );
             assert!(matches!(
-                registry.claim_link(&ticket, &headers),
-                Err(LinkRefused::OtherBrowser)
+                registry.claim_link(&ticket, &headers).await,
+                Err(LinkError::Refused(LinkRefused::OtherBrowser))
             ));
         }
         // A forged cookie naming the guest proves nothing.
@@ -1127,8 +1548,8 @@ mod tests {
             "pay_guest=guest_attacker.00".parse().unwrap(),
         );
         assert_eq!(
-            registry.peek_link(&ticket, &forged),
-            Err(LinkRefused::OtherBrowser)
+            refused(registry.peek_link(&ticket, &forged).await),
+            Some(LinkRefused::OtherBrowser)
         );
 
         // Control: the approving browser links, among its last few guests.
@@ -1136,7 +1557,7 @@ mod tests {
             &registry,
             &["guest_attacker", "guest_2", "guest_3", "guest_4"],
         );
-        assert!(registry.claim_link(&ticket, &own).is_ok());
+        assert!(registry.claim_link(&ticket, &own).await.is_ok());
         let one_too_many = browser_of(
             &registry,
             &["guest_attacker", "guest_2", "guest_3", "guest_4", "guest_5"],
@@ -1147,70 +1568,201 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_guest_can_hold_only_one_link_ticket() {
+    #[tokio::test]
+    async fn a_guest_gets_the_same_link_while_it_is_live() {
         let registry = TenantRegistry::new();
-        assert!(registry.mint_link("guest_1").is_some());
-        assert!(registry.mint_link("guest_1").is_none());
-        assert!(registry.mint_link("guest_2").is_some());
+        let first = registry.live_link("guest_1").await.unwrap();
+        assert_eq!(registry.live_link("guest_1").await.unwrap(), first);
+        assert_ne!(registry.live_link("guest_2").await.unwrap(), first);
     }
 
-    /// connect/06: a burst of guest tickets displaces itself instead of
-    /// leaving later guests with no link, and never a link being completed.
-    #[test]
-    fn a_burst_of_link_tickets_cannot_lock_out_other_guests() {
+    #[tokio::test]
+    async fn a_link_ticket_expires_with_its_lifetime() {
+        let (clock, now) = manual_clock();
+        let registry = TenantRegistry::with_store(
+            Kv::memory_with_clock(clock),
+            CookieKeys::random(),
+            Arc::new(MemoryLedger::new()),
+            true,
+        );
+        let browser = browser_of(&registry, &["guest_1"]);
+        let ticket = registry.live_link("guest_1").await.unwrap();
+        now.fetch_add(millis(LINK_TTL) - 1, std::sync::atomic::Ordering::SeqCst);
+        assert!(registry.peek_link(&ticket, &browser).await.is_ok());
+        now.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            refused(registry.peek_link(&ticket, &browser).await),
+            Some(LinkRefused::Unknown)
+        );
+        assert_ne!(registry.live_link("guest_1").await.unwrap(), ticket);
+    }
+
+    /// connect/06: one guest's tickets never cost another guest theirs,
+    /// nor a link being completed.
+    #[tokio::test]
+    async fn a_burst_of_link_tickets_cannot_lock_out_other_guests() {
+        // Far more than any one browser could approve; links are per subject.
+        const BURST_GUESTS: usize = 256;
         let registry = TenantRegistry::new();
         let browser = browser_of(&registry, &["guest_linking", "guest_first", "guest_late"]);
-        let claimed = registry.mint_link("guest_linking").unwrap();
-        let claim = registry.claim_link(&claimed, &browser).unwrap();
-        let first = registry.mint_link("guest_first").unwrap();
-        for i in 0..LINK_LIMITS.rows {
-            registry.mint_link(&format!("guest_burst_{i}")).unwrap();
+        let claimed = registry.live_link("guest_linking").await.unwrap();
+        let claim = registry.claim_link(&claimed, &browser).await.unwrap();
+        let first = registry.live_link("guest_first").await.unwrap();
+        for i in 0..BURST_GUESTS {
+            registry
+                .live_link(&format!("guest_burst_{i}"))
+                .await
+                .unwrap();
         }
-        let late = registry.mint_link("guest_late").expect("room is made");
+        let late = registry.live_link("guest_late").await.unwrap();
         assert_eq!(
-            registry.peek_link(&late, &browser).as_deref(),
-            Ok("guest_late")
+            registry.peek_link(&late, &browser).await.unwrap(),
+            "guest_late"
         );
         assert_eq!(
-            registry.peek_link(&first, &browser),
-            Err(LinkRefused::Unknown),
-            "the oldest went"
+            registry.peek_link(&first, &browser).await.unwrap(),
+            "guest_first"
         );
-        claim.commit();
-        assert_eq!(registry.links.lock().unwrap().len(), LINK_LIMITS.rows - 1);
+        claim.commit().await.unwrap();
     }
 
-    #[test]
-    fn first_time_provisioning_is_exclusive_per_subject() {
+    #[tokio::test]
+    async fn first_time_provisioning_is_exclusive_per_subject() {
         let registry = TenantRegistry::new();
-        let first = registry.claim_provisioning("sub_1").unwrap();
-        assert!(registry.claim_provisioning("sub_1").is_none());
-        assert!(registry.claim_provisioning("sub_2").is_some());
+        let first = registry.claim_provisioning("sub_1").await.unwrap().unwrap();
+        assert!(
+            registry
+                .claim_provisioning("sub_1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            registry
+                .claim_provisioning("sub_2")
+                .await
+                .unwrap()
+                .is_some()
+        );
         drop(first);
-        assert!(registry.claim_provisioning("sub_1").is_some());
+        settle().await;
+        assert!(
+            registry
+                .claim_provisioning("sub_1")
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
-    #[test]
-    fn registry_binds_and_rebinds_by_subject() {
+    #[tokio::test]
+    async fn registry_binds_and_rebinds_by_subject() {
         let registry = TenantRegistry::new();
-        assert!(registry.is_empty());
-        registry.bind(record("sub_1"));
+        assert!(registry.get("sub_1").await.unwrap().is_none());
+        registry.bind(record("sub_1")).await.unwrap();
         let mut again = record("sub_1");
         again.wallet_id = "acc_2".to_string();
-        registry.bind(again);
-        assert_eq!(registry.len(), 1);
-        assert_eq!(registry.get("sub_1").unwrap().wallet_id, "acc_2");
-        assert!(registry.get("sub_2").is_none());
-        assert!(registry.remove("sub_1").is_some());
-        assert!(registry.is_empty());
+        registry.bind(again).await.unwrap();
+        assert_eq!(
+            registry.get("sub_1").await.unwrap().unwrap().wallet_id,
+            "acc_2"
+        );
+        assert!(registry.get("sub_2").await.unwrap().is_none());
+        assert!(
+            registry
+                .subjects_on("test-provider", "acc_1")
+                .await
+                .unwrap()
+                .is_empty(),
+            "a rebind leaves the former wallet's index"
+        );
+        assert!(registry.remove("sub_1").await.unwrap().is_some());
+        assert!(registry.get("sub_1").await.unwrap().is_none());
+        assert!(
+            registry
+                .subjects_on("test-provider", "acc_2")
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
-    #[test]
-    fn failed_signing_releases_reserved_allowance() {
+    #[tokio::test]
+    async fn binding_an_owner_unbinds_everyone_else_on_the_wallet() {
+        let registry = TenantRegistry::new();
+        let mut guest = record("sub_former");
+        registry.bind(guest.clone()).await.unwrap();
+        guest.subject = "guest_linked".to_string();
+        registry.bind(guest).await.unwrap();
+        let mut subjects = registry.wallet_subjects("sub_former").await.unwrap();
+        subjects.sort();
+        assert_eq!(subjects, ["guest_linked", "sub_former"]);
+        let mut stale = registry.bind_owner(record("sub_owner")).await.unwrap();
+        stale.sort();
+        assert_eq!(stale, ["guest_linked", "sub_former"]);
+        assert!(registry.get("sub_former").await.unwrap().is_none());
+        assert!(registry.get("guest_linked").await.unwrap().is_none());
+        assert_eq!(
+            registry.wallet_subjects("sub_owner").await.unwrap(),
+            ["sub_owner"]
+        );
+        assert_eq!(
+            registry
+                .remove_wallet("test-provider", "acc_1")
+                .await
+                .unwrap(),
+            ["sub_owner"]
+        );
+        assert!(registry.get("sub_owner").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_wallet_refuses_subjects_past_its_cap_rather_than_forget_one() {
+        let registry = TenantRegistry::new();
+        for i in 0..SUBJECTS_PER_WALLET {
+            registry.bind(record(&format!("guest_{i}"))).await.unwrap();
+        }
+        assert_eq!(
+            registry.bind(record("guest_over")).await,
+            Err(StoreError::Full)
+        );
+        assert!(registry.get("guest_over").await.unwrap().is_none());
+        assert_eq!(
+            registry
+                .subjects_on("test-provider", "acc_1")
+                .await
+                .unwrap()
+                .len(),
+            SUBJECTS_PER_WALLET
+        );
+    }
+
+    #[tokio::test]
+    async fn an_uncounted_wallet_cannot_reserve() {
+        let registry = TenantRegistry::new();
+        let tenant = record("sub_1");
+        assert!(
+            registry.reserve_cli_transaction(&tenant, 1).is_err(),
+            "a wallet this process never counted could spend a second allowance"
+        );
+        registry.bind(tenant.clone()).await.unwrap();
+        let loaded = registry
+            .load_for_payment("sub_1", &FixedHistory(0))
+            .await
+            .unwrap()
+            .unwrap();
+        registry
+            .reserve_cli_transaction(&loaded, 1)
+            .unwrap()
+            .commit();
+    }
+
+    #[tokio::test]
+    async fn failed_signing_releases_reserved_allowance() {
         let ledger = Arc::new(MemoryLedger::new());
         let registry = TenantRegistry::with_ledger(ledger.clone());
         let tenant = record("sub_1");
+        counted(&registry, &tenant).await;
 
         {
             let _failed = registry.reserve_cli_transaction(&tenant, 10_000).unwrap();
@@ -1225,8 +1777,8 @@ mod tests {
         assert_eq!(ledger.spent_today(&tenant.ledger_key()), 10_000);
     }
 
-    #[test]
-    fn a_prior_day_failed_reservation_does_not_erase_new_day_spend() {
+    #[tokio::test]
+    async fn a_prior_day_failed_reservation_does_not_erase_new_day_spend() {
         use std::sync::atomic::{AtomicU64, Ordering};
         let day = Arc::new(AtomicU64::new(100));
         let clock_day = day.clone();
@@ -1239,6 +1791,7 @@ mod tests {
             per_call_ceiling: Some(100_000),
             daily_cap: Some(100_000),
         };
+        counted(&registry, &tenant).await;
 
         let failed = registry.reserve_cli_transaction(&tenant, 60_000).unwrap();
         day.store(101, Ordering::SeqCst);
@@ -1263,6 +1816,7 @@ mod tests {
         // Before the restart: the full $5 daily cap is spent.
         let before = TenantRegistry::new();
         let tenant = record("sub_1");
+        counted(&before, &tenant).await;
         for _ in 0..5 {
             before
                 .reserve_cli_transaction(&tenant, 10_000)
@@ -1379,10 +1933,11 @@ mod tests {
             .commit();
     }
 
-    #[test]
-    fn linked_subjects_share_one_wallet_allowance() {
+    #[tokio::test]
+    async fn linked_subjects_share_one_wallet_allowance() {
         let registry = TenantRegistry::new();
         let stable = record("sub_owner");
+        counted(&registry, &stable).await;
         // What `link_complete` binds: the stable record under a guest subject.
         let mut guest_one = stable.clone();
         guest_one.subject = "guest_one".to_string();
@@ -1403,18 +1958,20 @@ mod tests {
         // A different wallet has its own allowance.
         let mut other = record("guest_three");
         other.wallet_id = "acc_2".to_string();
+        counted(&registry, &other).await;
         registry
             .reserve_cli_transaction(&other, 10_000)
             .unwrap()
             .commit();
     }
 
-    #[test]
-    fn hosted_mcp_approval_shares_the_cli_wallet_allowance() {
+    #[tokio::test]
+    async fn hosted_mcp_approval_shares_the_cli_wallet_allowance() {
         let ledger = Arc::new(MemoryLedger::new());
         let registry = Arc::new(TenantRegistry::with_ledger(ledger.clone()));
-        let context = CloudContext::new(registry.clone());
+        let context = CloudContext::new(registry.clone(), Arc::new(FixedHistory(0)));
         let stable = record("sub_owner");
+        counted(&registry, &stable).await;
         let mut guest = stable.clone();
         guest.subject = "guest_one".to_string();
         let approval = context.approval(&guest);
@@ -1447,7 +2004,10 @@ mod tests {
     #[tokio::test]
     async fn tools_act_for_the_bound_tenant() {
         let registry = Arc::new(TenantRegistry::new());
-        registry.bind(record(&crate::mcp::token_fingerprint("tok-alpha")));
+        registry
+            .bind(record(&crate::mcp::token_fingerprint("tok-alpha")))
+            .await
+            .unwrap();
         let app = app_with_tenants(registry);
         let sid = session(&app, "tok-alpha").await;
 
@@ -1477,9 +2037,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_wallet_less_guest_is_handed_one_live_link() {
+        let registry = Arc::new(TenantRegistry::new());
+        let context = CloudContext::new(registry.clone(), Arc::new(FixedHistory(0)))
+            .with_link_page("https://pay.test/connect/");
+        let guest = Tenant {
+            id: "guest_1".to_string(),
+        };
+        let message = |resolved| match resolved {
+            ResolvedTenant::NoWallet { message } => message,
+            ResolvedTenant::Bound(_) => panic!("a guest has no wallet"),
+        };
+        let first = message(context.resolve(&guest).await.unwrap());
+        let ticket = registry.live_link("guest_1").await.unwrap();
+        assert!(
+            first.contains(&format!("https://pay.test/connect?link={ticket}")),
+            "{first}"
+        );
+        assert_eq!(message(context.resolve(&guest).await.unwrap()), first);
+        // Only guests get a link: a link attaches a wallet to a guest.
+        let signed_in = message(
+            context
+                .resolve(&Tenant {
+                    id: "sub_1".to_string(),
+                })
+                .await
+                .unwrap(),
+        );
+        assert!(!signed_in.contains("?link="), "{signed_in}");
+    }
+
+    #[tokio::test]
     async fn hosted_calls_cannot_read_the_servers_files() {
         let registry = Arc::new(TenantRegistry::new());
-        registry.bind(record(&crate::mcp::token_fingerprint("tok-alpha")));
+        registry
+            .bind(record(&crate::mcp::token_fingerprint("tok-alpha")))
+            .await
+            .unwrap();
         let app = app_with_tenants(registry);
         let sid = session(&app, "tok-alpha").await;
         let (_, _, body) = mcp_post(&app, Some("tok-alpha"), Some(&sid), CURL_FILE).await;
@@ -1492,7 +2086,10 @@ mod tests {
     #[tokio::test]
     async fn hosted_curl_rejects_non_public_destinations() {
         let registry = Arc::new(TenantRegistry::new());
-        registry.bind(record(&crate::mcp::token_fingerprint("tok-alpha")));
+        registry
+            .bind(record(&crate::mcp::token_fingerprint("tok-alpha")))
+            .await
+            .unwrap();
         let app = app_with_tenants(registry);
         let sid = session(&app, "tok-alpha").await;
         let (_, _, body) = mcp_post(&app, Some("tok-alpha"), Some(&sid), CURL_PRIVATE).await;

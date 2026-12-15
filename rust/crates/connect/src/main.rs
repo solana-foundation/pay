@@ -41,6 +41,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .public_url
         .clone()
         .unwrap_or_else(|| format!("http://{}:{}", args.bind, args.port));
+    #[cfg(feature = "mcp")]
+    let state = {
+        let store = pay_connect::store::from_env().await?;
+        let state = AppState::with_store(public_url.clone(), store.kv, store.cookies);
+        if store.durable {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            state.grants().mark_durable_since(now_secs).await?;
+            info!("state store connected");
+        }
+        state
+    };
+    #[cfg(not(feature = "mcp"))]
     let state = AppState::new(public_url.clone());
     let state = match std::env::var("PAY_CONNECT_PAGES_URL")
         .ok()

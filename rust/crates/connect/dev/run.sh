@@ -113,6 +113,9 @@ else
 fi
 
 export PAY_CONNECT_MCP=1
+# Local state by default; point this at a redis:// URL (with PAY_CONNECT_SECRET)
+# to keep connections across restarts, as production does.
+export PAY_CONNECT_STORE_URL="${PAY_CONNECT_STORE_URL:-memory://}"
 export RUST_LOG="${RUST_LOG:-info,pay_connect=debug}"
 if [ "$ANONYMOUS" = 1 ] && [ -z "$STATIC_TOKEN" ]; then
   STATIC_TOKEN="pay_dev_$(openssl rand -hex 16)"

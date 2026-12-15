@@ -6,8 +6,8 @@ The hosted half of pay. One axum server, a separately deployed frontend, and fou
   pattern. The CLI follows a redirect to the shared `/connect` page, the user
   signs in with Privy, and the CLI redeems a one-time code with PKCE for a
   tenant-scoped pay-connect token.
-- **Funding**: the pages app's `/onramp` page buys USDC with a card through Coinflow for
-  any address, used by the TUI and the web flow alike.
+- **Funding**: the pages app's `/connect` page buys credits with a card through
+  Coinflow (configured in `pay-web-ui`), used by the TUI and the web flow alike.
 - **The MCP connector**: `/mcp` serves the pay tools over streamable HTTP
   to hosts like Grok, Claude and Cursor, behind an OAuth 2.1 authorization
   server this crate implements (`/.well-known/*`, `/oauth/*`).
@@ -17,7 +17,12 @@ The hosted half of pay. One axum server, a separately deployed frontend, and fou
   tenant's wallet. Privy operator credentials stay in pay-connect and are
   never returned to the browser or CLI.
 
-Everything below runs locally. State is in memory and lost on restart.
+**State.** `PAY_CONNECT_STORE_URL` is required: a `rediss://` URL in
+production (with `PAY_CONNECT_STORE_CA_PEM` for Memorystore, and
+`PAY_CONNECT_SECRET`, 32+ bytes, which seals every stored record and signs
+cookies), or `memory://` locally, where state is lost on restart. The design,
+including revocation and the connections API, is in
+[ADR 0003](../../../docs/adr/0003-connect-durable-state-and-revocation.md).
 
 The hosted `/mcp` connector does not expose or dispatch `sell_inference`.
 That tool remains available through local `pay mcp`; the `pay sell` CLI

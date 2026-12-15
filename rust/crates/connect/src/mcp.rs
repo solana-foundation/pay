@@ -194,15 +194,22 @@ pub struct Auth {
     pub cfg: Arc<Config>,
     pub oauth: Option<Arc<crate::oauth::Store>>,
     pub pages_url: Option<String>,
+    /// Loads each authenticated tenant's wallet before its tools run.
+    pub resolver: Option<Arc<crate::tenants::CloudContext>>,
 }
 
 impl Auth {
     /// The tenant a bearer stands for: an OAuth access token, else a static token.
-    pub fn authenticate(&self, bearer: &str) -> Option<Tenant> {
-        self.oauth
-            .as_ref()
-            .and_then(|store| store.authenticate(bearer))
-            .or_else(|| self.cfg.authenticate_static(bearer))
+    pub async fn authenticate(
+        &self,
+        bearer: &str,
+    ) -> Result<Option<Tenant>, crate::store::StoreError> {
+        if let Some(store) = &self.oauth
+            && let Some(tenant) = store.authenticate(bearer).await?
+        {
+            return Ok(Some(tenant));
+        }
+        Ok(self.cfg.authenticate_static(bearer))
     }
 }
 
@@ -256,7 +263,14 @@ async fn require_bearer(
         .and_then(|v| v.to_str().ok())
         .map(str::trim);
     let token = raw.map(|v| v.strip_prefix("Bearer ").unwrap_or(v).trim());
-    let tenant = token.and_then(|t| auth.authenticate(t)).or_else(|| {
+    let authenticated = match token {
+        Some(token) => match auth.authenticate(token).await {
+            Ok(tenant) => tenant,
+            Err(error) => return store_unavailable(error),
+        },
+        None => None,
+    };
+    let tenant = authenticated.or_else(|| {
         let anonymous = auth.cfg.anonymous_tenant().cloned();
         if anonymous.is_some() {
             // Names only: whether a header-less host carries anything a
@@ -281,6 +295,14 @@ async fn require_bearer(
             }
             let closing = req.method() == axum::http::Method::DELETE;
             let tenant_id = tenant.id.clone();
+            if let Some(resolver) = &auth.resolver {
+                match resolver.resolve(&tenant).await {
+                    Ok(resolved) => {
+                        req.extensions_mut().insert(resolved);
+                    }
+                    Err(error) => return store_unavailable(error),
+                }
+            }
             req.extensions_mut().insert(tenant);
             let response = next.run(req).await;
             match session {
@@ -349,6 +371,17 @@ async fn require_bearer(
             unauthorized(&auth.cfg)
         }
     }
+}
+
+/// The state store is down: refuse with a retryable status rather than
+/// treat the bearer as unknown, which would send the host to sign in again.
+fn store_unavailable(error: crate::store::StoreError) -> Response {
+    tracing::error!(%error, "mcp request refused: state store unavailable");
+    let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    response
 }
 
 fn browser_navigation(headers: &axum::http::HeaderMap) -> bool {
@@ -552,6 +585,10 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn app_with_tenants(tenants: Arc<crate::tenants::TenantRegistry>) -> Router {
+        let context = Arc::new(crate::tenants::CloudContext::new(
+            tenants,
+            Arc::new(crate::tenants::FixedHistory(0)),
+        ));
         router(
             Auth {
                 cfg: Arc::new(Config::new(
@@ -560,8 +597,9 @@ pub(crate) mod tests {
                 )),
                 oauth: None,
                 pages_url: Some("https://pay.test".to_string()),
+                resolver: Some(context.clone()),
             },
-            Arc::new(crate::tenants::CloudContext::new(tenants)),
+            context,
         )
     }
 
@@ -676,8 +714,12 @@ pub(crate) mod tests {
                 cfg: Arc::new(cfg),
                 oauth: None,
                 pages_url: None,
+                resolver: None,
             },
-            Arc::new(crate::tenants::CloudContext::new(Arc::default())),
+            Arc::new(crate::tenants::CloudContext::new(
+                Arc::default(),
+                Arc::new(crate::tenants::FixedHistory(0)),
+            )),
         );
         let (status, headers, _) = mcp_post(&app, None, None, INIT).await;
         assert_eq!(status, StatusCode::OK);

@@ -38,6 +38,8 @@ pay-mcp = { workspace = true, optional = true }
 pay-types = { workspace = true, optional = true }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "pem", "std"], optional = true }
 rand = { workspace = true }
+redis = { version = "0.32", features = ["aio", "tokio-comp", "tokio-rustls-comp", "connection-manager"] }
+ring = "0.17"
 rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"], optional = true }
 reqwest = { workspace = true, features = ["json"], optional = true }
 serde = { workspace = true }

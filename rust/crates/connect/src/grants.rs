@@ -1,0 +1,593 @@
+//! Grants and their revocation, shared by MCP host connections (OAuth),
+//! CLI links and browser sign-ins.
+//!
+//! A *grant* is one connection a user approved: an MCP host's OAuth grant
+//! family (every access and refresh token rotated from one authorization
+//! code) or one CLI token. Each credential carries what it was issued under:
+//!
+//! - its subject's **epoch**: [`Grants::revoke_subject`] replaces it, which
+//!   ends every grant of the subject at once;
+//! - its **family**: [`Grants::revoke_family`] tombstones one connection;
+//! - the upstream login **session** it was approved in, if any:
+//!   [`Grants::revoke_session`] tombstones it on sign-out.
+//!
+//! [`Grants::is_live`] checks all three on every use, so a revocation takes
+//! effect on the next request whatever else is in flight: a token minted
+//! concurrently with a revocation is minted dead. Nothing here relies on
+//! finding and deleting every credential.
+//!
+//! Each subject's grants are indexed in a capped sorted set per kind, which
+//! is what the connections page lists.
+
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::protocol::{random_token, sha256_hex};
+use crate::store::{Admitted, Kv, StoreError, WhenFull, ZsetAdmit, millis};
+use crate::tenants::LoginSession;
+
+/// Tombstones outlive the longest credential they can refuse: a CLI token
+/// lives 90 days, an OAuth refresh token 30.
+pub const TOMBSTONE_TTL: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+/// Epochs, adoptions and sign-out floors live as long as a browser cookie
+/// can (a year), so a subject's revocation outlives everything it covers.
+const SUBJECT_STATE_TTL: Duration = Duration::from_secs(400 * 24 * 60 * 60);
+/// Most grants listed for one subject and kind; every kind's cap is lower.
+pub const MAX_LISTED_PER_KIND: usize = 64;
+/// The epoch of a subject that was never revoked.
+const FIRST_EPOCH: &str = "0";
+const TOMBSTONE: &str = "revoked";
+/// Before this second (stored once, at the first start against a durable
+/// store), sign-outs were only remembered in process memory and are lost:
+/// a login session proven by an older token is refused.
+const NOT_BEFORE_KEY: &str = "sessions:not_before";
+
+/// Which kind of connection a grant is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantKind {
+    /// An MCP host's OAuth grant (Claude, ChatGPT, Cursor, …).
+    McpHost,
+    /// A `pay` CLI linked to the hosted wallet.
+    Cli,
+}
+
+impl GrantKind {
+    fn index(self, subject: &str) -> String {
+        match self {
+            Self::McpHost => format!("grants:mcp:{subject}"),
+            Self::Cli => format!("grants:cli:{subject}"),
+        }
+    }
+}
+
+/// One connection, as stored and as listed on the connections page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantRecord {
+    pub family: String,
+    pub kind: GrantKind,
+    pub subject: String,
+    /// The OAuth client, for an MCP host grant.
+    pub client_id: Option<String>,
+    /// What the host called itself at registration, for display only.
+    pub client_name: Option<String>,
+    /// Known host id (`claude`, `chatgpt`, …), `generic`, or `cli`.
+    pub host: String,
+    pub created_at_ms: u64,
+    /// When the grant's longest-lived credential expires.
+    pub expires_at_ms: u64,
+    pub session: Option<String>,
+    pub epoch: String,
+    /// Hashes of the grant's current credentials, deleted on rotation and
+    /// revocation (garbage collection only: liveness never depends on it).
+    pub credential_keys: Vec<String>,
+}
+
+/// What a credential was issued under, checked on every use.
+#[derive(Debug, Clone, Copy)]
+pub struct Binding<'a> {
+    pub subject: &'a str,
+    pub epoch: &'a str,
+    pub family: &'a str,
+    pub session: Option<&'a str>,
+}
+
+/// Grant bookkeeping and revocation over the durable store.
+#[derive(Clone)]
+pub struct Grants {
+    kv: Kv,
+}
+
+fn epoch_key(subject: &str) -> String {
+    format!("epoch:{subject}")
+}
+
+fn family_tombstone(family: &str) -> String {
+    format!("revoked:family:{family}")
+}
+
+/// Session ids come from the identity provider: hashed, so their length
+/// and alphabet never reach a key name.
+fn session_tombstone(session: &str) -> String {
+    format!("revoked:session:{}", sha256_hex(session))
+}
+
+fn adopted_key(subject: &str) -> String {
+    format!("adopted:{subject}")
+}
+
+fn floor_key(subject: &str) -> String {
+    format!("floor:{subject}")
+}
+
+fn grant_key(family: &str) -> String {
+    format!("grant:{family}")
+}
+
+impl Grants {
+    pub fn new(kv: Kv) -> Self {
+        Self { kv }
+    }
+
+    pub fn kv(&self) -> &Kv {
+        &self.kv
+    }
+
+    fn subject_state_expiry(&self) -> u64 {
+        self.kv.now().saturating_add(millis(SUBJECT_STATE_TTL))
+    }
+
+    fn tombstone_expiry(&self) -> u64 {
+        self.kv.now().saturating_add(millis(TOMBSTONE_TTL))
+    }
+
+    /// The epoch new credentials of `subject` are issued under.
+    pub async fn epoch(&self, subject: &str) -> Result<String, StoreError> {
+        Ok(self
+            .kv
+            .read::<String>(&epoch_key(subject))
+            .await?
+            .unwrap_or_else(|| FIRST_EPOCH.to_string()))
+    }
+
+    /// Whether a credential issued under `binding` may still be used.
+    pub async fn is_live(&self, binding: Binding<'_>) -> Result<bool, StoreError> {
+        assert!(!binding.subject.is_empty() && !binding.family.is_empty());
+        let mut keys = vec![
+            epoch_key(binding.subject),
+            family_tombstone(binding.family),
+            adopted_key(binding.subject),
+        ];
+        if let Some(session) = binding.session {
+            keys.push(session_tombstone(session));
+        }
+        let values = self.kv.read_many::<String>(&keys).await?;
+        let epoch = values[0].as_deref().unwrap_or(FIRST_EPOCH);
+        if epoch != binding.epoch || values[1].is_some() {
+            return Ok(false);
+        }
+        if binding.session.is_some() && values[3].is_some() {
+            return Ok(false);
+        }
+        // A guest's session-less grants answer to the login that later
+        // attached a wallet to the guest.
+        match (&values[2], binding.session) {
+            (Some(adopted), None) => Ok(self
+                .kv
+                .read::<String>(&session_tombstone(adopted))
+                .await?
+                .is_none()),
+            _ => Ok(true),
+        }
+    }
+
+    /// End one connection: every credential of `family`, now and later.
+    pub async fn revoke_family(&self, family: &str) -> Result<(), StoreError> {
+        self.kv
+            .write(
+                &family_tombstone(family),
+                &TOMBSTONE,
+                self.tombstone_expiry(),
+            )
+            .await?;
+        if let Some(record) = self.kv.read::<GrantRecord>(&grant_key(family)).await? {
+            self.forget(&record).await?;
+        }
+        Ok(())
+    }
+
+    /// End every grant of `subject`: each one carries the epoch replaced here.
+    pub async fn revoke_subject(&self, subject: &str) -> Result<(), StoreError> {
+        let epoch = random_token();
+        self.kv
+            .write(&epoch_key(subject), &epoch, self.subject_state_expiry())
+            .await
+    }
+
+    /// End everything approved in the login `session`, and refuse the
+    /// session itself from now on.
+    pub async fn revoke_session(&self, session: &str) -> Result<(), StoreError> {
+        self.kv
+            .write(
+                &session_tombstone(session),
+                &TOMBSTONE,
+                self.tombstone_expiry(),
+            )
+            .await
+    }
+
+    /// Answer `subject`'s session-less grants (a guest's) to the login
+    /// `session` that attached a wallet: signing it out ends them. False,
+    /// adopting nothing, when that session is already signed out.
+    pub async fn adopt_session(&self, subject: &str, session: &str) -> Result<bool, StoreError> {
+        if self
+            .kv
+            .read::<String>(&session_tombstone(session))
+            .await?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        self.kv
+            .write(
+                &adopted_key(subject),
+                &session.to_string(),
+                self.subject_state_expiry(),
+            )
+            .await?;
+        // A sign-out between the check and the write is caught at use: the
+        // adopted session's tombstone is read with every guest grant.
+        Ok(true)
+    }
+
+    /// Refuse every login session of `subject` proven before `now_secs`:
+    /// "sign out everywhere".
+    pub async fn sign_out_everywhere(
+        &self,
+        subject: &str,
+        now_secs: u64,
+    ) -> Result<(), StoreError> {
+        self.kv
+            .write(
+                &floor_key(subject),
+                &now_secs.to_string(),
+                self.subject_state_expiry(),
+            )
+            .await
+    }
+
+    /// Whether `session`, a login of `subject`, may still approve anything.
+    pub async fn session_is_live(
+        &self,
+        subject: &str,
+        session: &LoginSession,
+    ) -> Result<bool, StoreError> {
+        let keys = [
+            session_tombstone(&session.id),
+            floor_key(subject),
+            NOT_BEFORE_KEY.to_string(),
+        ];
+        let values = self.kv.read_many::<String>(&keys).await?;
+        if values[0].is_some() {
+            return Ok(false);
+        }
+        let at_least = |value: &Option<String>| match value {
+            None => true,
+            Some(floor) => floor
+                .parse::<u64>()
+                .is_ok_and(|floor| session.issued_at >= floor),
+        };
+        Ok(at_least(&values[1]) && at_least(&values[2]))
+    }
+
+    /// Record, once, the second from which sign-outs are durable.
+    pub async fn mark_durable_since(&self, now_secs: u64) -> Result<(), StoreError> {
+        let written = self
+            .kv
+            .write_new(
+                NOT_BEFORE_KEY,
+                &now_secs.to_string(),
+                // Effectively permanent: Redis takes absolute times far ahead.
+                self.kv
+                    .now()
+                    .saturating_add(millis(Duration::from_secs(100 * 365 * 86_400))),
+            )
+            .await?;
+        if written {
+            tracing::warn!(
+                "first start on a durable store: login sessions proven before now are refused"
+            );
+        }
+        Ok(())
+    }
+
+    // ── The grant index ─────────────────────────────────────────────────
+
+    /// Index a new grant under its subject. A full index either drops the
+    /// subject's oldest grants of this kind, which are revoked, or refuses.
+    pub async fn admit(
+        &self,
+        record: &GrantRecord,
+        cap: usize,
+        when_full: WhenFull,
+    ) -> Result<Admitted, StoreError> {
+        assert!(
+            cap <= MAX_LISTED_PER_KIND,
+            "cap {cap} exceeds what a listing reads"
+        );
+        let admitted = self
+            .kv
+            .backend()
+            .zset_admit(ZsetAdmit {
+                key: &record.kind.index(&record.subject),
+                member: &record.family,
+                score: record.expires_at_ms,
+                live_after: self.kv.now(),
+                cap,
+                when_full,
+                expires_at: record.expires_at_ms,
+            })
+            .await?;
+        if let Admitted::Added { evicted } = &admitted {
+            for family in evicted {
+                self.revoke_family(family).await?;
+            }
+            self.save(record).await?;
+        }
+        Ok(admitted)
+    }
+
+    /// Store a grant's record, and move its index entry to its new expiry.
+    pub async fn save(&self, record: &GrantRecord) -> Result<(), StoreError> {
+        self.kv
+            .write(&grant_key(&record.family), record, record.expires_at_ms)
+            .await?;
+        // Re-admitting a present member only updates its score.
+        self.kv
+            .backend()
+            .zset_admit(ZsetAdmit {
+                key: &record.kind.index(&record.subject),
+                member: &record.family,
+                score: record.expires_at_ms,
+                live_after: self.kv.now(),
+                cap: MAX_LISTED_PER_KIND,
+                when_full: WhenFull::Refuse,
+                expires_at: record.expires_at_ms,
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn record(&self, family: &str) -> Result<Option<GrantRecord>, StoreError> {
+        self.kv.read(&grant_key(family)).await
+    }
+
+    /// `subject`'s live grants of both kinds, newest expiry last.
+    pub async fn list(&self, subject: &str) -> Result<Vec<GrantRecord>, StoreError> {
+        let now = self.kv.now();
+        let mut listed = Vec::new();
+        for kind in [GrantKind::McpHost, GrantKind::Cli] {
+            let families = self
+                .kv
+                .backend()
+                .zset_live(&kind.index(subject), now, MAX_LISTED_PER_KIND)
+                .await?;
+            let keys: Vec<String> = families.iter().map(|family| grant_key(family)).collect();
+            for record in self
+                .kv
+                .read_many::<GrantRecord>(&keys)
+                .await?
+                .into_iter()
+                .flatten()
+            {
+                let binding = Binding {
+                    subject: &record.subject,
+                    epoch: &record.epoch,
+                    family: &record.family,
+                    session: record.session.as_deref(),
+                };
+                if record.subject == subject && self.is_live(binding).await? {
+                    listed.push(record);
+                }
+            }
+        }
+        Ok(listed)
+    }
+
+    /// Delete a revoked grant's record, index entry and credentials.
+    async fn forget(&self, record: &GrantRecord) -> Result<(), StoreError> {
+        let mut keys = record.credential_keys.clone();
+        keys.push(grant_key(&record.family));
+        self.kv.backend().delete(&keys).await?;
+        self.kv
+            .backend()
+            .zset_remove(&record.kind.index(&record.subject), &record.family)
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(
+        subject: &str,
+        family: &str,
+        epoch: String,
+        session: Option<&str>,
+        expires_at_ms: u64,
+    ) -> GrantRecord {
+        GrantRecord {
+            family: family.to_string(),
+            kind: GrantKind::McpHost,
+            subject: subject.to_string(),
+            client_id: Some("cli_x".to_string()),
+            client_name: Some("Claude".to_string()),
+            host: "claude".to_string(),
+            created_at_ms: 0,
+            expires_at_ms,
+            session: session.map(str::to_string),
+            epoch,
+            credential_keys: vec![],
+        }
+    }
+
+    fn binding<'a>(record: &'a GrantRecord) -> Binding<'a> {
+        Binding {
+            subject: &record.subject,
+            epoch: &record.epoch,
+            family: &record.family,
+            session: record.session.as_deref(),
+        }
+    }
+
+    #[tokio::test]
+    async fn each_revocation_ends_exactly_what_it_names() {
+        let grants = Grants::new(Kv::memory());
+        let later = grants.kv.now() + 3_600_000;
+        let epoch = grants.epoch("sub_a").await.unwrap();
+        let a1 = record("sub_a", "fam_1", epoch.clone(), Some("sess_1"), later);
+        let a2 = record("sub_a", "fam_2", epoch.clone(), Some("sess_2"), later);
+        let b = record(
+            "sub_b",
+            "fam_3",
+            grants.epoch("sub_b").await.unwrap(),
+            None,
+            later,
+        );
+        for r in [&a1, &a2, &b] {
+            assert!(grants.is_live(binding(r)).await.unwrap());
+        }
+        grants.revoke_family("fam_1").await.unwrap();
+        assert!(!grants.is_live(binding(&a1)).await.unwrap());
+        assert!(grants.is_live(binding(&a2)).await.unwrap());
+        grants.revoke_session("sess_2").await.unwrap();
+        assert!(!grants.is_live(binding(&a2)).await.unwrap());
+        assert!(grants.is_live(binding(&b)).await.unwrap());
+        grants.revoke_subject("sub_b").await.unwrap();
+        assert!(!grants.is_live(binding(&b)).await.unwrap());
+        let reissued = record(
+            "sub_b",
+            "fam_4",
+            grants.epoch("sub_b").await.unwrap(),
+            None,
+            later,
+        );
+        assert!(
+            grants.is_live(binding(&reissued)).await.unwrap(),
+            "new grants live again"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_adopted_guest_grant_ends_with_the_adopting_session() {
+        let grants = Grants::new(Kv::memory());
+        let later = grants.kv.now() + 3_600_000;
+        let guest = record(
+            "guest_1",
+            "fam_g",
+            grants.epoch("guest_1").await.unwrap(),
+            None,
+            later,
+        );
+        assert!(grants.adopt_session("guest_1", "sess_owner").await.unwrap());
+        assert!(grants.is_live(binding(&guest)).await.unwrap());
+        grants.revoke_session("sess_owner").await.unwrap();
+        assert!(!grants.is_live(binding(&guest)).await.unwrap());
+        assert!(
+            !grants.adopt_session("guest_2", "sess_owner").await.unwrap(),
+            "a signed-out session adopts nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn sign_out_everywhere_refuses_older_logins_only() {
+        let grants = Grants::new(Kv::memory());
+        let session = |id: &str, issued_at| LoginSession {
+            id: id.to_string(),
+            issued_at,
+        };
+        assert!(
+            grants
+                .session_is_live("sub_a", &session("s1", 100))
+                .await
+                .unwrap()
+        );
+        grants.sign_out_everywhere("sub_a", 200).await.unwrap();
+        assert!(
+            !grants
+                .session_is_live("sub_a", &session("s1", 100))
+                .await
+                .unwrap()
+        );
+        assert!(
+            grants
+                .session_is_live("sub_a", &session("s2", 200))
+                .await
+                .unwrap()
+        );
+        assert!(
+            grants
+                .session_is_live("sub_b", &session("s3", 100))
+                .await
+                .unwrap()
+        );
+        grants.revoke_session("s2").await.unwrap();
+        assert!(
+            !grants
+                .session_is_live("sub_a", &session("s2", 300))
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_durable_floor_is_set_once() {
+        let grants = Grants::new(Kv::memory());
+        grants.mark_durable_since(500).await.unwrap();
+        grants.mark_durable_since(900).await.unwrap();
+        let session = |issued_at| LoginSession {
+            id: "s".to_string(),
+            issued_at,
+        };
+        assert!(!grants.session_is_live("sub", &session(499)).await.unwrap());
+        assert!(grants.session_is_live("sub", &session(500)).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_full_index_revokes_the_oldest_grant_and_lists_the_rest() {
+        let grants = Grants::new(Kv::memory());
+        let now = grants.kv.now();
+        let epoch = grants.epoch("sub_a").await.unwrap();
+        let records: Vec<GrantRecord> = (0..3)
+            .map(|i| {
+                record(
+                    "sub_a",
+                    &format!("fam_{i}"),
+                    epoch.clone(),
+                    None,
+                    now + 1_000 + i,
+                )
+            })
+            .collect();
+        for r in &records {
+            grants.admit(r, 2, WhenFull::EvictLowest).await.unwrap();
+        }
+        assert!(
+            !grants.is_live(binding(&records[0])).await.unwrap(),
+            "evicted is revoked"
+        );
+        let listed: Vec<String> = grants
+            .list("sub_a")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.family)
+            .collect();
+        assert_eq!(listed, vec!["fam_1".to_string(), "fam_2".to_string()]);
+        grants.revoke_family("fam_2").await.unwrap();
+        assert_eq!(grants.list("sub_a").await.unwrap().len(), 1);
+        assert!(grants.list("sub_other").await.unwrap().is_empty());
+    }
+}

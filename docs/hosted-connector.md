@@ -123,10 +123,9 @@ Done on `feat/pay-connect`:
   host's existing tokens start paying. An empty wallet continues to the
   onramp, then the user goes back and asks again. Sign-up and funding thus
   happen the first time money is needed, not at connection time.
-- Not yet: a `/connect` page for limits and revocation, Redis for OAuth
-  state and MCP sessions across replicas, funding from inside the consent
-  flow (today `topup` hands the user the `/fund` URL), deployment, the
-  xAI report (`docs/grok-connector-report.md`) sent.
+- Not yet: a page for spending limits (revocation shipped, see ADR 0003),
+  MCP sessions and the spend ledger across replicas, the xAI report
+  (`docs/grok-connector-report.md`) sent.
 
 ## Milestone 1 status (2026-09-15)
 
@@ -346,11 +345,16 @@ freezes a tenant without moving funds.
     pay's authorization key is one additional signer constrained by the
     user's grant and Privy's policy, identity is Privy's signed token, and
     pay-connect holds only the app's operator credentials. The remaining
-    state (OAuth clients, codes, tokens, the daily spend counter) is short
-    lived and stays in memory behind the existing bounded stores; Redis
-    when there is more than one replica. The CLI path is unchanged: a
+    state (OAuth clients, codes, tokens, bindings) lives in a sealed Redis
+    store since 2026-12-14 (decision 12). The CLI path is unchanged: a
     user's own Openfort project and local keychain. Openfort's embedded
     wallet mode would fit the same shape if one vendor is preferred.
+12. **Connector state in a sealed Redis store (2026-12-14).** Revises 11:
+    in-memory state disconnected every host on each deploy and forgot
+    sign-outs. Grants, bindings and sign-outs move to a dedicated
+    Memorystore instance, every record AES-GCM sealed, and revocation is
+    checked on every use. See
+    [ADR 0003](adr/0003-connect-durable-state-and-revocation.md).
 
 ## Track A: pay-connect service
 

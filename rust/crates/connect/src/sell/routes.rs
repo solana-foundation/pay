@@ -63,8 +63,9 @@ const OWNER_TOKEN_PREFIX: &str = "pso_";
 /// Who may create endpoints: the bearer of a connector or CLI token whose
 /// account has a wallet. Endpoint slots are shared by every seller, so they
 /// go to accounts, never to identities anyone can mint, like a guest's.
+#[async_trait::async_trait]
 pub trait CreatorAuth: Send + Sync {
-    fn authenticate(&self, bearer: &str) -> Result<Creator, CreatorError>;
+    async fn authenticate(&self, bearer: &str) -> Result<Creator, CreatorError>;
 }
 
 /// An authenticated creator with a wallet, the default payee.
@@ -80,6 +81,8 @@ pub enum CreatorError {
     Unauthenticated,
     /// A real token for an account with no wallet yet (a guest).
     NoWallet,
+    /// The state store could not answer.
+    Unavailable,
 }
 
 impl From<CreatorError> for ApiError {
@@ -91,6 +94,9 @@ impl From<CreatorError> for ApiError {
                 "wallet_required",
                 "Sign in with a pay wallet to sell; guest connections cannot create endpoints.",
             ),
+            CreatorError::Unavailable => {
+                crate::store::StoreError::Unavailable("creator lookup".to_string()).into()
+            }
         }
     }
 }
@@ -739,7 +745,7 @@ async fn create(
     Json(input): Json<CreateEndpoint>,
 ) -> Result<(StatusCode, Json<EndpointView>), ApiError> {
     let token = bearer(&headers).ok_or_else(unauthorized)?;
-    let creator = state.creators.authenticate(token)?;
+    let creator = state.creators.authenticate(token).await?;
     state.registry.admits(&creator.subject)?;
     if !input.earn_cap_usd.is_finite()
         || input.earn_cap_usd < MIN_EARN_CAP_USD
@@ -1455,8 +1461,9 @@ mod tests {
 
     struct FixedCreators;
 
+    #[async_trait::async_trait]
     impl CreatorAuth for FixedCreators {
-        fn authenticate(&self, bearer: &str) -> Result<Creator, CreatorError> {
+        async fn authenticate(&self, bearer: &str) -> Result<Creator, CreatorError> {
             match bearer {
                 "creator" => Ok(Creator {
                     subject: "sub_creator".into(),
