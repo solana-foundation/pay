@@ -1118,7 +1118,7 @@ impl CloudContext {
         };
         Ok(match owner_signing.grants.record(family).await? {
             Some(grant) => crate::approval::App {
-                name: grant.client_name.unwrap_or(unnamed.name),
+                name: crate::connections::display_name(&grant),
                 host: grant.host,
                 kind: grant.kind,
             },
@@ -1250,6 +1250,55 @@ mod tests {
             registry.seed_spend(tenant, &FixedHistory(0)).await,
             Seeded::Counted
         );
+    }
+
+    /// The approval page names the app asking for a payment, so the name
+    /// must be one the owner can trust: an unverified client calling itself
+    /// "Claude" is not shown as Claude, as on the consent page.
+    #[tokio::test]
+    async fn a_payment_is_never_attributed_to_a_host_its_app_only_claims_to_be() {
+        use crate::grants::{GrantKind, GrantRecord, Grants};
+        let kv = Kv::memory();
+        let grants = Grants::new(kv.clone());
+        let now = kv.now();
+        for (family, name, host) in [
+            ("fam_impostor", "Claude", "generic"),
+            ("fam_claude", "anything", "claude"),
+            ("fam_other", "Some Agent", "generic"),
+        ] {
+            let grant = GrantRecord {
+                family: family.to_string(),
+                kind: GrantKind::McpHost,
+                subject: "sub_a".to_string(),
+                client_id: Some("client".to_string()),
+                client_name: Some(name.to_string()),
+                host: host.to_string(),
+                created_at_ms: now,
+                expires_at_ms: now + 60_000,
+                session: None,
+                epoch: grants.epoch("sub_a").await.unwrap(),
+                credential_keys: vec![],
+            };
+            grants.admit(&grant, 8, WhenFull::Refuse).await.unwrap();
+        }
+        let context = CloudContext::new(Arc::new(TenantRegistry::new()), Arc::new(FixedHistory(0)))
+            .with_owner_signing(OwnerSigning {
+                approvals: crate::approval::Approvals::new(kv),
+                grants,
+                pages_url: "https://connect.test/".to_string(),
+            });
+        let name_of = async |family: Option<&str>| {
+            let tenant = Tenant {
+                id: "sub_a".to_string(),
+                connection: family.map(str::to_string),
+            };
+            context.app_of(&tenant).await.unwrap().name
+        };
+        assert_eq!(name_of(Some("fam_impostor")).await, "MCP client");
+        assert_eq!(name_of(Some("fam_claude")).await, "Claude");
+        assert_eq!(name_of(Some("fam_other")).await, "Some Agent");
+        assert_eq!(name_of(Some("fam_unknown")).await, "A connected app");
+        assert_eq!(name_of(None).await, "A connected app");
     }
 
     /// Let claims released from destructors (a spawned delete) land.

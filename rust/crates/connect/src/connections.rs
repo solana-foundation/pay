@@ -202,7 +202,9 @@ fn public_id(family: &str) -> String {
     sha256_hex(&format!("connection:{family}"))[..CONNECTION_ID_LEN].to_string()
 }
 
-fn display_name(grant: &GrantRecord) -> String {
+/// The name the owner is shown for `grant`'s app: never one an unverified
+/// client chose to pass for a known host.
+pub(crate) fn display_name(grant: &GrantRecord) -> String {
     if grant.kind == GrantKind::Cli {
         return "pay CLI".to_string();
     }
