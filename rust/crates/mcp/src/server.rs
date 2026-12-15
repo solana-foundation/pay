@@ -242,7 +242,7 @@ This tool never moves funds: it returns a QR PNG and the funding address, and
         let scope = self.context.scope(&ctx)?;
         let ct = ctx.ct;
         let ledger = match params.method {
-            tools::topup::TopupMethod::Ledger => self.ledger_topup.current().await,
+            tools::topup::TopupMethod::Ledger => self.ledger_topup.recheck().await,
             _ => self.ledger_topup.snapshot(),
         };
         tools::topup::run(params, &scope, ledger.as_ref(), move || ct.is_cancelled()).await

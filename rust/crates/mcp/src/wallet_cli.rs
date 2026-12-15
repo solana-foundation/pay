@@ -86,6 +86,16 @@ impl LedgerState {
     /// The state now: while not set up, look again (at most once a minute),
     /// so a `wallet-cli` installed or a profile enrolled since start-up counts.
     pub(crate) async fn current(&self) -> Option<LedgerTopup> {
+        self.look_again(true).await
+    }
+
+    /// The same without the once-a-minute limit, for an explicit Ledger
+    /// top-up: setup the user just finished must count.
+    pub(crate) async fn recheck(&self) -> Option<LedgerTopup> {
+        self.look_again(false).await
+    }
+
+    async fn look_again(&self, throttled: bool) -> Option<LedgerTopup> {
         let state = self.snapshot();
         let enrolling = match &state {
             Some(LedgerTopup::NeedsEnrollment(wallet_cli)) => Some(wallet_cli.clone()),
@@ -93,7 +103,7 @@ impl LedgerState {
             _ => return state,
         };
         if let Ok(mut rechecked) = self.rechecked.lock() {
-            if rechecked.is_some_and(|at| at.elapsed() < ENROLLMENT_RECHECK) {
+            if throttled && rechecked.is_some_and(|at| at.elapsed() < ENROLLMENT_RECHECK) {
                 return state;
             }
             *rechecked = Some(Instant::now());
@@ -809,6 +819,9 @@ mod tests {
             !dir.path().join("args").exists(),
             "listed again within a minute"
         );
+        // An explicit Ledger top-up looks again within that minute.
+        state.recheck().await;
+        assert!(dir.path().join("args").exists(), "recheck skipped");
 
         // Ready needs no check: `wallet-cli` does not run.
         let dir = tempfile::tempdir().unwrap();
