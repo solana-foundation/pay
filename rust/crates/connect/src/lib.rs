@@ -7,7 +7,7 @@
 //! - `POST /v1/cli/complete` consumes its one-time code and returns only a
 //!   tenant-scoped pay-connect token.
 //! - `/v1/wallets/*` lets that scoped token reach the tenant's hosted wallet.
-//! - `/oauth/*` and `/mcp` serve MCP connector authentication and tools.
+//! - `/oauth/*` and `/connect` serve MCP connector authentication and tools.
 //!
 //! Privy operator credentials remain server-side. State is currently in
 //! memory and bounded; pending CLI requests expire in minutes.
@@ -361,7 +361,7 @@ impl AppState {
         &self.kv
     }
 
-    /// Serve the MCP connector at `/mcp` and its OAuth server.
+    /// Serve the MCP connector at `/connect` and its OAuth server.
     #[cfg(feature = "mcp")]
     pub fn with_mcp(mut self, cfg: mcp::Config) -> Self {
         self.oauth = Some(Arc::new(oauth::Store::new(
@@ -421,7 +421,7 @@ pub fn router(state: AppState) -> Router {
         .route("/fund", get(redirect_fund))
         .route("/authorize", get(redirect_authorize));
     // Metadata at the root and at the RFC 9728 / RFC 8414 path-based
-    // locations for the `/mcp` resource; hosts try either. OpenID discovery
+    // locations for the `/connect` resource; hosts try either. OpenID discovery
     // too, since some clients start there.
     #[cfg(feature = "mcp")]
     let router = router
@@ -430,7 +430,7 @@ pub fn router(state: AppState) -> Router {
             get(oauth::metadata),
         )
         .route(
-            "/.well-known/oauth-authorization-server/mcp",
+            "/.well-known/oauth-authorization-server/connect",
             get(oauth::metadata),
         )
         .route("/.well-known/openid-configuration", get(oauth::metadata))
@@ -439,7 +439,7 @@ pub fn router(state: AppState) -> Router {
             get(oauth::protected_resource),
         )
         .route(
-            "/.well-known/oauth-protected-resource/mcp",
+            "/.well-known/oauth-protected-resource/connect",
             get(oauth::protected_resource),
         )
         .route(
@@ -489,6 +489,13 @@ pub fn router(state: AppState) -> Router {
     let proxied = proxied.with_state(state.clone());
     #[cfg(feature = "mcp")]
     let mcp = state.mcp.clone().map(|cfg| {
+        // A browser opening the connector URL is sent to the pages' `/connect`,
+        // the same path the connector itself answers on: the two must be
+        // different origins or that redirect would loop.
+        assert!(
+            !same_origin(&cfg.public_url, state.pages_url()),
+            "PAY_CONNECT_PAGES_URL must be another origin than the public URL"
+        );
         let context = Arc::new(
             tenants::CloudContext::new(state.tenants.clone(), state.spend_history.clone())
                 .with_link_page(state.consent_page()),
@@ -532,7 +539,7 @@ pub fn router(state: AppState) -> Router {
         Some(sell) => router.merge(sell::router(sell)),
         None => router,
     };
-    // Hosts and their browsers call the OAuth endpoints and `/mcp`
+    // Hosts and their browsers call the OAuth endpoints and `/connect`
     // cross-origin (the browser pages' `/api/*` is merged after, without it);
     // sessions ride on `mcp-session-id`, which the browser must be allowed
     // to read back.
@@ -625,6 +632,16 @@ async fn redirect_authorize(
     OriginalUri(uri): OriginalUri,
 ) -> Redirect {
     redirect_to_page(&state, "/connect", uri.query())
+}
+
+#[cfg(feature = "mcp")]
+fn same_origin(left: &str, right: &str) -> bool {
+    match (url::Url::parse(left), url::Url::parse(right)) {
+        (Ok(left), Ok(right)) => left.origin() == right.origin(),
+        // Unparseable URLs are refused where they are configured; they cannot
+        // be the same origin as anything.
+        _ => false,
+    }
 }
 
 fn redirect_to_page(state: &AppState, path: &str, query: Option<&str>) -> Redirect {

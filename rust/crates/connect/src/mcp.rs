@@ -1,7 +1,7 @@
-//! `/mcp`: the pay tools over MCP streamable HTTP, behind a bearer token.
+//! `/connect`: the pay tools over MCP streamable HTTP, behind a bearer token.
 //!
 //! This is the hosted connector's front door. An MCP host (Grok, Claude,
-//! ChatGPT, Cursor) is pointed at `https://connect.pay.sh/mcp` and gets the
+//! ChatGPT, Cursor) is pointed at `https://mcp.pay.sh/connect` and gets the
 //! same tools `pay mcp` serves on stdio, with the request authenticated per
 //! call: an OAuth access token from [`crate::oauth`], or one of the static
 //! tokens in `PAY_CONNECT_MCP_TOKENS` for hosts that only take a header. A
@@ -35,7 +35,7 @@ pub const ALLOWED_HOSTS_ENV: &str = "PAY_CONNECT_MCP_ALLOWED_HOSTS";
 /// never enters an OAuth state it cannot finish. Never set it on a public
 /// deployment.
 pub const ANONYMOUS_TOKEN_ENV: &str = "PAY_CONNECT_DEV_ANONYMOUS_TOKEN";
-pub const PATH: &str = "/mcp";
+pub const PATH: &str = "/connect";
 const SESSION_HEADER: &str = "mcp-session-id";
 
 /// The tenant that opened each live MCP session. A session's tools hold
@@ -228,7 +228,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Routes for the connector: `/mcp` and everything under it. Each session
+/// Routes for the connector: `/connect` and everything under it. Each session
 /// gets a `PayMcp` resolving its calls through `context`.
 pub fn router(auth: Auth, context: Arc<dyn pay_mcp::PayContext>) -> Router {
     let transport =
@@ -421,7 +421,7 @@ fn unauthorized(cfg: &Config) -> Response {
     );
     let body = serde_json::json!({
         "error": "unauthorized",
-        "message": "A bearer token for connect.pay.sh is required.",
+        "message": "A bearer token for mcp.pay.sh is required.",
     });
     let mut response = (StatusCode::UNAUTHORIZED, axum::Json(body)).into_response();
     response.headers_mut().insert(
@@ -464,7 +464,7 @@ pub(crate) mod tests {
             .finish();
         for mode in [Some("navigate"), None] {
             let mut request = axum::http::Request::builder()
-                .uri(format!("/mcp?{query}"))
+                .uri(format!("/connect?{query}"))
                 .header(header::ACCEPT, "text/html");
             if let Some(mode) = mode {
                 request = request.header("sec-fetch-mode", mode);
@@ -539,7 +539,7 @@ pub(crate) mod tests {
         ] {
             let mut request = axum::http::Request::builder()
                 .method(method)
-                .uri(format!("/mcp?{query}"))
+                .uri(format!("/connect?{query}"))
                 .header(header::ACCEPT, accept);
             if let Some(mode) = mode {
                 request = request.header("sec-fetch-mode", mode);
@@ -560,7 +560,7 @@ pub(crate) mod tests {
         }
         // Valid authentication bypasses even malformed advisory context.
         let mut baseline = None;
-        for path in ["/mcp", "/mcp?resource_uri=javascript:bad"] {
+        for path in ["/connect", "/connect?resource_uri=javascript:bad"] {
             let response = app
                 .clone()
                 .oneshot(
@@ -620,7 +620,7 @@ pub(crate) mod tests {
     ) -> (StatusCode, axum::http::HeaderMap, String) {
         let mut req = Request::builder()
             .method(Method::POST)
-            .uri("/mcp")
+            .uri("/connect")
             .header(header::HOST, "cloud.test")
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "application/json, text/event-stream");
@@ -736,7 +736,7 @@ pub(crate) mod tests {
         let app = app();
         let req = Request::builder()
             .method(Method::POST)
-            .uri("/mcp")
+            .uri("/connect")
             .header(header::HOST, "cloud.test")
             .header(header::AUTHORIZATION, "tok-alpha")
             .header(header::CONTENT_TYPE, "application/json")
@@ -805,7 +805,7 @@ pub(crate) mod tests {
         let app = app();
         let req = Request::builder()
             .method(Method::POST)
-            .uri("/mcp")
+            .uri("/connect")
             .header(header::HOST, "evil.example")
             .header(header::AUTHORIZATION, "Bearer tok-alpha")
             .header(header::CONTENT_TYPE, "application/json")

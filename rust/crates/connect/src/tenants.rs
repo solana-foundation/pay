@@ -1983,7 +1983,7 @@ mod tests {
         assert_eq!(ledger.spent_today(&approval.subject), 10_000);
     }
 
-    // ── Through /mcp ───────────────────────────────────────────────────
+    // ── Through /connect ───────────────────────────────────────────────────
 
     use crate::mcp::tests::{INIT, INITIALIZED, app_with_tenants, mcp_post, sse_json};
     use axum::http::StatusCode;

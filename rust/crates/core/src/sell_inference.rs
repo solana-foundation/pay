@@ -1,6 +1,6 @@
 //! The paywall behind a `sell_inference` endpoint.
 //!
-//! A seller's endpoint on connect.pay.sh is an ordinary gated API: one
+//! A seller's endpoint on mcp.pay.sh is an ordinary gated API: one
 //! OpenAI-shaped chat-completions route under `endpoints/<id>/`, priced by
 //! the seller, proxied to the queue that parks each request until the
 //! seller's agent answers it. This module produces the [`ApiSpec`] the

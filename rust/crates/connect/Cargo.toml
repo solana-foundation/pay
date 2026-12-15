@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [features]
 default = ["mcp", "privy", "sell"]
-# The hosted connector: pay's MCP tools over streamable HTTP at `/mcp`.
+# The hosted connector: pay's MCP tools over streamable HTTP at `/connect`.
 mcp = ["dep:rmcp", "dep:pay-mcp", "dep:pay-core", "dep:http"]
 # Privy as the connector's login and wallet: the consent page signs the
 # user in with Privy, pay-connect verifies the token, and the user's Privy

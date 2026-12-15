@@ -20,7 +20,7 @@ use crate::{Error, Result};
 
 pub const API_TOKEN_FIELD: &str = "api_token";
 const URL_ENV: &str = "PAY_CONNECT_URL";
-const DEFAULT_URL: &str = "https://connect.pay.sh";
+const DEFAULT_URL: &str = "https://mcp.pay.sh";
 
 pub struct PayConnect;
 

@@ -1,7 +1,7 @@
 //! OAuth 2.1 authorization server for the MCP connector.
 //!
 //! Hosts like Grok cannot attach a static header; they discover this server
-//! from the 401 on `/mcp`, register themselves (RFC 7591), send the user
+//! from the 401 on `/connect`, register themselves (RFC 7591), send the user
 //! through `/oauth/authorize` with PKCE, and exchange the code for a bearer
 //! at `/oauth/token`. Tokens are opaque random strings stored hashed: a
 //! one-hour access token and a thirty-day refresh token (a day for a
@@ -1000,7 +1000,7 @@ pub async fn metadata(State(state): State<AppState>) -> Result<Json<serde_json::
     })))
 }
 
-/// `GET /.well-known/oauth-protected-resource` (RFC 9728): `/mcp` is the
+/// `GET /.well-known/oauth-protected-resource` (RFC 9728): `/connect` is the
 /// resource, this server its authorization server.
 pub async fn protected_resource(
     State(state): State<AppState>,
@@ -1080,7 +1080,7 @@ pub struct AuthorizeQuery {
     pub code_challenge_method: Option<String>,
     #[serde(default)]
     pub scope: Option<String>,
-    /// RFC 8707; when present it must be our `/mcp`.
+    /// RFC 8707; when present it must be our `/connect`.
     #[serde(default)]
     pub resource: Option<String>,
     #[serde(default)]
@@ -1190,7 +1190,7 @@ pub async fn authorize(
     if let Some(resource) = q.resource.as_deref().filter(|r| !r.is_empty())
         && resource.trim_end_matches('/') != store.resource()
     {
-        return fail("invalid_target", "resource must be this server's /mcp.");
+        return fail("invalid_target", "resource must be this server's /connect.");
     }
     if let Some(resource_uri) = &q.resource_uri {
         crate::resource_context::validate(resource_uri)?;
@@ -3180,7 +3180,7 @@ mod tests {
             app,
             Request::builder()
                 .method(Method::POST)
-                .uri("/mcp")
+                .uri("/connect")
                 .header(header::HOST, "cloud.test")
                 .header(header::AUTHORIZATION, format!("Bearer {access}"))
                 .header(header::CONTENT_TYPE, "application/json")
@@ -3196,7 +3196,7 @@ mod tests {
                 app,
                 Request::builder()
                     .method(Method::POST)
-                    .uri("/mcp")
+                    .uri("/connect")
                     .header(header::HOST, "cloud.test")
                     .header(header::AUTHORIZATION, format!("Bearer {access}"))
                     .header("mcp-session-id", &sid)
@@ -3213,7 +3213,7 @@ mod tests {
             app,
             Request::builder()
                 .method(Method::POST)
-                .uri("/mcp")
+                .uri("/connect")
                 .header(header::HOST, "cloud.test")
                 .header(header::AUTHORIZATION, format!("Bearer {access}"))
                 .header("mcp-session-id", &sid)
@@ -3304,7 +3304,7 @@ mod tests {
         let reply = get(&app, "/.well-known/oauth-protected-resource").await;
         assert_eq!(reply.status, StatusCode::OK);
         let json = reply.json();
-        assert_eq!(json["resource"], "https://cloud.test/mcp");
+        assert_eq!(json["resource"], "https://cloud.test/connect");
         assert_eq!(json["authorization_servers"], json!(["https://cloud.test"]));
 
         let reply = get(&app, "/.well-known/oauth-authorization-server").await;
@@ -3541,7 +3541,7 @@ mod tests {
         // A foreign resource is refused.
         let reply = get(
             &app,
-            &authorize_path(&client_id, &[("resource", "https://other.test/mcp")]),
+            &authorize_path(&client_id, &[("resource", "https://other.test/connect")]),
         )
         .await;
         assert_eq!(reply.query("error").as_deref(), Some("invalid_target"));
@@ -3619,8 +3619,8 @@ mod tests {
     async fn metadata_is_also_served_at_the_path_based_locations() {
         let app = app();
         for path in [
-            "/.well-known/oauth-protected-resource/mcp",
-            "/.well-known/oauth-authorization-server/mcp",
+            "/.well-known/oauth-protected-resource/connect",
+            "/.well-known/oauth-authorization-server/connect",
             "/.well-known/openid-configuration",
         ] {
             let reply = get(&app, path).await;

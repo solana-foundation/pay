@@ -105,7 +105,7 @@ impl From<CreatorError> for ApiError {
 pub struct SellState {
     pub registry: Arc<EndpointRegistry>,
     pub operator: Arc<Operator>,
-    /// Origin buyers reach endpoints at, e.g. `https://connect.pay.sh`.
+    /// Origin buyers reach endpoints at, e.g. `https://mcp.pay.sh`.
     pub public_url: String,
     pub creators: Arc<dyn CreatorAuth>,
 }

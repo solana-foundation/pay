@@ -8,7 +8,7 @@ The hosted half of pay. One axum server, a separately deployed frontend, and fou
   tenant-scoped pay-connect token.
 - **Funding**: the pages app's `/connect` page buys credits with a card through
   Coinflow (configured in `pay-web-ui`), used by the TUI and the web flow alike.
-- **The MCP connector**: `/mcp` serves the pay tools over streamable HTTP
+- **The MCP connector**: `/connect` serves the pay tools over streamable HTTP
   to hosts like Grok, Claude and Cursor, behind an OAuth 2.1 authorization
   server this crate implements (`/.well-known/*`, `/oauth/*`).
 - **Tenants**: a connector subject bound to a wallet and a spending policy.
@@ -24,7 +24,7 @@ cookies), or `memory://` locally, where state is lost on restart. The design,
 including revocation and the connections API, is in
 [ADR 0003](../../../docs/adr/0003-connect-durable-state-and-revocation.md).
 
-The hosted `/mcp` connector does not expose or dispatch `sell_inference`.
+The hosted `/connect` connector does not expose or dispatch `sell_inference`.
 That tool remains available through local `pay mcp`; the `pay sell` CLI
 commands and seller HTTP endpoints are separate and remain enabled.
 
@@ -40,7 +40,7 @@ adding the connector to Claude Code, authenticating through the consent page,
 `pay setup --backend connect`, and `pay topup` with a card. `--public-url`
 sets the issuer and allowed hosts for a tunnel, which Grok needs.
 
-Environment: `PAY_CONNECT_MCP=1` mounts `/mcp` and the OAuth server;
+Environment: `PAY_CONNECT_MCP=1` mounts `/connect` and the OAuth server;
 `PAY_CONNECT_MCP_TOKENS` adds comma-separated static bearer tokens;
 `PAY_CONNECT_MCP_ALLOWED_HOSTS` overrides the `Host` allowlist derived from
 the public URL. Coinflow checkout configuration and APIs live in `pay-web-ui`.

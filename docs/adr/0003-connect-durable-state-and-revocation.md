@@ -5,11 +5,13 @@ Updated: 2026-12-15
 
 ## Scope and concepts
 
-pay-connect (`rust/crates/connect`) is the hosted wallet behind `connect.pay.sh`:
-the OAuth 2.1 server and `/mcp` endpoint MCP hosts connect to, the CLI link
+pay-connect (`rust/crates/connect`) is the hosted wallet behind `mcp.pay.sh`:
+the OAuth 2.1 server and `/connect` endpoint MCP hosts connect to, the CLI link
 flow, and the Privy-backed tenant bindings. This theme covers where its state
 lives, how a connection is revoked, and the connections API a user manages
 them with. Deployment is in `agent-gateway` (`docs/pay-connect-infra.md`).
+It answered on `connect.pay.sh/mcp` until that origin went to the connect web
+app, the only origin where passkeys work.
 
 | Concept | Meaning |
 | --- | --- |
@@ -86,7 +88,7 @@ cookie alone is not enough): `GET /api/connections` lists the live grants of
 every subject on the caller's wallet; `POST /api/connections/{id}/revoke`
 ends one; `POST /api/connections/revoke-all` ends all and signs out every
 browser. A listed `id` is a hash of the family, because the family id is part
-of every refresh token. pay.sh serves the page at `/connect/connections`.
+of every refresh token. The connect web app serves the page at `connect.pay.sh/connections`.
 
 ## End-to-end flow
 
@@ -97,7 +99,7 @@ of every refresh token. pay.sh serves the page at `/connect/connections`.
 3. `/oauth/token` takes the code (get-and-delete, so it is single-use), checks
    it is live, and issues a pair into a new family indexed under the subject
    (at most 32; the oldest is revoked to make room).
-4. Each `/mcp` request authenticates the access token, checks liveness, and
+4. Each `/connect` request authenticates the access token, checks liveness, and
    loads the binding, seeding today's spend for the wallet in this process
    before any tool can pay.
 5. Refresh takes the refresh token and issues a new pair into the same

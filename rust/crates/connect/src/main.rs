@@ -74,7 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             info!(
                 static_tokens = cfg.token_count(),
                 allowed_hosts = ?cfg.allowed_hosts,
-                "MCP connector enabled at /mcp with its OAuth server"
+                "MCP connector enabled at /connect with its OAuth server"
             );
             if let Some(tenant) = cfg.anonymous_tenant() {
                 tracing::warn!(
