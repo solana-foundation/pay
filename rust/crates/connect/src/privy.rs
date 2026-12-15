@@ -345,30 +345,34 @@ impl Privy {
         Ok(identity)
     }
 
-    /// Who asks for "sign out everywhere": [`Privy::authenticate`], except
-    /// that a session the sign-out floor refuses is still accepted for a
-    /// short while, so the request can be retried after it failed halfway
-    /// (see [`crate::grants::Grants::session_may_sign_out_everywhere`]).
-    /// The token must be unexpired and its session not signed out.
+    /// Who asks for "sign out everywhere", and how: [`Privy::authenticate`],
+    /// except that a session the sign-out floor refuses may still finish a
+    /// request that failed halfway (see
+    /// [`crate::grants::Grants::sign_out_everywhere_request`]). The token
+    /// must be unexpired and its session not signed out by itself.
     pub async fn authenticate_to_sign_out_everywhere(
         &self,
         access_token: &str,
         grants: &crate::grants::Grants,
-    ) -> Result<Identity, String> {
+    ) -> Result<(Identity, crate::grants::SignOutRequest), String> {
         self.refresh_keys_for(access_token).await?;
         let identity = self.decode(access_token, &self.validation)?;
-        let allowed = grants
-            .session_may_sign_out_everywhere(
+        let request = grants
+            .sign_out_everywhere_request(
                 &subject_for_user(&identity.user_id),
                 &identity.session,
                 unix_now(),
             )
             .await
             .map_err(|error| format!("the session could not be checked: {error}"))?;
-        if !allowed {
-            return Err("the Privy session was signed out".to_string());
+        match request {
+            crate::grants::SignOutRequest::Refused => {
+                Err("the Privy session was signed out".to_string())
+            }
+            crate::grants::SignOutRequest::Fresh | crate::grants::SignOutRequest::Retry => {
+                Ok((identity, request))
+            }
         }
-        Ok(identity)
     }
 
     /// Who a sign-out bearer proves, and which session to end: a token

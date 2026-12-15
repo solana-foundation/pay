@@ -88,8 +88,10 @@ Four orderings keep that true under concurrency and partial failure:
   epoch checks its session after the floor is stored, and is refused.
   If an epoch write fails after the floor is stored, the request answers
   503 with the caller's own sign-in already refused; that sign-in may
-  still call revoke-all (and nothing else) for two minutes after the
-  floor was set, so the request can be made again.
+  still call revoke-all (and nothing else) until two minutes after the
+  floor was set, so the request can be made again. Such a retry replaces
+  epochs but leaves the floor where it is, so the deadline is fixed by
+  the request that set it and a refused sign-in cannot extend it.
 - **The floor only rises.** Two overlapping revoke-alls store the later
   second whichever write lands last (`Kv::update`).
 - **A grant is unlisted after it is revoked, never before.** A full index

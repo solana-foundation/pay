@@ -128,6 +128,19 @@ struct SessionState {
     durable: bool,
 }
 
+/// How a login session may ask for "sign out everywhere": see
+/// [`Grants::sign_out_everywhere_request`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignOutRequest {
+    /// The session is live: raise the floor, then end every connection.
+    Fresh,
+    /// An earlier request already refused this session and may not have
+    /// finished: end every connection again, under the floor it stored.
+    Retry,
+    /// The session may not ask.
+    Refused,
+}
+
 /// How [`Grants::adopt_session`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Adoption {
@@ -371,30 +384,37 @@ impl Grants {
         Ok(!state.signed_out && state.durable && state.floor.is_none_or(|floor| floor.allows))
     }
 
-    /// Whether `session` may ask for "sign out everywhere" at `now_secs`.
+    /// How `session` may ask for "sign out everywhere" at `now_secs`.
     ///
     /// That request stores the floor and then replaces epochs. If it fails
     /// in between, the caller's own session is already below the floor,
     /// and it must be able to ask again or the connections it meant to end
-    /// stay live. So a session the floor refuses may still make this one
-    /// request for [`SIGN_OUT_RETRY_SECS`] after the floor was set. A
-    /// session that signed out by itself may not.
-    pub async fn session_may_sign_out_everywhere(
+    /// stay live. So a session the floor refuses may still finish that one
+    /// request ([`SignOutRequest::Retry`]) until [`SIGN_OUT_RETRY_SECS`]
+    /// after the floor was set. A retry does not raise the floor, so the
+    /// deadline is fixed by the request that set it and nothing a refused
+    /// session does can extend it. A session that signed out by itself
+    /// may not ask at all.
+    pub async fn sign_out_everywhere_request(
         &self,
         subject: &str,
         session: &LoginSession,
         now_secs: u64,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<SignOutRequest, StoreError> {
         let state = self.session_state(subject, session).await?;
         if state.signed_out || !state.durable {
-            return Ok(false);
+            return Ok(SignOutRequest::Refused);
         }
-        Ok(state.floor.is_none_or(|floor| {
-            floor.allows
-                || floor
-                    .at
-                    .is_some_and(|at| now_secs <= at.saturating_add(SIGN_OUT_RETRY_SECS))
-        }))
+        Ok(match state.floor {
+            None => SignOutRequest::Fresh,
+            Some(floor) if floor.allows => SignOutRequest::Fresh,
+            Some(Floor { at: Some(at), .. })
+                if now_secs <= at.saturating_add(SIGN_OUT_RETRY_SECS) =>
+            {
+                SignOutRequest::Retry
+            }
+            Some(_) => SignOutRequest::Refused,
+        })
     }
 
     /// What the store holds against `session`, in one batched read.
@@ -772,53 +792,55 @@ mod tests {
     }
 
     /// "Sign out everywhere" that failed after storing its floor must be
-    /// retryable with the same sign-in, for a short while only.
+    /// retryable with the same sign-in, until a deadline the retries
+    /// themselves cannot move.
     #[tokio::test]
-    async fn a_refused_session_may_retry_sign_out_everywhere_briefly() {
+    async fn a_refused_session_may_retry_sign_out_everywhere_until_a_fixed_deadline() {
         let grants = Grants::new(Kv::memory());
         let session = |id: &str, issued_at| LoginSession {
             id: id.to_string(),
             issued_at,
         };
         let caller = session("s1", 1_000);
-        assert!(
+        let ask = |grants: Grants, subject: &'static str, session: LoginSession, now_secs| async move {
             grants
-                .session_may_sign_out_everywhere("sub_a", &caller, 1_000)
+                .sign_out_everywhere_request(subject, &session, now_secs)
                 .await
-                .unwrap(),
-            "a live session may"
+                .unwrap()
+        };
+        assert_eq!(
+            ask(grants.clone(), "sub_a", caller.clone(), 1_000).await,
+            SignOutRequest::Fresh
         );
         grants.sign_out_everywhere("sub_a", 1_001).await.unwrap();
         assert!(!grants.session_is_live("sub_a", &caller).await.unwrap());
-        for (now_secs, allowed) in [
-            (1_001, true),
-            (1_001 + SIGN_OUT_RETRY_SECS, true),
-            (1_002 + SIGN_OUT_RETRY_SECS, false),
+        for (now_secs, expected) in [
+            (1_001, SignOutRequest::Retry),
+            (1_001 + SIGN_OUT_RETRY_SECS, SignOutRequest::Retry),
+            (1_002 + SIGN_OUT_RETRY_SECS, SignOutRequest::Refused),
         ] {
             assert_eq!(
-                grants
-                    .session_may_sign_out_everywhere("sub_a", &caller, now_secs)
-                    .await
-                    .unwrap(),
-                allowed,
+                ask(grants.clone(), "sub_a", caller.clone(), now_secs).await,
+                expected,
                 "at {now_secs}"
             );
         }
+        // A sign-in made after the floor is live, and asks afresh.
+        assert_eq!(
+            ask(grants.clone(), "sub_a", session("s_new", 1_001), 1_050).await,
+            SignOutRequest::Fresh
+        );
         // A session that signed out by itself never may, window or not.
         grants.revoke_session("s1").await.unwrap();
-        assert!(
-            !grants
-                .session_may_sign_out_everywhere("sub_a", &caller, 1_001)
-                .await
-                .unwrap()
+        assert_eq!(
+            ask(grants.clone(), "sub_a", caller.clone(), 1_001).await,
+            SignOutRequest::Refused
         );
         // Nor one from before sign-outs were durable.
         grants.mark_durable_since(2_000).await.unwrap();
-        assert!(
-            !grants
-                .session_may_sign_out_everywhere("sub_b", &session("s2", 1_999), 2_000)
-                .await
-                .unwrap()
+        assert_eq!(
+            ask(grants.clone(), "sub_b", session("s2", 1_999), 2_000).await,
+            SignOutRequest::Refused
         );
     }
 
