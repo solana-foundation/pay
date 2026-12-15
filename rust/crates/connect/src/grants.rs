@@ -99,6 +99,26 @@ pub struct GrantRecord {
     pub credential_keys: Vec<String>,
 }
 
+impl GrantRecord {
+    /// The name the owner is shown for this connection's app: a verified
+    /// host's own name, else the name the client gave. An unverified client
+    /// may call itself anything, so a name claiming a known host is not
+    /// shown, as on the consent page.
+    pub fn display_name(&self) -> String {
+        if self.kind == GrantKind::Cli {
+            return "pay CLI".to_string();
+        }
+        let host = crate::hosts::by_id(&self.host);
+        if host.id != crate::hosts::GENERIC.id {
+            return host.display_name.to_string();
+        }
+        self.client_name
+            .clone()
+            .filter(|name| !crate::hosts::names_known_host(name))
+            .unwrap_or_else(|| "MCP client".to_string())
+    }
+}
+
 /// What a credential was issued under, checked on every use.
 #[derive(Debug, Clone, Copy)]
 pub struct Binding<'a> {

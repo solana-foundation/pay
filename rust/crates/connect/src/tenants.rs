@@ -1118,7 +1118,7 @@ impl CloudContext {
         };
         Ok(match owner_signing.grants.record(family).await? {
             Some(grant) => crate::approval::App {
-                name: crate::connections::display_name(&grant),
+                name: grant.display_name(),
                 host: grant.host,
                 kind: grant.kind,
             },

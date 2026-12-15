@@ -61,7 +61,7 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<R
         .map(|grant| ConnectionView {
             id: public_id(&grant.family),
             kind: grant.kind,
-            name: display_name(grant),
+            name: grant.display_name(),
             host: grant.host.clone(),
             connected_at: grant.created_at_ms / 1_000,
             expires_at: grant.expires_at_ms / 1_000,
@@ -200,25 +200,6 @@ async fn owned_grants(state: &AppState, owner: &str) -> Result<Vec<GrantRecord>,
 
 fn public_id(family: &str) -> String {
     sha256_hex(&format!("connection:{family}"))[..CONNECTION_ID_LEN].to_string()
-}
-
-/// The name the owner is shown for `grant`'s app: never one an unverified
-/// client chose to pass for a known host.
-pub(crate) fn display_name(grant: &GrantRecord) -> String {
-    if grant.kind == GrantKind::Cli {
-        return "pay CLI".to_string();
-    }
-    let host = crate::hosts::by_id(&grant.host);
-    if host.id != crate::hosts::GENERIC.id {
-        return host.display_name.to_string();
-    }
-    // An unverified client may call itself anything; a name claiming a
-    // known host is not shown, as on the consent page.
-    grant
-        .client_name
-        .clone()
-        .filter(|name| !crate::hosts::names_known_host(name))
-        .unwrap_or_else(|| "MCP client".to_string())
 }
 
 fn private(body: impl IntoResponse) -> Response {
