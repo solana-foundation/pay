@@ -65,17 +65,18 @@ impl AccountingStore for InMemoryStore {
     }
 }
 
-/// Get the current billing period string (e.g. "2026-03").
+/// Get the current billing period string (e.g. "2026-03"): the UTC calendar month.
 pub fn current_period() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    // Simple: days since epoch → year-month
-    let days = now / 86400;
-    let year = 1970 + (days / 365); // approximate, good enough for billing periods
-    let month = ((days % 365) / 30) + 1;
-    format!("{year}-{month:02}")
+    period_at(chrono::Utc::now())
+}
+
+/// The billing period that contains `at`. Periods are calendar months in UTC,
+/// so every instance agrees on where one ends whatever its local time zone.
+fn period_at(at: chrono::DateTime<chrono::Utc>) -> String {
+    use chrono::Datelike;
+    let month = at.month();
+    assert!((1..=12).contains(&month), "chrono months are 1 to 12");
+    format!("{:04}-{month:02}", at.year())
 }
 
 #[cfg(test)]
@@ -161,6 +162,28 @@ mod tests {
         let month: u64 = parts[1].parse().unwrap();
         assert!(year >= 2024);
         assert!((1..=12).contains(&month));
+    }
+
+    /// The period is the calendar month. An earlier version divided the day
+    /// of the year by 30, which named a thirteenth month from mid-December
+    /// and drifted by a day for every leap year since 1970.
+    #[test]
+    fn period_is_the_utc_calendar_month() {
+        let at = |text: &str| {
+            period_at(
+                chrono::DateTime::parse_from_rfc3339(text)
+                    .expect("a valid test timestamp")
+                    .with_timezone(&chrono::Utc),
+            )
+        };
+        assert_eq!(at("2026-12-15T14:00:00Z"), "2026-12");
+        assert_eq!(at("2026-12-31T23:59:59Z"), "2026-12");
+        assert_eq!(at("2027-01-01T00:00:00Z"), "2027-01");
+        assert_eq!(at("2026-01-31T23:59:59Z"), "2026-01");
+        assert_eq!(at("2026-02-01T00:00:00Z"), "2026-02");
+        assert_eq!(at("2024-02-29T12:00:00Z"), "2024-02");
+        // The month is the UTC one, whatever offset the instant was written in.
+        assert_eq!(at("2026-03-01T00:30:00+02:00"), "2026-02");
     }
 
     #[test]
