@@ -44,6 +44,11 @@ pub const MAX_LISTED_PER_KIND: usize = 64;
 /// The epoch of a subject that was never revoked.
 const FIRST_EPOCH: &str = "0";
 const TOMBSTONE: &str = "revoked";
+/// How long after a "sign out everywhere" a session it refused may still
+/// ask for it again. Long enough for a person to press the button again
+/// after an error; short enough that a stolen pre-revocation token cannot
+/// keep ending the connections its owner makes afterwards.
+pub const SIGN_OUT_RETRY_SECS: u64 = 120;
 /// Login sessions that may attach a wallet to one guest. A link is retried
 /// after a failure, by the same person in another sign-in at most; past
 /// this the guest reconnects instead.
@@ -101,6 +106,26 @@ pub struct Binding<'a> {
     pub epoch: &'a str,
     pub family: &'a str,
     pub session: Option<&'a str>,
+}
+
+/// A stored sign-out floor, as it applies to one session.
+#[derive(Debug, Clone, Copy)]
+struct Floor {
+    /// The second the floor was set to; `None` when it does not parse.
+    at: Option<u64>,
+    /// Whether the session was proven at or after the floor.
+    allows: bool,
+}
+
+/// What the store holds against one login session.
+#[derive(Debug, Clone, Copy)]
+struct SessionState {
+    /// The session signed out by itself.
+    signed_out: bool,
+    /// The subject's "sign out everywhere" floor, if one was ever set.
+    floor: Option<Floor>,
+    /// The session was proven after sign-outs became durable.
+    durable: bool,
 }
 
 /// How [`Grants::adopt_session`] ended.
@@ -342,22 +367,64 @@ impl Grants {
         subject: &str,
         session: &LoginSession,
     ) -> Result<bool, StoreError> {
+        let state = self.session_state(subject, session).await?;
+        Ok(!state.signed_out && state.durable && state.floor.is_none_or(|floor| floor.allows))
+    }
+
+    /// Whether `session` may ask for "sign out everywhere" at `now_secs`.
+    ///
+    /// That request stores the floor and then replaces epochs. If it fails
+    /// in between, the caller's own session is already below the floor,
+    /// and it must be able to ask again or the connections it meant to end
+    /// stay live. So a session the floor refuses may still make this one
+    /// request for [`SIGN_OUT_RETRY_SECS`] after the floor was set. A
+    /// session that signed out by itself may not.
+    pub async fn session_may_sign_out_everywhere(
+        &self,
+        subject: &str,
+        session: &LoginSession,
+        now_secs: u64,
+    ) -> Result<bool, StoreError> {
+        let state = self.session_state(subject, session).await?;
+        if state.signed_out || !state.durable {
+            return Ok(false);
+        }
+        Ok(state.floor.is_none_or(|floor| {
+            floor.allows
+                || floor
+                    .at
+                    .is_some_and(|at| now_secs <= at.saturating_add(SIGN_OUT_RETRY_SECS))
+        }))
+    }
+
+    /// What the store holds against `session`, in one batched read.
+    async fn session_state(
+        &self,
+        subject: &str,
+        session: &LoginSession,
+    ) -> Result<SessionState, StoreError> {
         let keys = [
             session_tombstone(&session.id),
             floor_key(subject),
             NOT_BEFORE_KEY.to_string(),
         ];
         let values = self.kv.read_many::<String>(&keys).await?;
-        if values[0].is_some() {
-            return Ok(false);
-        }
-        let at_least = |value: &Option<String>| match value {
-            None => true,
-            Some(floor) => floor
-                .parse::<u64>()
-                .is_ok_and(|floor| session.issued_at >= floor),
+        assert_eq!(values.len(), 3, "one value per key");
+        // A floor that does not parse refuses every session.
+        let floor = |value: &Option<String>| {
+            value.as_ref().map(|stored| {
+                let at = stored.parse::<u64>().ok();
+                Floor {
+                    at,
+                    allows: at.is_some_and(|at| session.issued_at >= at),
+                }
+            })
         };
-        Ok(at_least(&values[1]) && at_least(&values[2]))
+        Ok(SessionState {
+            signed_out: values[0].is_some(),
+            floor: floor(&values[1]),
+            durable: floor(&values[2]).is_none_or(|floor| floor.allows),
+        })
     }
 
     /// Record, once, the second from which sign-outs are durable.
@@ -699,6 +766,57 @@ mod tests {
         assert!(
             !grants
                 .session_is_live("sub_b", &session(399))
+                .await
+                .unwrap()
+        );
+    }
+
+    /// "Sign out everywhere" that failed after storing its floor must be
+    /// retryable with the same sign-in, for a short while only.
+    #[tokio::test]
+    async fn a_refused_session_may_retry_sign_out_everywhere_briefly() {
+        let grants = Grants::new(Kv::memory());
+        let session = |id: &str, issued_at| LoginSession {
+            id: id.to_string(),
+            issued_at,
+        };
+        let caller = session("s1", 1_000);
+        assert!(
+            grants
+                .session_may_sign_out_everywhere("sub_a", &caller, 1_000)
+                .await
+                .unwrap(),
+            "a live session may"
+        );
+        grants.sign_out_everywhere("sub_a", 1_001).await.unwrap();
+        assert!(!grants.session_is_live("sub_a", &caller).await.unwrap());
+        for (now_secs, allowed) in [
+            (1_001, true),
+            (1_001 + SIGN_OUT_RETRY_SECS, true),
+            (1_002 + SIGN_OUT_RETRY_SECS, false),
+        ] {
+            assert_eq!(
+                grants
+                    .session_may_sign_out_everywhere("sub_a", &caller, now_secs)
+                    .await
+                    .unwrap(),
+                allowed,
+                "at {now_secs}"
+            );
+        }
+        // A session that signed out by itself never may, window or not.
+        grants.revoke_session("s1").await.unwrap();
+        assert!(
+            !grants
+                .session_may_sign_out_everywhere("sub_a", &caller, 1_001)
+                .await
+                .unwrap()
+        );
+        // Nor one from before sign-outs were durable.
+        grants.mark_durable_since(2_000).await.unwrap();
+        assert!(
+            !grants
+                .session_may_sign_out_everywhere("sub_b", &session("s2", 1_999), 2_000)
                 .await
                 .unwrap()
         );

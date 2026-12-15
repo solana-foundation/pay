@@ -62,9 +62,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             scanned = done.scanned,
                             resealed = done.resealed,
                             unreadable = done.unreadable,
-                            "every record is sealed with the current secret; \
-                             PAY_CONNECT_SECRET_PREVIOUS can be removed once no \
-                             instance still runs with it as PAY_CONNECT_SECRET"
+                            "reseal pass finished. PAY_CONNECT_SECRET_PREVIOUS can be \
+                             removed only if every instance was already running the \
+                             new PAY_CONNECT_SECRET when this instance started; \
+                             otherwise restart once more and wait for this line again"
                         ),
                         Err(error) => tracing::error!(
                             %error,

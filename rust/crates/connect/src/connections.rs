@@ -54,7 +54,7 @@ pub struct ConnectionsView {
 
 /// `GET /api/connections`
 pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
-    let owner = signed_in(&state, &headers).await?;
+    let owner = signed_in(&state, &headers, Purpose::Manage).await?;
     let grants = owned_grants(&state, &owner).await?;
     let connections = grants
         .iter()
@@ -77,7 +77,7 @@ pub async fn revoke(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let owner = signed_in(&state, &headers).await?;
+    let owner = signed_in(&state, &headers, Purpose::Manage).await?;
     if id.len() != CONNECTION_ID_LEN || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(not_found());
     }
@@ -105,12 +105,17 @@ pub async fn revoke_all(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let owner = signed_in(&state, &headers).await?;
+    let owner = signed_in(&state, &headers, Purpose::RevokeAll).await?;
     let subjects = state.tenants().wallet_subjects(&owner).await?;
     // The floor first, then the epochs: an approval reads its epoch before
     // it checks its session (`Grants::live_session`). One that read an
     // epoch replaced below is minted dead; one that reads the new epoch
     // checks its session after this floor is stored, and is refused.
+    //
+    // If an epoch write below fails, the floor already refuses this
+    // caller's sign-in while its connections are still live. The request
+    // answers 503 and can be made again with the same bearer
+    // (`Purpose::RevokeAll`); every step is idempotent.
     //
     // A second later than any token issued so far: issued-at is whole
     // seconds, and a sign-in in this same second must be refused too.
@@ -131,8 +136,22 @@ pub async fn revoke_all(
     Ok(response)
 }
 
+/// What a request's bearer is asked to prove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// Listing or revoking one connection: a live sign-in.
+    Manage,
+    /// "Revoke everything": also a sign-in that a revoke-all which failed
+    /// halfway has just refused, so the request can be made again.
+    RevokeAll,
+}
+
 /// The Privy user the request's bearer proves, as a tenant subject.
-async fn signed_in(state: &AppState, headers: &HeaderMap) -> Result<String, ApiError> {
+async fn signed_in(
+    state: &AppState,
+    headers: &HeaderMap,
+    purpose: Purpose,
+) -> Result<String, ApiError> {
     let privy = state.privy().ok_or_else(|| {
         ApiError::new(
             StatusCode::NOT_FOUND,
@@ -147,13 +166,18 @@ async fn signed_in(state: &AppState, headers: &HeaderMap) -> Result<String, ApiE
         .map(str::trim)
         .filter(|token| !token.is_empty())
         .ok_or_else(login_required)?;
-    let identity = privy
-        .authenticate(token, state.grants())
-        .await
-        .map_err(|why| {
-            tracing::info!(%why, "connections request refused");
-            login_required()
-        })?;
+    let identity = match purpose {
+        Purpose::Manage => privy.authenticate(token, state.grants()).await,
+        Purpose::RevokeAll => {
+            privy
+                .authenticate_to_sign_out_everywhere(token, state.grants())
+                .await
+        }
+    }
+    .map_err(|why| {
+        tracing::info!(%why, "connections request refused");
+        login_required()
+    })?;
     Ok(crate::privy::subject_for_user(&identity.user_id))
 }
 

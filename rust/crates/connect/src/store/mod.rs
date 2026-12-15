@@ -333,9 +333,13 @@ impl Kv {
     }
 
     /// Rewrite every record sealed with the previous secret under the
-    /// current one, keeping each record's expiry. After a pass that ran
-    /// once no process seals with the previous secret any more, that secret
-    /// opens nothing and can be retired.
+    /// current one, keeping each record's expiry.
+    ///
+    /// A process still running the previous secret as its current one
+    /// keeps sealing with it, behind this pass or over what it just
+    /// resealed. So the previous secret opens nothing only after a pass
+    /// that *started* once the last such process had stopped: one pass
+    /// during a rolling deploy is not enough, the next start's is.
     pub async fn reseal(&self) -> Result<Resealed, StoreError> {
         let mut done = Resealed::default();
         let mut cursor = 0_u64;
@@ -358,7 +362,9 @@ impl Kv {
                         Some((seal::SealedBy::Previous, plain)) => {
                             let resealed = self.sealer.seal(key.as_bytes(), &plain);
                             // False when a writer replaced the record in
-                            // between: it wrote with the current secret.
+                            // between. A writer still on the previous
+                            // secret may have sealed it with that again,
+                            // which the next pass picks up.
                             if self.backend.replace(key, &sealed, &resealed).await? {
                                 done.resealed += 1;
                             }

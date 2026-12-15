@@ -9,8 +9,10 @@
 //! records are written with the current key and read with either. Records
 //! are not rewritten by being used, and some live for more than a year, so
 //! every start with a previous secret reseals the whole store
-//! ([`super::Kv::reseal`]). The previous secret can be dropped after a start
-//! that logged that pass finishing, once no process still seals with it.
+//! ([`super::Kv::reseal`]). A process still on the old secret keeps
+//! sealing with it, so the previous secret can be dropped only after a pass
+//! that started once every process was on the new one: in practice, the
+//! pass of the first restart after the rotation has fully rolled out.
 
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::hkdf;

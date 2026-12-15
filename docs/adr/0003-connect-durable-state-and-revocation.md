@@ -56,10 +56,13 @@ records and cookies are written with the new key and read with either.
 Using a record does not rewrite it, and some live for more than a year
 (bindings, epochs, the durable-since mark), so every start with a previous
 secret reseals the whole store in the background (`Kv::reseal`: scan, then
-replace-if-unchanged, keeping each expiry). Remove the previous secret only
-after a start has logged that pass finishing *and* no instance still runs
-with the old secret as its current one. Browser cookies signed with the old
-secret stop verifying at that point: those browsers sign in again.
+replace-if-unchanged, keeping each expiry). An instance still on the old
+secret keeps sealing with it, behind the pass or over what it resealed, so
+one pass during a rolling deploy is not enough. Remove the previous secret
+only after a pass that *started* once every instance was on the new secret:
+roll the rotation out fully, restart once more, and wait for that start's
+`reseal pass finished` line. Browser cookies signed with the old secret
+stop verifying when it is removed: those browsers sign in again.
 
 **Bindings never store signing credentials.** A `TenantRecord` carries the
 Privy app secret and authorization key, identical for every tenant. The
@@ -83,6 +86,10 @@ Four orderings keep that true under concurrency and partial failure:
   revoke-all raises the sign-out floor *before* it replaces epochs. An
   approval that read the old epoch is minted dead; one that reads the new
   epoch checks its session after the floor is stored, and is refused.
+  If an epoch write fails after the floor is stored, the request answers
+  503 with the caller's own sign-in already refused; that sign-in may
+  still call revoke-all (and nothing else) for two minutes after the
+  floor was set, so the request can be made again.
 - **The floor only rises.** Two overlapping revoke-alls store the later
   second whichever write lands last (`Kv::update`).
 - **A grant is unlisted after it is revoked, never before.** A full index

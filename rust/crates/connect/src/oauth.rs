@@ -5618,6 +5618,17 @@ mod tests {
                 StatusCode::UNAUTHORIZED,
                 "the old sign-in is refused"
             );
+            // Had revoke-all failed after refusing this sign-in, the same
+            // bearer must be able to finish it: for that request only.
+            let again = post_json_with(
+                &app,
+                "/api/connections/revoke-all",
+                json!({}),
+                None,
+                Some(&token),
+            )
+            .await;
+            assert_eq!(again.status, StatusCode::NO_CONTENT, "{}", again.body);
         }
 
         #[tokio::test]
@@ -5638,6 +5649,15 @@ mod tests {
             state.grants().revoke_session("sess_1").await.unwrap();
             let list = get_with_bearer(&app, "/api/connections", Some(&token)).await;
             assert_eq!(list.status, StatusCode::UNAUTHORIZED, "{}", list.body);
+            let all = post_json_with(
+                &app,
+                "/api/connections/revoke-all",
+                json!({}),
+                None,
+                Some(&token),
+            )
+            .await;
+            assert_eq!(all.status, StatusCode::UNAUTHORIZED, "{}", all.body);
         }
 
         // ── Restarts ───────────────────────────────────────────────────
