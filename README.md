@@ -129,7 +129,7 @@ pay account new agent --backend openfort   # connect an existing Openfort backen
 
 ### 🔑 Top Up from a Ledger
 
-With Ledger's `wallet-cli` installed and an [Agent Intent](https://developers.ledger.com/docs/ai-tools/agent-intent) profile enrolled, `pay mcp` lets the agent propose a USDC transfer from your Ledger to your Pay account when the balance runs short. Nothing moves until you approve it on the device. Mainnet only.
+With Ledger's `wallet-cli` installed and an [Agent Intent](https://developers.ledger.com/docs/ai-tools/agent-intent) profile enrolled, `pay mcp` lets the agent propose a USDC transfer from your Ledger to your Pay account before a task the balance cannot cover, or when it runs short mid-task. Nothing moves until you approve it on the device. Mainnet only.
 
 ```sh
 wallet-cli agent-intent enroll    # once; approve on your Ledger (see --help)

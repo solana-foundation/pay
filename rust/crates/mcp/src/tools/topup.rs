@@ -20,17 +20,18 @@ const LEDGER_UNAVAILABLE: &str = "Ledger top-ups need `wallet-cli` with an enrol
 const LEDGER_INSTRUCTIONS: &str = "Send the user target_url to approve the transfer on their Ledger; \
      when they reply, call get_balance before retrying the paid call. If they rejected it, do not \
      propose another unless they ask.";
-/// What `get_balance` and a failed paid `curl` tell the agent when Ledger
-/// top-ups are set up.
-/// The same, when `wallet-cli` is installed but has no enrolled profile.
+/// What `get_balance` and a failed paid `curl` tell the agent when `wallet-cli`
+/// is installed but has no enrolled profile.
 pub(crate) const LEDGER_ENROLL_HINT: &str = "Ledger top-ups are one step away: `wallet-cli` is \
      installed but has no enrolled Agent Intent profile. When the balance cannot cover the next \
      paid call and the user has a Ledger, suggest enrolling once with `wallet-cli agent-intent \
      enroll` (see its `--help`; approved on the device); `topup` with `method: \"ledger\"` then \
      works without restarting.";
+/// The same, when Ledger top-ups are set up.
 pub(crate) const LEDGER_TOPUP_HINT: &str = "Ledger top-ups are set up: when the balance cannot \
-     cover the next paid call, call `topup` with `method: \"ledger\"` right away (5 USDC, or the \
-     shortfall if larger) and send the user `target_url`, unless they rejected one in this \
+     cover the whole task (price × every call it needs, counting calls for input still to come) \
+     or the next paid call, call `topup` with `method: \"ledger\"` before that call (5 USDC, or \
+     the shortfall if larger) and send the user `target_url`, unless they rejected one in this \
      conversation or one still awaits their approval; nothing moves until they approve it on \
      their Ledger.";
 const LEDGER_DESCRIPTION: &str = "Top up Pay";
@@ -1076,6 +1077,7 @@ mod tests {
             ledger_topup_hint(Some(&ready), "mainnet"),
             Some(LEDGER_TOPUP_HINT)
         );
+        assert!(LEDGER_TOPUP_HINT.contains("every call it needs"));
         assert!(LEDGER_TOPUP_HINT.contains("unless they rejected one"));
         assert!(LEDGER_TOPUP_HINT.contains("still awaits their approval"));
         assert_eq!(

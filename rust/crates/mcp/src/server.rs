@@ -232,9 +232,10 @@ Use this when the user asks to top up, fund, add money, deposit stablecoins, or
 create a QR code for adding funds to Pay. The user chooses the top-up method:
 `mobile_wallet` for a Solana Pay USDC QR code, or `onramp` for a provider QR
 code. When the server instructions say Ledger top-ups are set up and the
-balance cannot cover a paid call, propose `ledger` (a USDC transfer from their
-Ledger) without asking first, unless they rejected one in this conversation or
-one awaits their approval. When `method` is `onramp`, the user
+balance cannot cover the whole task or a paid call, propose `ledger` (a USDC
+transfer from their Ledger) before that call without asking first, unless
+they rejected one in this conversation or one awaits their approval. When
+`method` is `onramp`, the user
 must also specify the provider (`coinbase`, `paypal`, or `venmo`).
 This tool never moves funds: it returns a QR PNG and the funding address, and
 `ledger` only proposes a transfer the user approves on their Ledger.
@@ -449,13 +450,14 @@ mod tests {
         // Claude Code keeps only the first 4096 characters.
         let kept: String = instructions.chars().take(4096).collect();
         assert!(
-            kept.contains("call `topup` with `method: \"ledger\"`"),
+            kept.contains("with `method: \"ledger\"` right away"),
             "{kept}"
         );
         assert!(
-            kept.contains("rejected\n  one in this conversation"),
+            kept.contains("price the whole task (catalog price × every call it needs,\n  counting calls for input the user will send later) and call `get_balance()`."),
             "{kept}"
         );
+        assert!(kept.contains("rejected one in this conversation"), "{kept}");
         assert!(instructions.contains("sell_inference"), "local text kept");
     }
 
