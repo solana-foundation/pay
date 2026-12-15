@@ -59,7 +59,15 @@ impl CallScope {
         sign: impl FnOnce(AuthOverride) -> pay_core::Result<T>,
     ) -> pay_core::Result<T> {
         let (gate, hold) = self.approval.gate_with_hold(peer);
-        let signed = sign(gate)?;
+        let signed = sign(gate).map_err(|error| {
+            // A signer's own error type carries no detail by design. When
+            // the approval knows why the signature did not happen (the
+            // owner declined, or has not approved yet), say that instead.
+            match self.approval.failure_note() {
+                Some(note) => pay_core::Error::Config(note),
+                None => error,
+            }
+        })?;
         hold.commit();
         Ok(signed)
     }
@@ -129,6 +137,12 @@ pub trait ApprovalPolicy: Send + Sync {
     /// authorizes. Dropping the hold uncommitted releases the reservation.
     fn gate_with_hold(&self, peer: Option<&Peer<RoleServer>>) -> (AuthOverride, ApprovalHold) {
         (self.gate(peer), ApprovalHold::default())
+    }
+
+    /// Why the last signing operation under this approval failed, in words
+    /// meant for the user, when the approval itself knows. Read once.
+    fn failure_note(&self) -> Option<String> {
+        None
     }
 }
 

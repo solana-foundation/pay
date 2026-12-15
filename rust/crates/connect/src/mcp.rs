@@ -1,7 +1,7 @@
-//! `/mcp`: the pay tools over MCP streamable HTTP, behind a bearer token.
+//! `/connect`: the pay tools over MCP streamable HTTP, behind a bearer token.
 //!
 //! This is the hosted connector's front door. An MCP host (Grok, Claude,
-//! ChatGPT, Cursor) is pointed at `https://connect.pay.sh/mcp` and gets the
+//! ChatGPT, Cursor) is pointed at `https://mcp.pay.sh/connect` and gets the
 //! same tools `pay mcp` serves on stdio, with the request authenticated per
 //! call: an OAuth access token from [`crate::oauth`], or one of the static
 //! tokens in `PAY_CONNECT_MCP_TOKENS` for hosts that only take a header. A
@@ -35,7 +35,7 @@ pub const ALLOWED_HOSTS_ENV: &str = "PAY_CONNECT_MCP_ALLOWED_HOSTS";
 /// never enters an OAuth state it cannot finish. Never set it on a public
 /// deployment.
 pub const ANONYMOUS_TOKEN_ENV: &str = "PAY_CONNECT_DEV_ANONYMOUS_TOKEN";
-pub const PATH: &str = "/mcp";
+pub const PATH: &str = "/connect";
 const SESSION_HEADER: &str = "mcp-session-id";
 
 /// The tenant that opened each live MCP session. A session's tools hold
@@ -63,6 +63,20 @@ impl SessionOwners {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tenant {
     pub id: String,
+    /// The connection the request's token belongs to (its grant family),
+    /// so a payment can tell its owner which app is asking. `None` for a
+    /// static development token.
+    pub connection: Option<String>,
+}
+
+impl Tenant {
+    /// A tenant with no connection behind it: a static token, or a test.
+    pub fn unconnected(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            connection: None,
+        }
+    }
 }
 
 /// Connector configuration.
@@ -112,9 +126,7 @@ impl Config {
         if !self.tokens.iter().any(|t| t == token) {
             self.tokens.push(token.to_string());
         }
-        self.anonymous = Some(Tenant {
-            id: token_fingerprint(token),
-        });
+        self.anonymous = Some(Tenant::unconnected(token_fingerprint(token)));
         self
     }
 
@@ -181,9 +193,7 @@ impl Config {
         self.tokens
             .iter()
             .find(|t| constant_time_eq(t.as_bytes(), bearer.as_bytes()))
-            .map(|t| Tenant {
-                id: token_fingerprint(t),
-            })
+            .map(|t| Tenant::unconnected(token_fingerprint(t)))
     }
 }
 
@@ -194,15 +204,22 @@ pub struct Auth {
     pub cfg: Arc<Config>,
     pub oauth: Option<Arc<crate::oauth::Store>>,
     pub pages_url: Option<String>,
+    /// Loads each authenticated tenant's wallet before its tools run.
+    pub resolver: Option<Arc<crate::tenants::CloudContext>>,
 }
 
 impl Auth {
     /// The tenant a bearer stands for: an OAuth access token, else a static token.
-    pub fn authenticate(&self, bearer: &str) -> Option<Tenant> {
-        self.oauth
-            .as_ref()
-            .and_then(|store| store.authenticate(bearer))
-            .or_else(|| self.cfg.authenticate_static(bearer))
+    pub async fn authenticate(
+        &self,
+        bearer: &str,
+    ) -> Result<Option<Tenant>, crate::store::StoreError> {
+        if let Some(store) = &self.oauth
+            && let Some(tenant) = store.authenticate(bearer).await?
+        {
+            return Ok(Some(tenant));
+        }
+        Ok(self.cfg.authenticate_static(bearer))
     }
 }
 
@@ -221,7 +238,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Routes for the connector: `/mcp` and everything under it. Each session
+/// Routes for the connector: `/connect` and everything under it. Each session
 /// gets a `PayMcp` resolving its calls through `context`.
 pub fn router(auth: Auth, context: Arc<dyn pay_mcp::PayContext>) -> Router {
     let transport =
@@ -256,7 +273,14 @@ async fn require_bearer(
         .and_then(|v| v.to_str().ok())
         .map(str::trim);
     let token = raw.map(|v| v.strip_prefix("Bearer ").unwrap_or(v).trim());
-    let tenant = token.and_then(|t| auth.authenticate(t)).or_else(|| {
+    let authenticated = match token {
+        Some(token) => match auth.authenticate(token).await {
+            Ok(tenant) => tenant,
+            Err(error) => return store_unavailable(error),
+        },
+        None => None,
+    };
+    let tenant = authenticated.or_else(|| {
         let anonymous = auth.cfg.anonymous_tenant().cloned();
         if anonymous.is_some() {
             // Names only: whether a header-less host carries anything a
@@ -281,6 +305,14 @@ async fn require_bearer(
             }
             let closing = req.method() == axum::http::Method::DELETE;
             let tenant_id = tenant.id.clone();
+            if let Some(resolver) = &auth.resolver {
+                match resolver.resolve(&tenant).await {
+                    Ok(resolved) => {
+                        req.extensions_mut().insert(resolved);
+                    }
+                    Err(error) => return store_unavailable(error),
+                }
+            }
             req.extensions_mut().insert(tenant);
             let response = next.run(req).await;
             match session {
@@ -351,6 +383,17 @@ async fn require_bearer(
     }
 }
 
+/// The state store is down: refuse with a retryable status rather than
+/// treat the bearer as unknown, which would send the host to sign in again.
+fn store_unavailable(error: crate::store::StoreError) -> Response {
+    tracing::error!(%error, "mcp request refused: state store unavailable");
+    let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    response
+}
+
 fn browser_navigation(headers: &axum::http::HeaderMap) -> bool {
     if let Some(mode) = headers.get("sec-fetch-mode") {
         return mode == "navigate";
@@ -388,7 +431,7 @@ fn unauthorized(cfg: &Config) -> Response {
     );
     let body = serde_json::json!({
         "error": "unauthorized",
-        "message": "A bearer token for connect.pay.sh is required.",
+        "message": "A bearer token for mcp.pay.sh is required.",
     });
     let mut response = (StatusCode::UNAUTHORIZED, axum::Json(body)).into_response();
     response.headers_mut().insert(
@@ -431,7 +474,7 @@ pub(crate) mod tests {
             .finish();
         for mode in [Some("navigate"), None] {
             let mut request = axum::http::Request::builder()
-                .uri(format!("/mcp?{query}"))
+                .uri(format!("/connect?{query}"))
                 .header(header::ACCEPT, "text/html");
             if let Some(mode) = mode {
                 request = request.header("sec-fetch-mode", mode);
@@ -506,7 +549,7 @@ pub(crate) mod tests {
         ] {
             let mut request = axum::http::Request::builder()
                 .method(method)
-                .uri(format!("/mcp?{query}"))
+                .uri(format!("/connect?{query}"))
                 .header(header::ACCEPT, accept);
             if let Some(mode) = mode {
                 request = request.header("sec-fetch-mode", mode);
@@ -527,7 +570,7 @@ pub(crate) mod tests {
         }
         // Valid authentication bypasses even malformed advisory context.
         let mut baseline = None;
-        for path in ["/mcp", "/mcp?resource_uri=javascript:bad"] {
+        for path in ["/connect", "/connect?resource_uri=javascript:bad"] {
             let response = app
                 .clone()
                 .oneshot(
@@ -552,6 +595,15 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn app_with_tenants(tenants: Arc<crate::tenants::TenantRegistry>) -> Router {
+        let kv = crate::store::Kv::memory();
+        let context = Arc::new(
+            crate::tenants::CloudContext::new(tenants, Arc::new(crate::tenants::FixedHistory(0)))
+                .with_owner_signing(crate::tenants::OwnerSigning {
+                    approvals: crate::approval::Approvals::new(kv.clone()),
+                    grants: crate::grants::Grants::new(kv),
+                    pages_url: "https://connect.test/".to_string(),
+                }),
+        );
         router(
             Auth {
                 cfg: Arc::new(Config::new(
@@ -560,8 +612,9 @@ pub(crate) mod tests {
                 )),
                 oauth: None,
                 pages_url: Some("https://pay.test".to_string()),
+                resolver: Some(context.clone()),
             },
-            Arc::new(crate::tenants::CloudContext::new(tenants)),
+            context,
         )
     }
 
@@ -582,7 +635,7 @@ pub(crate) mod tests {
     ) -> (StatusCode, axum::http::HeaderMap, String) {
         let mut req = Request::builder()
             .method(Method::POST)
-            .uri("/mcp")
+            .uri("/connect")
             .header(header::HOST, "cloud.test")
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "application/json, text/event-stream");
@@ -676,8 +729,12 @@ pub(crate) mod tests {
                 cfg: Arc::new(cfg),
                 oauth: None,
                 pages_url: None,
+                resolver: None,
             },
-            Arc::new(crate::tenants::CloudContext::new(Arc::default())),
+            Arc::new(crate::tenants::CloudContext::new(
+                Arc::default(),
+                Arc::new(crate::tenants::FixedHistory(0)),
+            )),
         );
         let (status, headers, _) = mcp_post(&app, None, None, INIT).await;
         assert_eq!(status, StatusCode::OK);
@@ -694,7 +751,7 @@ pub(crate) mod tests {
         let app = app();
         let req = Request::builder()
             .method(Method::POST)
-            .uri("/mcp")
+            .uri("/connect")
             .header(header::HOST, "cloud.test")
             .header(header::AUTHORIZATION, "tok-alpha")
             .header(header::CONTENT_TYPE, "application/json")
@@ -763,7 +820,7 @@ pub(crate) mod tests {
         let app = app();
         let req = Request::builder()
             .method(Method::POST)
-            .uri("/mcp")
+            .uri("/connect")
             .header(header::HOST, "evil.example")
             .header(header::AUTHORIZATION, "Bearer tok-alpha")
             .header(header::CONTENT_TYPE, "application/json")

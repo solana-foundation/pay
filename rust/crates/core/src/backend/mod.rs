@@ -498,11 +498,20 @@ mod tests {
     #[test]
     fn software_backends_sign_raw_messages_at_any_version() {
         for b in backends() {
-            if b.custody() != Custody::Hardware {
+            // A pay.sh wallet is signed for by its owner, who approves
+            // transactions they can read: no raw message, version 0 at most.
+            let owner_approved = b.id() == "payconnect";
+            if b.custody() != Custody::Hardware && !owner_approved {
                 assert!(b.signs_raw_messages(), "{}", b.id());
                 assert_eq!(b.max_tx_version(), None, "{}", b.id());
             }
         }
+        let hosted = crate::remote::provider("payconnect").expect("registered");
+        assert!(!hosted.signs_raw_messages());
+        assert_eq!(
+            hosted.max_tx_version(),
+            Some(pay_kit::core::tx::TxVersion::V0)
+        );
     }
 
     #[test]

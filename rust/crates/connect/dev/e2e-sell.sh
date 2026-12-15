@@ -94,6 +94,7 @@ seller_usdc() {
 step "pay-connect on $CONNECT"
 CREATOR="pay_e2e_$(openssl rand -hex 8)"
 PAY_CONNECT_MCP=1 \
+PAY_CONNECT_STORE_URL=memory:// \
 PAY_CONNECT_MCP_TOKENS="$CREATOR" \
 PAY_CONNECT_SELL_KEYPAIR="$(cat "$TMP/operator.json")" \
 PAY_CONNECT_SELL_RPC_URL="$RPC" \

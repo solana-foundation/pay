@@ -38,8 +38,9 @@ static ALLOC: Counting = Counting;
 
 struct Seller;
 
+#[async_trait::async_trait]
 impl CreatorAuth for Seller {
-    fn authenticate(&self, _: &str) -> Result<Creator, CreatorError> {
+    async fn authenticate(&self, _: &str) -> Result<Creator, CreatorError> {
         Ok(Creator {
             subject: "sub_seller".into(),
             wallet: "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU".into(),

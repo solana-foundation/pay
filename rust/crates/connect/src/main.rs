@@ -41,6 +41,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .public_url
         .clone()
         .unwrap_or_else(|| format!("http://{}:{}", args.bind, args.port));
+    #[cfg(feature = "mcp")]
+    let state = {
+        let store = pay_connect::store::from_env().await?;
+        let state = AppState::with_store(public_url.clone(), store.kv, store.cookies);
+        if store.durable {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            state.grants().mark_durable_since(now_secs).await?;
+            info!("state store connected");
+            let kv = state.grants().kv().clone();
+            if kv.is_rotating() {
+                // In the background: the pass reads every record, and the
+                // service is correct meanwhile because it opens records
+                // sealed with either secret.
+                tokio::spawn(async move {
+                    match kv.reseal().await {
+                        Ok(done) => info!(
+                            scanned = done.scanned,
+                            resealed = done.resealed,
+                            unreadable = done.unreadable,
+                            "reseal pass finished. PAY_CONNECT_SECRET_PREVIOUS can be \
+                             removed only if every instance was already running the \
+                             new PAY_CONNECT_SECRET when this instance started; \
+                             otherwise restart once more and wait for this line again"
+                        ),
+                        Err(error) => tracing::error!(
+                            %error,
+                            "resealing stopped early: keep PAY_CONNECT_SECRET_PREVIOUS \
+                             and restart to try again"
+                        ),
+                    }
+                });
+            }
+        }
+        state
+    };
+    #[cfg(not(feature = "mcp"))]
     let state = AppState::new(public_url.clone());
     let state = match std::env::var("PAY_CONNECT_PAGES_URL")
         .ok()
@@ -60,7 +98,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             info!(
                 static_tokens = cfg.token_count(),
                 allowed_hosts = ?cfg.allowed_hosts,
-                "MCP connector enabled at /mcp with its OAuth server"
+                "MCP connector enabled at /connect with its OAuth server"
             );
             if let Some(tenant) = cfg.anonymous_tenant() {
                 tracing::warn!(
@@ -83,8 +121,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(cfg) => {
             info!(
                 app_id = %cfg.app_id,
-                signer_id = %cfg.signer_id,
-                policy = cfg.policy_id.as_deref().unwrap_or("none"),
                 api = %cfg.api_base,
                 jwks = %cfg.jwks_url,
                 "Privy login enabled on the consent page"

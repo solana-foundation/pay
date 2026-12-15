@@ -4431,13 +4431,18 @@ mod tests {
         for entry in std::fs::read_dir(repo.join(".github/workflows")).unwrap() {
             build_scripts.push(entry.unwrap().path());
         }
+        // The one command allowed to: CI's lint of pay-connect alone, which
+        // builds no pay binary.
+        const OTHER_PACKAGE: &str = "-p pay-connect --no-default-features";
         for path in build_scripts {
             let text = std::fs::read_to_string(&path).unwrap();
-            assert!(
-                !text.contains("--no-default-features"),
-                "{} builds pay without its default features",
-                path.display()
-            );
+            for line in text.lines().filter(|l| l.contains("--no-default-features")) {
+                assert!(
+                    line.contains(OTHER_PACKAGE),
+                    "{} builds pay without its default features: {line}",
+                    path.display()
+                );
+            }
         }
     }
 

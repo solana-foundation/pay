@@ -6,20 +6,25 @@ The hosted half of pay. One axum server, a separately deployed frontend, and fou
   pattern. The CLI follows a redirect to the shared `/connect` page, the user
   signs in with Privy, and the CLI redeems a one-time code with PKCE for a
   tenant-scoped pay-connect token.
-- **Funding**: the pages app's `/onramp` page buys USDC with a card through Coinflow for
-  any address, used by the TUI and the web flow alike.
-- **The MCP connector**: `/mcp` serves the pay tools over streamable HTTP
+- **Funding**: the pages app's `/connect` page buys credits with a card through
+  Coinflow (configured in `pay-web-ui`), used by the TUI and the web flow alike.
+- **The MCP connector**: `/connect` serves the pay tools over streamable HTTP
   to hosts like Grok, Claude and Cursor, behind an OAuth 2.1 authorization
   server this crate implements (`/.well-known/*`, `/oauth/*`).
-- **Tenants**: a connector subject bound to a wallet and a spending policy.
-  With Privy configured, the consent page signs the user in with Privy and
-  the user's Privy wallet (pay's key as an additional signer) is the
-  tenant's wallet. Privy operator credentials stay in pay-connect and are
-  never returned to the browser or CLI.
+- **Tenants**: a connector subject bound to a wallet. With Privy
+  configured, the consent page signs the user in with Privy and the user's
+  embedded wallet, created in their browser, is the tenant's wallet. Its
+  owner is the only signer: pay-connect holds no key for it, and every
+  payment is approved by the owner on connect.pay.sh (ADR 0004).
 
-Everything below runs locally. State is in memory and lost on restart.
+**State.** `PAY_CONNECT_STORE_URL` is required: a `rediss://` URL in
+production (with `PAY_CONNECT_STORE_CA_PEM` for Memorystore, and
+`PAY_CONNECT_SECRET`, 32+ bytes, which seals every stored record and signs
+cookies), or `memory://` locally, where state is lost on restart. The design,
+including revocation and the connections API, is in
+[ADR 0003](../../../docs/adr/0003-connect-durable-state-and-revocation.md).
 
-The hosted `/mcp` connector does not expose or dispatch `sell_inference`.
+The hosted `/connect` connector does not expose or dispatch `sell_inference`.
 That tool remains available through local `pay mcp`; the `pay sell` CLI
 commands and seller HTTP endpoints are separate and remain enabled.
 
@@ -35,7 +40,7 @@ adding the connector to Claude Code, authenticating through the consent page,
 `pay setup --backend connect`, and `pay topup` with a card. `--public-url`
 sets the issuer and allowed hosts for a tunnel, which Grok needs.
 
-Environment: `PAY_CONNECT_MCP=1` mounts `/mcp` and the OAuth server;
+Environment: `PAY_CONNECT_MCP=1` mounts `/connect` and the OAuth server;
 `PAY_CONNECT_MCP_TOKENS` adds comma-separated static bearer tokens;
 `PAY_CONNECT_MCP_ALLOWED_HOSTS` overrides the `Host` allowlist derived from
 the public URL. Coinflow checkout configuration and APIs live in `pay-web-ui`.
@@ -45,14 +50,11 @@ the public URL. Coinflow checkout configuration and APIs live in `pay-web-ui`.
 here); it defaults to `https://pay.sh`.
 
 Privy login on the consent page needs, from dashboard.privy.io:
-`PRIVY_APP_ID` and `PRIVY_APP_SECRET` (App settings),
-`PRIVY_AUTHORIZATION_PRIVATE_KEY` (a `wallet-auth:…` P-256 private key) and
-`PRIVY_SIGNER_ID` (the key quorum registered for its public key; the
-dashboard's Authorization keys page creates both, or `POST /v1/key_quorums`
-with a locally generated key). Token signatures are checked against the
-app's JWKS, fetched once at startup from auth.privy.io (`PRIVY_JWKS_URL` to
-override, or `PRIVY_VERIFICATION_KEY` for a single PEM). Optional:
-`PRIVY_POLICY_ID` to attach a wallet policy to wallets pay-connect creates,
+`PRIVY_APP_ID` and `PRIVY_APP_SECRET` (App settings). The secret is used to
+read a user and their wallet; pay-connect has no authorization key and no
+key quorum. Token signatures are checked against the app's JWKS, fetched
+once at startup from auth.privy.io (`PRIVY_JWKS_URL` to override, or
+`PRIVY_VERIFICATION_KEY` for a single PEM). Optional:
 `PRIVY_API_BASE_URL` for a mock. The dashboard must also list the server's
 origin under allowed origins. Put them in the repo-root `.env`; `dev/run.sh`
 loads it.

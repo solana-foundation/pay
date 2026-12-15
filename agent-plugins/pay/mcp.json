@@ -3,7 +3,7 @@
   "mcpServers": {
     "pay": {
       "type": "streamable-http",
-      "url": "https://connect.pay.sh/mcp"
+      "url": "https://mcp.pay.sh/connect"
     }
   }
 }

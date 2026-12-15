@@ -28,6 +28,7 @@
 //! for a dozen custody providers, so an implementation is usually a thin
 //! wrapper over one of those.
 
+pub mod delegated;
 #[cfg(feature = "ledger")]
 pub mod ledger;
 pub mod openfort;
@@ -54,9 +55,18 @@ static PROVIDERS: &[&dyn RemoteProvider] = &[
     &ledger::Ledger,
 ];
 
+/// A backend an account can be on without a user ever choosing it: the
+/// process embedding pay supplies its signer. Resolvable by id, absent from
+/// [`providers`], so no menu or `--backend` flag offers it.
+static EMBEDDED: &dyn RemoteProvider = &delegated::Delegated;
+
 /// Look up a backend by id (`openfort`), or `None` if unregistered.
 pub fn provider(id: &str) -> Option<&'static dyn RemoteProvider> {
-    PROVIDERS.iter().copied().find(|p| p.id() == id)
+    PROVIDERS
+        .iter()
+        .copied()
+        .chain(std::iter::once(EMBEDDED))
+        .find(|p| p.id() == id)
 }
 
 /// Every registered backend id, for CLI help and error messages.
