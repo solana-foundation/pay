@@ -92,8 +92,11 @@ pub enum WhenFull {
 /// The result of [`Backend::zset_admit`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Admitted {
-    /// The member is in the set; these members were dropped to make room.
-    Added { evicted: Vec<String> },
+    /// The member is in the set. `over_cap` names the lowest-scored other
+    /// members beyond the cap, lowest first. They are **still in the set**:
+    /// the caller removes each one after ending what it stands for, so a
+    /// member never leaves the set while it is still live.
+    Added { over_cap: Vec<String> },
     /// The set was full and refuses newcomers.
     Full,
 }
@@ -129,9 +132,19 @@ pub trait Backend: Send + Sync {
     /// At most [`MAX_BATCH_KEYS`] keys.
     async fn delete(&self, keys: &[String]) -> Result<(), StoreError>;
     /// In one step: drop expired members, then add `member` unless the set
-    /// is full and refuses, dropping the lowest-scored other members while
-    /// it is over its cap.
+    /// is full and refuses, and report the lowest-scored other members that
+    /// are over its cap (see [`Admitted::Added`]).
     async fn zset_admit(&self, admit: ZsetAdmit<'_>) -> Result<Admitted, StoreError>;
+    /// Replace `key`'s value only while it still holds `expected`, keeping
+    /// its expiry; true when replaced. Of two concurrent replacements of
+    /// the same value, one wins.
+    async fn replace(&self, key: &str, expected: &[u8], value: &[u8]) -> Result<bool, StoreError>;
+    /// Move `key`'s expiry later, never earlier; false when the key is absent.
+    async fn extend(&self, key: &str, expires_at: u64) -> Result<bool, StoreError>;
+    /// One page of the names of keys that hold bytes (records; not sets or
+    /// counters), starting at `cursor` (0 for the first page). A key present
+    /// for the whole scan is returned at least once.
+    async fn scan(&self, cursor: u64, limit: usize) -> Result<Page, StoreError>;
     /// Members scored above `live_after`, lowest score first, at most `limit`.
     async fn zset_live(
         &self,
@@ -144,6 +157,37 @@ pub trait Backend: Send + Sync {
     /// most `max` events, including this one.
     async fn within_rate(&self, key: &str, window_ms: u64, max: u64) -> Result<bool, StoreError>;
 }
+
+/// One page of [`Backend::scan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page {
+    pub keys: Vec<String>,
+    /// The cursor of the next page; `None` after the last one.
+    pub next: Option<u64>,
+}
+
+/// What [`Kv::reseal`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Resealed {
+    /// Records read.
+    pub scanned: u64,
+    /// Records that were sealed with the previous secret and are now sealed
+    /// with the current one.
+    pub resealed: u64,
+    /// Values neither secret opens. A rate counter is one; anything else
+    /// here was unreadable before the pass and still is.
+    pub unreadable: u64,
+}
+
+/// Attempts [`Kv::update`] makes. Each retry means another writer changed
+/// the record in between; this many in a row is a fault, not contention.
+const UPDATE_ATTEMPTS: u32 = 8;
+/// Keys per [`Kv::reseal`] page: one batched read, well under [`MAX_BATCH_KEYS`].
+const RESEAL_PAGE_KEYS: usize = 256;
+/// Pages one [`Kv::reseal`] pass reads at most: 256 million keys, three
+/// orders of magnitude above what the per-subject quotas allow at launch.
+/// It bounds a cursor that never returns to its start.
+const RESEAL_PAGES_MAX: u32 = 1_000_000;
 
 /// Most keys one batched read or delete names. Every caller's batch is
 /// bounded well below this by a per-subject quota.
@@ -238,6 +282,99 @@ impl Kv {
         self.backend
             .set_new(key, &self.seal(key, record)?, expires_at)
             .await
+    }
+
+    /// Move `key`'s expiry later, never earlier; false when it is absent.
+    pub async fn extend(&self, key: &str, expires_at: u64) -> Result<bool, StoreError> {
+        self.backend.extend(key, expires_at).await
+    }
+
+    /// Change a record as a function of its current value, atomically:
+    /// `next` sees what is stored and returns what to store, or `None` to
+    /// leave it. A concurrent writer makes this read again, so of two
+    /// updates neither is lost. The record expires no earlier than
+    /// `expires_at`.
+    pub async fn update<T, F>(&self, key: &str, expires_at: u64, next: F) -> Result<(), StoreError>
+    where
+        T: Serialize + DeserializeOwned,
+        F: Fn(Option<&T>) -> Option<T>,
+    {
+        for _ in 0..UPDATE_ATTEMPTS {
+            let stored = self.backend.get(key).await?;
+            let current: Option<T> = stored
+                .as_deref()
+                .map(|sealed| self.open(key, sealed))
+                .transpose()?;
+            let Some(record) = next(current.as_ref()) else {
+                return Ok(());
+            };
+            let sealed = self.seal(key, &record)?;
+            let written = match &stored {
+                None => self.backend.set_new(key, &sealed, expires_at).await?,
+                Some(expected) => self.backend.replace(key, expected, &sealed).await?,
+            };
+            if written {
+                if stored.is_some() {
+                    // False only when the record expired this instant; the
+                    // next read then finds nothing, which is its meaning.
+                    self.backend.extend(key, expires_at).await?;
+                }
+                return Ok(());
+            }
+        }
+        Err(StoreError::Unavailable(format!(
+            "`{key}` changed under {UPDATE_ATTEMPTS} consecutive updates"
+        )))
+    }
+
+    /// Whether a previous secret is configured: a rotation is under way.
+    pub fn is_rotating(&self) -> bool {
+        self.sealer.has_previous()
+    }
+
+    /// Rewrite every record sealed with the previous secret under the
+    /// current one, keeping each record's expiry. After a pass that ran
+    /// once no process seals with the previous secret any more, that secret
+    /// opens nothing and can be retired.
+    pub async fn reseal(&self) -> Result<Resealed, StoreError> {
+        let mut done = Resealed::default();
+        let mut cursor = 0_u64;
+        for _ in 0..RESEAL_PAGES_MAX {
+            let page = self.backend.scan(cursor, RESEAL_PAGE_KEYS).await?;
+            // A scan's page size is a hint: split what it returned.
+            for keys in page.keys.chunks(RESEAL_PAGE_KEYS) {
+                let values = self.backend.get_many(keys).await?;
+                assert_eq!(
+                    values.len(),
+                    keys.len(),
+                    "backend answered a different batch"
+                );
+                for (key, sealed) in keys.iter().zip(values) {
+                    // Gone between the scan and the read: expired or consumed.
+                    let Some(sealed) = sealed else { continue };
+                    done.scanned += 1;
+                    match self.sealer.open_by(key.as_bytes(), &sealed) {
+                        Some((seal::SealedBy::Current, _)) => {}
+                        Some((seal::SealedBy::Previous, plain)) => {
+                            let resealed = self.sealer.seal(key.as_bytes(), &plain);
+                            // False when a writer replaced the record in
+                            // between: it wrote with the current secret.
+                            if self.backend.replace(key, &sealed, &resealed).await? {
+                                done.resealed += 1;
+                            }
+                        }
+                        None => done.unreadable += 1,
+                    }
+                }
+            }
+            match page.next {
+                Some(next) => cursor = next,
+                None => return Ok(done),
+            }
+        }
+        Err(StoreError::Unavailable(format!(
+            "the key scan did not finish within {RESEAL_PAGES_MAX} pages"
+        )))
     }
 
     /// Read and delete in one step.

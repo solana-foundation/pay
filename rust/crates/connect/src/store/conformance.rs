@@ -68,6 +68,106 @@ pub(crate) fn manual_clock() -> (Clock, Arc<AtomicU64>) {
     (Arc::new(move || read.load(Ordering::SeqCst)), now)
 }
 
+/// A store operation [`Faulty`] can be told to fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Op {
+    Get,
+    GetMany,
+    Set,
+    Delete,
+    ZsetRemove,
+}
+
+/// A memory backend that fails one kind of operation on keys with a given
+/// prefix while armed: what a store outage leaves behind, deterministically.
+pub(crate) struct Faulty {
+    inner: memory::MemoryBackend,
+    fault: std::sync::Mutex<Option<(Op, &'static str)>>,
+}
+
+impl Faulty {
+    pub(crate) fn new(clock: Clock) -> Self {
+        Self {
+            inner: memory::MemoryBackend::new(clock),
+            fault: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Fail every `op` on a key starting with `key_prefix` until [`Self::heal`].
+    pub(crate) fn fail(&self, op: Op, key_prefix: &'static str) {
+        *self.fault.lock().expect("no test panics holding this") = Some((op, key_prefix));
+    }
+
+    pub(crate) fn heal(&self) {
+        *self.fault.lock().expect("no test panics holding this") = None;
+    }
+
+    fn check<'a>(&self, op: Op, keys: impl IntoIterator<Item = &'a str>) -> Result<(), StoreError> {
+        let fault = *self.fault.lock().expect("no test panics holding this");
+        match fault {
+            Some((failing, prefix))
+                if failing == op && keys.into_iter().any(|key| key.starts_with(prefix)) =>
+            {
+                Err(StoreError::Unavailable("injected fault".to_string()))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Backend for Faulty {
+    async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        self.check(Op::Get, [key])?;
+        self.inner.get(key).await
+    }
+    async fn get_many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        self.check(Op::GetMany, keys.iter().map(String::as_str))?;
+        self.inner.get_many(keys).await
+    }
+    async fn set(&self, key: &str, value: &[u8], expires_at: u64) -> Result<(), StoreError> {
+        self.check(Op::Set, [key])?;
+        self.inner.set(key, value, expires_at).await
+    }
+    async fn set_new(&self, key: &str, value: &[u8], expires_at: u64) -> Result<bool, StoreError> {
+        self.inner.set_new(key, value, expires_at).await
+    }
+    async fn take(&self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.take(key).await
+    }
+    async fn delete(&self, keys: &[String]) -> Result<(), StoreError> {
+        self.check(Op::Delete, keys.iter().map(String::as_str))?;
+        self.inner.delete(keys).await
+    }
+    async fn zset_admit(&self, admit: ZsetAdmit<'_>) -> Result<Admitted, StoreError> {
+        self.inner.zset_admit(admit).await
+    }
+    async fn replace(&self, key: &str, expected: &[u8], value: &[u8]) -> Result<bool, StoreError> {
+        self.inner.replace(key, expected, value).await
+    }
+    async fn extend(&self, key: &str, expires_at: u64) -> Result<bool, StoreError> {
+        self.inner.extend(key, expires_at).await
+    }
+    async fn scan(&self, cursor: u64, limit: usize) -> Result<Page, StoreError> {
+        self.inner.scan(cursor, limit).await
+    }
+    async fn zset_live(
+        &self,
+        key: &str,
+        live_after: u64,
+        limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        self.inner.zset_live(key, live_after, limit).await
+    }
+    async fn zset_remove(&self, key: &str, member: &str) -> Result<(), StoreError> {
+        self.check(Op::ZsetRemove, [key])?;
+        self.inner.zset_remove(key, member).await
+    }
+    async fn within_rate(&self, key: &str, window_ms: u64, max: u64) -> Result<bool, StoreError> {
+        self.inner.within_rate(key, window_ms, max).await
+    }
+}
+
 /// Run `case` against the memory backend, then against Redis if available.
 /// Redis expires keys by its own clock, so cases only use the manual clock
 /// to compute absolute times, and wait for real time to pass where they
@@ -146,7 +246,7 @@ async fn a_capped_set_evicts_its_lowest_or_refuses() {
             let added = store
                 .zset_admit(admit(member, score, WhenFull::Refuse))
                 .await;
-            assert_eq!(added.unwrap(), Admitted::Added { evicted: vec![] });
+            assert_eq!(added.unwrap(), Admitted::Added { over_cap: vec![] });
         }
         assert_eq!(
             store
@@ -161,7 +261,7 @@ async fn a_capped_set_evicts_its_lowest_or_refuses() {
                 .zset_admit(admit("a", now + 40, WhenFull::Refuse))
                 .await
                 .unwrap(),
-            Admitted::Added { evicted: vec![] }
+            Admitted::Added { over_cap: vec![] }
         );
         assert_eq!(
             store
@@ -169,10 +269,26 @@ async fn a_capped_set_evicts_its_lowest_or_refuses() {
                 .await
                 .unwrap(),
             Admitted::Added {
-                evicted: vec!["b".to_string()]
+                over_cap: vec!["b".to_string()]
             },
             "the newcomer is never its own victim, even with the lowest score"
         );
+        assert_eq!(
+            store.zset_live("families", now, 10).await.unwrap(),
+            vec!["c".to_string(), "b".to_string(), "a".to_string()],
+            "a member over the cap stays until the caller removes it"
+        );
+        // Until then every admission names it again.
+        assert_eq!(
+            store
+                .zset_admit(admit("c", now + 5, WhenFull::EvictLowest))
+                .await
+                .unwrap(),
+            Admitted::Added {
+                over_cap: vec!["b".to_string()]
+            }
+        );
+        store.zset_remove("families", "b").await.unwrap();
         assert_eq!(
             store.zset_live("families", now, 10).await.unwrap(),
             vec!["c".to_string(), "a".to_string()]
@@ -213,7 +329,7 @@ async fn expired_members_make_room_first() {
                 .zset_admit(admit("new", now + 99, now + 10))
                 .await
                 .unwrap(),
-            Admitted::Added { evicted: vec![] },
+            Admitted::Added { over_cap: vec![] },
             "a member scored at or below live_after no longer counts"
         );
     })
@@ -270,4 +386,186 @@ async fn the_memory_backend_expires_by_its_injected_clock() {
     assert!(store.get("k").await.unwrap().is_some());
     now.store(start + 1_000, Ordering::SeqCst);
     assert!(store.get("k").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_replacement_needs_the_value_it_read_and_keeps_the_expiry() {
+    both(|store, clock| async move {
+        let expires_at = clock() + 400;
+        assert!(!store.replace("floor", b"1", b"2").await.unwrap(), "absent");
+        store.set("floor", b"1", expires_at).await.unwrap();
+        assert!(!store.replace("floor", b"0", b"2").await.unwrap(), "stale");
+        assert!(store.replace("floor", b"1", b"2").await.unwrap());
+        // Of two replacements of the same value, one wins.
+        let (first, second) = tokio::join!(
+            store.replace("floor", b"2", b"3"),
+            store.replace("floor", b"2", b"4")
+        );
+        assert_ne!(first.unwrap(), second.unwrap());
+        assert!(store.get("floor").await.unwrap().is_some());
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            store.get("floor").await.unwrap().is_none(),
+            "a replacement keeps the original expiry"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_expiry_only_moves_later() {
+    both(|store, clock| async move {
+        let now = clock();
+        assert!(
+            !store.extend("client", now + 60_000).await.unwrap(),
+            "absent"
+        );
+        store.set("client", b"v", now + 60_000).await.unwrap();
+        // An earlier time is ignored: the key outlives it.
+        assert!(store.extend("client", now + 200).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(store.get("client").await.unwrap().is_some());
+
+        store.set("short", b"v", clock() + 200).await.unwrap();
+        assert!(store.extend("short", clock() + 60_000).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            store.get("short").await.unwrap().is_some(),
+            "a later time extends"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_scan_pages_through_records_and_skips_sets_and_counters() {
+    both(|store, clock| async move {
+        let later = clock() + 60_000;
+        let mut expected = Vec::new();
+        for index in 0..25 {
+            let key = format!("record:{index:02}");
+            store.set(&key, b"v", later).await.unwrap();
+            expected.push(key);
+        }
+        store.within_rate("rate:x", 60_000, 5).await.unwrap();
+        store
+            .zset_admit(ZsetAdmit {
+                key: "set:x",
+                member: "m",
+                score: later,
+                live_after: clock(),
+                cap: 2,
+                when_full: WhenFull::Refuse,
+                expires_at: later,
+            })
+            .await
+            .unwrap();
+
+        let mut seen = std::collections::BTreeSet::new();
+        let mut cursor = 0;
+        // A scan of 27 keys ends long before this many pages.
+        for _ in 0..1_000 {
+            let page = store.scan(cursor, 10).await.unwrap();
+            seen.extend(page.keys);
+            match page.next {
+                Some(next) => cursor = next,
+                None => break,
+            }
+        }
+        // Redis stores a counter as a string, so it may list it; the set never is.
+        seen.remove("rate:x");
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), expected);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_update_reads_again_when_another_writer_got_there_first() {
+    both(|store, clock| async move {
+        let kv = Kv::new(store.clone(), Arc::new(Sealer::random()), clock.clone());
+        let later = clock() + 60_000;
+        let raise_to = |floor: u64| {
+            let kv = kv.clone();
+            async move {
+                kv.update::<u64, _>("floor", later, |current| match current {
+                    Some(current) if *current >= floor => None,
+                    _ => Some(floor),
+                })
+                .await
+            }
+        };
+        let (a, b, c) = tokio::join!(raise_to(300), raise_to(100), raise_to(200));
+        a.unwrap();
+        b.unwrap();
+        c.unwrap();
+        assert_eq!(kv.read::<u64>("floor").await.unwrap(), Some(300));
+        raise_to(250).await.unwrap();
+        assert_eq!(kv.read::<u64>("floor").await.unwrap(), Some(300));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_reseal_lets_the_previous_secret_be_retired() {
+    both(|store, clock| async move {
+        let old_secret = [7_u8; 32];
+        let new_secret = [9_u8; 32];
+        let sealer = |current: &[u8], previous: Option<&[u8]>| {
+            Arc::new(Sealer::from_secrets(current, previous).unwrap())
+        };
+        let before = Kv::new(store.clone(), sealer(&old_secret, None), clock.clone());
+        let rotating = Kv::new(
+            store.clone(),
+            sealer(&new_secret, Some(&old_secret)),
+            clock.clone(),
+        );
+        let after = Kv::new(store.clone(), sealer(&new_secret, None), clock.clone());
+        assert!(rotating.is_rotating() && !after.is_rotating());
+
+        let later = clock() + 60_000;
+        // More than one page of records, sealed before the rotation.
+        for index in 0..300 {
+            before
+                .write(&format!("old:{index}"), &index, later)
+                .await
+                .unwrap();
+        }
+        before
+            .write("short", &"gone soon", clock() + 300)
+            .await
+            .unwrap();
+        rotating.write("new", &"current", later).await.unwrap();
+        store.within_rate("rate:x", 60_000, 5).await.unwrap();
+        assert_eq!(
+            after.read::<u32>("old:0").await,
+            Err(StoreError::Corrupt),
+            "without the pass, retiring the secret loses the record"
+        );
+
+        let done = rotating.reseal().await.unwrap();
+        assert_eq!(done.resealed, 301);
+        assert!(done.scanned >= 302);
+
+        for index in [0_u32, 150, 299] {
+            assert_eq!(
+                after.read::<u32>(&format!("old:{index}")).await.unwrap(),
+                Some(index)
+            );
+        }
+        assert_eq!(
+            after.read::<String>("new").await.unwrap().as_deref(),
+            Some("current")
+        );
+        assert_eq!(
+            rotating.reseal().await.unwrap().resealed,
+            0,
+            "a second pass finds nothing"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            after.read::<String>("short").await.unwrap().is_none(),
+            "a resealed record keeps its expiry"
+        );
+    })
+    .await;
 }

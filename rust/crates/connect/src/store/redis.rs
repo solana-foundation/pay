@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use redis::aio::ConnectionManager;
 
-use super::{Admitted, Backend, MAX_BATCH_KEYS, StoreError, WhenFull, ZsetAdmit};
+use super::{Admitted, Backend, MAX_BATCH_KEYS, Page, StoreError, WhenFull, ZsetAdmit};
 
 /// Namespace and schema version of every key pay-connect writes.
 pub const KEY_PREFIX: &str = "pay-connect:v1:";
@@ -30,14 +30,13 @@ if not present and ARGV[5] == '1' and redis.call('ZCARD', KEYS[1]) >= cap then
   return false
 end
 redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
-local evicted = {}
+local over_cap = {}
 local over = redis.call('ZCARD', KEYS[1]) - cap
 if over > 0 then
   local lowest = redis.call('ZRANGE', KEYS[1], 0, over)
   for _, member in ipairs(lowest) do
-    if #evicted < over and member ~= ARGV[1] then
-      redis.call('ZREM', KEYS[1], member)
-      table.insert(evicted, member)
+    if #over_cap < over and member ~= ARGV[1] then
+      table.insert(over_cap, member)
     end
   end
 end
@@ -46,7 +45,25 @@ if redis.call('PTTL', KEYS[1]) < 0 then
 else
   redis.call('PEXPIREAT', KEYS[1], ARGV[6], 'GT')
 end
-return evicted
+return over_cap
+"#;
+
+/// See [`Backend::replace`]. KEYS[1] the record; ARGV expected, value.
+const REPLACE: &str = r#"
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  redis.call('SET', KEYS[1], ARGV[2], 'KEEPTTL')
+  return 1
+end
+return 0
+"#;
+
+/// See [`Backend::extend`]. KEYS[1] the key; ARGV expires_at.
+const EXTEND: &str = r#"
+if redis.call('EXISTS', KEYS[1]) == 0 then
+  return 0
+end
+redis.call('PEXPIREAT', KEYS[1], ARGV[1], 'GT')
+return 1
 "#;
 
 /// See [`Backend::within_rate`]. KEYS[1] the window counter; ARGV window_ms.
@@ -63,6 +80,8 @@ pub struct RedisBackend {
     connection: ConnectionManager,
     zset_admit: redis::Script,
     within_rate: redis::Script,
+    replace: redis::Script,
+    extend: redis::Script,
 }
 
 /// How to reach the store, from the environment.
@@ -107,6 +126,8 @@ impl RedisBackend {
             connection,
             zset_admit: redis::Script::new(ZSET_ADMIT),
             within_rate: redis::Script::new(WITHIN_RATE),
+            replace: redis::Script::new(REPLACE),
+            extend: redis::Script::new(EXTEND),
         };
         backend.check_eviction_policy().await?;
         Ok(backend)
@@ -246,8 +267,54 @@ impl Backend for RedisBackend {
             .await
             .map_err(unavailable)?;
         Ok(match reply {
-            Some(evicted) => Admitted::Added { evicted },
+            Some(over_cap) => Admitted::Added { over_cap },
             None => Admitted::Full,
+        })
+    }
+
+    async fn replace(&self, name: &str, expected: &[u8], value: &[u8]) -> Result<bool, StoreError> {
+        let replaced: u8 = self
+            .replace
+            .key(key(name))
+            .arg(expected)
+            .arg(value)
+            .invoke_async(&mut self.connection())
+            .await
+            .map_err(unavailable)?;
+        Ok(replaced == 1)
+    }
+
+    async fn extend(&self, name: &str, expires_at: u64) -> Result<bool, StoreError> {
+        let present: u8 = self
+            .extend
+            .key(key(name))
+            .arg(expires_at)
+            .invoke_async(&mut self.connection())
+            .await
+            .map_err(unavailable)?;
+        Ok(present == 1)
+    }
+
+    async fn scan(&self, cursor: u64, limit: usize) -> Result<Page, StoreError> {
+        assert!(limit > 0, "a page holds at least one key");
+        let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("MATCH")
+            .arg(format!("{KEY_PREFIX}*"))
+            .arg("COUNT")
+            .arg(limit)
+            .arg("TYPE")
+            .arg("string")
+            .query_async(&mut self.connection())
+            .await
+            .map_err(unavailable)?;
+        Ok(Page {
+            keys: keys
+                .into_iter()
+                .filter_map(|name| name.strip_prefix(KEY_PREFIX).map(str::to_string))
+                .collect(),
+            // Redis ends a scan by returning the cursor it started from.
+            next: (next != 0).then_some(next),
         })
     }
 

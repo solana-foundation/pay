@@ -6,9 +6,11 @@
 //!
 //! Keys are derived with HKDF-SHA256 from `PAY_CONNECT_SECRET`. A rotation
 //! sets the new secret and moves the old one to `PAY_CONNECT_SECRET_PREVIOUS`:
-//! records are written with the current key and read with either, and every
-//! record is rewritten within its own lifetime (90 days at most), after
-//! which the previous secret can be dropped.
+//! records are written with the current key and read with either. Records
+//! are not rewritten by being used, and some live for more than a year, so
+//! every start with a previous secret reseals the whole store
+//! ([`super::Kv::reseal`]). The previous secret can be dropped after a start
+//! that logged that pass finishing, once no process still seals with it.
 
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::hkdf;
@@ -95,15 +97,26 @@ impl Sealer {
         sealed
     }
 
+    /// Whether a previous secret is configured.
+    pub fn has_previous(&self) -> bool {
+        self.previous.is_some()
+    }
+
     /// The plaintext, or `None` when the record does not authenticate.
     pub fn open(&self, associated: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
+        self.open_by(associated, sealed).map(|(_, plain)| plain)
+    }
+
+    /// The plaintext and which secret sealed it, or `None` when the record
+    /// does not authenticate.
+    pub fn open_by(&self, associated: &[u8], sealed: &[u8]) -> Option<(SealedBy, Vec<u8>)> {
         if sealed.len() < HEADER_LEN + AES_256_GCM.tag_len() || sealed[0] != FORMAT_VERSION {
             return None;
         }
-        let key = match sealed[1] {
-            id if id == self.current.0 => &self.current.1,
+        let (by, key) = match sealed[1] {
+            id if id == self.current.0 => (SealedBy::Current, &self.current.1),
             id if self.previous.as_ref().is_some_and(|(p, _)| *p == id) => {
-                &self.previous.as_ref()?.1
+                (SealedBy::Previous, &self.previous.as_ref()?.1)
             }
             _ => return None,
         };
@@ -112,8 +125,15 @@ impl Sealer {
         let plain = key
             .open_in_place(nonce, Aad::from(associated), &mut body)
             .ok()?;
-        Some(plain.to_vec())
+        Some((by, plain.to_vec()))
     }
+}
+
+/// Which configured secret sealed a record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealedBy {
+    Current,
+    Previous,
 }
 
 /// MAC keys for browser cookies: cookies are signed with the current key

@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use super::{Admitted, Backend, Clock, MAX_BATCH_KEYS, StoreError, WhenFull, ZsetAdmit};
+use super::{Admitted, Backend, Clock, MAX_BATCH_KEYS, Page, StoreError, WhenFull, ZsetAdmit};
 
 /// Most keys held at once. Local runs and tests stay far below this; it
 /// only stops a runaway loop from exhausting the machine's memory.
@@ -177,18 +177,73 @@ impl Backend for MemoryBackend {
                 return Ok(Admitted::Full);
             }
             members.insert(admit.member.to_string(), admit.score);
-            let mut evicted = Vec::new();
-            while members.len() > admit.cap {
-                let lowest = members
-                    .iter()
-                    .filter(|(member, _)| member.as_str() != admit.member)
-                    .min_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)))
-                    .map(|(member, _)| member.clone())
-                    .expect("over cap means another member exists");
-                members.remove(&lowest);
-                evicted.push(lowest);
+            let over = members.len().saturating_sub(admit.cap);
+            let mut others: Vec<(&String, &u64)> = members
+                .iter()
+                .filter(|(member, _)| member.as_str() != admit.member)
+                .collect();
+            others.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
+            let over_cap = others
+                .into_iter()
+                .take(over)
+                .map(|(member, _)| member.clone())
+                .collect();
+            Ok(Admitted::Added { over_cap })
+        })
+    }
+
+    async fn replace(&self, key: &str, expected: &[u8], value: &[u8]) -> Result<bool, StoreError> {
+        self.with(|slots| match slots.live(key) {
+            Some(slot) => match &mut slot.value {
+                Value::Bytes(bytes) if bytes.as_slice() == expected => {
+                    *bytes = value.to_vec();
+                    Ok(true)
+                }
+                Value::Bytes(_) => Ok(false),
+                _ => Err(wrong_type(key)),
+            },
+            None => Ok(false),
+        })
+    }
+
+    async fn extend(&self, key: &str, expires_at: u64) -> Result<bool, StoreError> {
+        self.with(|slots| match slots.live(key) {
+            Some(slot) => {
+                // A slot with no expiry already outlives any time.
+                slot.expires_at = slot.expires_at.map(|at| at.max(expires_at));
+                Ok(true)
             }
-            Ok(Admitted::Added { evicted })
+            None => Ok(false),
+        })
+    }
+
+    async fn scan(&self, cursor: u64, limit: usize) -> Result<Page, StoreError> {
+        assert!(limit > 0, "a page holds at least one key");
+        self.with(|slots| {
+            let now = slots.now;
+            // The cursor is a position in key order. Like Redis's, it only
+            // promises keys that exist for the whole scan.
+            let mut names: Vec<&String> = slots
+                .map
+                .iter()
+                .filter(|(_, slot)| {
+                    matches!(slot.value, Value::Bytes(_))
+                        && slot.expires_at.is_none_or(|at| at > now)
+                })
+                .map(|(name, _)| name)
+                .collect();
+            names.sort();
+            let start = usize::try_from(cursor)
+                .unwrap_or(usize::MAX)
+                .min(names.len());
+            let end = start.saturating_add(limit).min(names.len());
+            Ok(Page {
+                keys: names[start..end]
+                    .iter()
+                    .map(|name| (*name).clone())
+                    .collect(),
+                next: (end < names.len()).then_some(end as u64),
+            })
         })
     }
 

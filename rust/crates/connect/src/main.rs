@@ -51,6 +51,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .as_secs();
             state.grants().mark_durable_since(now_secs).await?;
             info!("state store connected");
+            let kv = state.grants().kv().clone();
+            if kv.is_rotating() {
+                // In the background: the pass reads every record, and the
+                // service is correct meanwhile because it opens records
+                // sealed with either secret.
+                tokio::spawn(async move {
+                    match kv.reseal().await {
+                        Ok(done) => info!(
+                            scanned = done.scanned,
+                            resealed = done.resealed,
+                            unreadable = done.unreadable,
+                            "every record is sealed with the current secret; \
+                             PAY_CONNECT_SECRET_PREVIOUS can be removed once no \
+                             instance still runs with it as PAY_CONNECT_SECRET"
+                        ),
+                        Err(error) => tracing::error!(
+                            %error,
+                            "resealing stopped early: keep PAY_CONNECT_SECRET_PREVIOUS \
+                             and restart to try again"
+                        ),
+                    }
+                });
+            }
         }
         state
     };

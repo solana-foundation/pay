@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 use solana_pubkey::Pubkey;
 
 use crate::AppState;
+#[cfg(test)]
+use crate::grants::Adoption;
 use crate::grants::{Binding, GrantKind, GrantRecord, Grants};
 use crate::oauth::{
     FundNext, PrivyLogin, approve_with_cookie, approve_with_privy, privy_login,
@@ -175,16 +177,36 @@ impl Store {
         Ok(())
     }
 
-    /// Mint a pending link's code, bound to `session`, and only then consume
-    /// the link: of two concurrent approvals, the one that loses the take
-    /// mints nothing. The caller has checked the session is live; a
-    /// sign-out after that is caught when the code or its token is used.
+    /// [`Store::approve_under`] with the subject's epoch as it is now, for
+    /// tests that do not race a revocation.
+    #[cfg(test)]
     async fn approve(
         &self,
         id: &str,
         subject: String,
         session: Option<String>,
     ) -> Result<Option<(Pending, String)>, StoreError> {
+        let epoch = self.grants.epoch(&subject).await?;
+        self.approve_under(id, subject, session, epoch).await
+    }
+
+    /// Mint a pending link's code, bound to `session`, and only then consume
+    /// the link: of two concurrent approvals, the one that loses the take
+    /// mints nothing.
+    ///
+    /// `epoch` is the subject's epoch as [`Grants::live_session`] returned
+    /// it: read before the session was found live. A sign-out after that
+    /// check is caught when the code or its token is used, and a "revoke
+    /// everything" that raced the check replaces this epoch, so the code is
+    /// minted dead.
+    async fn approve_under(
+        &self,
+        id: &str,
+        subject: String,
+        session: Option<String>,
+        epoch: String,
+    ) -> Result<Option<(Pending, String)>, StoreError> {
+        assert!(!epoch.is_empty(), "an epoch is never empty");
         let Some(pending) = self.pending(id).await? else {
             return Ok(None);
         };
@@ -194,7 +216,7 @@ impl Store {
         let session = session.or_else(|| pending.session.clone());
         let code = random_token();
         let grant = Grant {
-            epoch: self.grants.epoch(&subject).await?,
+            epoch,
             subject,
             code_challenge: code_challenge.clone(),
             session,
@@ -247,7 +269,9 @@ impl Store {
 
     /// Redeem a link code for a CLI token of the subject it was approved
     /// for, while that subject still has a wallet. A code is single-use,
-    /// except that a store failure hands it back untouched.
+    /// except that a store failure leaves it usable: every check that reads
+    /// the store runs before the code is consumed, and a failure to issue
+    /// puts it back.
     async fn redeem(
         &self,
         code: &str,
@@ -257,40 +281,62 @@ impl Store {
         if code.len() > MAX_ID_LEN {
             return Err(ApiError::invalid_grant());
         }
+        let key = code_key(code);
         let grant = self
             .kv
-            .take::<Grant>(&code_key(code))
+            .read::<Grant>(&key)
             .await?
             .ok_or_else(ApiError::invalid_grant)?;
-        if self.kv.now() >= grant.expires_at_ms || pkce_challenge(verifier) != grant.code_challenge
-        {
-            return Err(ApiError::invalid_grant());
-        }
         let family = random_token();
-        let live = self
-            .grants
-            .is_live(Binding {
-                subject: &grant.subject,
-                epoch: &grant.epoch,
-                family: &family,
-                session: grant.session.as_deref(),
-            })
-            .await?;
-        if !live || tenants.get(&grant.subject).await?.is_none() {
+        let presented_rightly =
+            self.kv.now() < grant.expires_at_ms && pkce_challenge(verifier) == grant.code_challenge;
+        let redeemable = presented_rightly
+            && self
+                .grants
+                .is_live(Binding {
+                    subject: &grant.subject,
+                    epoch: &grant.epoch,
+                    family: &family,
+                    session: grant.session.as_deref(),
+                })
+                .await?
+            && tenants.get(&grant.subject).await?.is_some();
+        if !redeemable {
+            // Refused for what it is, not for an outage: the code is spent.
+            self.kv.backend().delete(std::slice::from_ref(&key)).await?;
             return Err(ApiError::invalid_grant());
         }
+        // Of two concurrent redemptions, one consumes the code.
+        let grant = self
+            .kv
+            .take::<Grant>(&key)
+            .await?
+            .ok_or_else(ApiError::invalid_grant)?;
         match self
             .issue_token(&grant.subject, grant.session.clone(), &grant.epoch, &family)
             .await
         {
             Ok(token) => Ok((grant.subject, token)),
             Err(error) => {
-                self.kv
-                    .write(&code_key(code), &grant, grant.expires_at_ms)
-                    .await?;
+                self.put_back(&key, &grant).await;
                 Err(error.into())
             }
         }
+    }
+
+    /// Store a consumed code again after issuing from it failed, so the
+    /// CLI can retry with it. The store has just failed, so this is tried
+    /// a few times; if it never lands the user runs `pay setup` again.
+    async fn put_back(&self, key: &str, grant: &Grant) {
+        for attempt in 1..=crate::oauth::PUT_BACK_ATTEMPTS {
+            match self.kv.write(key, grant, grant.expires_at_ms).await {
+                Ok(()) => return,
+                Err(error) => {
+                    tracing::warn!(%error, attempt, "could not restore a consumed link code");
+                }
+            }
+        }
+        tracing::error!("a link code was consumed and could not be restored");
     }
 
     /// Mint a CLI token as a new grant of `subject`.
@@ -569,12 +615,12 @@ pub async fn approve(
         );
         return Ok(response);
     }
-    if !crate::oauth::session_is_live(&state, &subject, &session).await? {
-        return Err(unknown_request());
-    }
+    let epoch = crate::oauth::live_session(&state, &subject, &session)
+        .await?
+        .ok_or_else(unknown_request)?;
     let (pending, code) = state
         .cli()
-        .approve(&id, subject.clone(), Some(session.id.clone()))
+        .approve_under(&id, subject.clone(), Some(session.id.clone()), epoch)
         .await?
         .ok_or_else(unknown_request)?;
     let mut response = Json(Decision {
@@ -810,9 +856,18 @@ mod tests {
     }
 
     async fn state() -> AppState {
-        let state = AppState::new("https://connect.test")
-            .with_pages_url("https://pages.test")
-            .with_privy(privy());
+        state_on(Kv::memory()).await
+    }
+
+    /// The test state over a given store, so a test can inject faults.
+    async fn state_on(kv: Kv) -> AppState {
+        let state = AppState::with_store(
+            "https://connect.test",
+            kv,
+            crate::store::CookieKeys::random(),
+        )
+        .with_pages_url("https://pages.test")
+        .with_privy(privy());
         let credentials = [
             (
                 "app_id".to_string(),
@@ -1387,6 +1442,54 @@ mod tests {
         );
     }
 
+    /// An outage while a code is being redeemed must not spend it: the CLI
+    /// retries with the same code once the store is back.
+    #[tokio::test]
+    async fn a_store_outage_leaves_a_link_code_redeemable() {
+        use crate::store::conformance::{Faulty, Op};
+        let clock = crate::store::system_clock();
+        let backend = std::sync::Arc::new(Faulty::new(clock.clone()));
+        let state = state_on(Kv::new(
+            backend.clone(),
+            std::sync::Arc::new(crate::store::Sealer::random()),
+            clock,
+        ))
+        .await;
+        let store = state.cli();
+        pending_link(&state, "link-1").await;
+        let (_, code) = store
+            .approve("link-1", SUBJECT.to_string(), None)
+            .await
+            .unwrap()
+            .expect("a pending link is approved");
+
+        // The revocation check cannot be read: nothing is consumed.
+        backend.fail(Op::GetMany, "epoch:");
+        assert!(
+            store
+                .redeem(&code, VERIFIER, state.tenants())
+                .await
+                .is_err()
+        );
+        // The grant cannot be stored: the consumed code is put back.
+        backend.fail(Op::Set, "grant:");
+        assert!(
+            store
+                .redeem(&code, VERIFIER, state.tenants())
+                .await
+                .is_err()
+        );
+        backend.heal();
+        assert!(store.redeem(&code, VERIFIER, state.tenants()).await.is_ok());
+        assert!(
+            store
+                .redeem(&code, VERIFIER, state.tenants())
+                .await
+                .is_err(),
+            "and it is still single-use"
+        );
+    }
+
     /// A top-up request is never approved as a link.
     #[tokio::test]
     async fn a_topup_request_cannot_be_approved_as_a_link() {
@@ -1448,14 +1551,20 @@ mod tests {
         let guest = issue(&store, SUBJECT, None).await;
         // Sign-out finished first: the session is tombstoned.
         store.grants.revoke_session("sess_a").await.unwrap();
-        assert!(!store.grants.adopt_session(SUBJECT, "sess_a").await.unwrap());
+        assert_eq!(
+            store.grants.adopt_session(SUBJECT, "sess_a").await.unwrap(),
+            Adoption::SessionSignedOut
+        );
         assert_eq!(
             store.authenticate(&guest).await.unwrap().as_deref(),
             Some(SUBJECT),
             "nothing adopted into a signed-out session"
         );
         // Control: a live session adopts them, and its sign-out ends them.
-        assert!(store.grants.adopt_session(SUBJECT, "sess_b").await.unwrap());
+        assert_eq!(
+            store.grants.adopt_session(SUBJECT, "sess_b").await.unwrap(),
+            Adoption::Adopted
+        );
         store.grants.revoke_session("sess_b").await.unwrap();
         assert!(store.authenticate(&guest).await.unwrap().is_none());
     }

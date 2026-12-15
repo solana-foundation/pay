@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::AppState;
-use crate::grants::{Binding, GrantKind, GrantRecord, Grants};
+use crate::grants::{Adoption, Binding, GrantKind, GrantRecord, Grants};
 use crate::mcp::Tenant;
 use crate::protocol::{ApiError, is_base64url_alphabet, random_token, sha256_hex};
 use crate::store::{Admitted, Kv, StoreError, WhenFull, ZsetAdmit, millis};
@@ -47,6 +47,11 @@ pub const REQUEST_TTL: Duration = Duration::from_secs(30 * 60);
 /// A registered client nobody has connected through yet is forgotten after
 /// a day; each grant issued through it keeps it until that grant expires.
 const CLIENT_IDLE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Writes tried to hand a consumed code or refresh token back after issuing
+/// from it failed. Each can wait out the store's two-second response
+/// timeout, so three add at most six seconds to a request that already
+/// failed.
+pub(crate) const PUT_BACK_ATTEMPTS: u32 = 3;
 /// Registrations and authorization requests are unauthenticated: these
 /// ceilings bound what a flood can make the store hold (at most about
 /// 90 000 pending requests of under a kilobyte each), while sitting far
@@ -338,6 +343,11 @@ impl TokenError {
             description: description.into(),
         }
     }
+    /// Whether the same request can succeed later: an outage or a full
+    /// quota, as opposed to a refusal of what was presented.
+    fn is_transient(&self) -> bool {
+        self.error == "temporarily_unavailable"
+    }
 }
 
 impl From<StoreError> for TokenError {
@@ -534,14 +544,25 @@ impl Store {
     }
 
     /// Keep a client registered for as long as a grant through it can live.
+    /// The registration's expiry only moves later: a short-lived grant (a
+    /// guest's) must not cut short a client that a longer-lived grant of
+    /// another user still refreshes through.
     async fn keep_client(&self, client: &Client, until: u64) -> Result<(), StoreError> {
-        self.kv
-            .write(
-                &client_key(&client.client_id),
-                &StoredClient::from(client),
-                until.saturating_add(millis(CLIENT_IDLE_TTL)),
-            )
-            .await
+        let key = client_key(&client.client_id);
+        let expires_at = until.saturating_add(millis(CLIENT_IDLE_TTL));
+        if self.kv.extend(&key, expires_at).await? {
+            return Ok(());
+        }
+        // The registration expired while this grant was being issued.
+        if !self
+            .kv
+            .write_new(&key, &StoredClient::from(client), expires_at)
+            .await?
+        {
+            // Someone else restored it in between: extend theirs.
+            self.kv.extend(&key, expires_at).await?;
+        }
+        Ok(())
     }
 
     // ── Authorization requests ─────────────────────────────────────────
@@ -591,19 +612,28 @@ impl Store {
         id: &str,
         subject: &str,
     ) -> Result<Option<(PendingAuthorization, String)>, StoreError> {
-        self.approve_in_session(id, subject, None).await
+        let epoch = self.grants.epoch(subject).await?;
+        self.approve_in_session(id, subject, None, epoch).await
     }
 
     /// [`Store::approve`], binding the code and every token derived from it
-    /// to the upstream login `session`, so signing it out ends them. The
-    /// caller has checked that the session is live; a sign-out after that
-    /// check is caught when the code or its tokens are used.
+    /// to the upstream login `session`, so signing it out ends them.
+    ///
+    /// `epoch` is the subject's epoch as [`Grants::live_session`] returned
+    /// it: read before the session was found live. A sign-out after that
+    /// check is caught when the code or its tokens are used, and a "revoke
+    /// everything" that raced the check replaces this epoch, so the code is
+    /// minted dead.
+    ///
+    /// [`Grants::live_session`]: crate::grants::Grants::live_session
     pub async fn approve_in_session(
         &self,
         id: &str,
         subject: &str,
         session: Option<&str>,
+        epoch: String,
     ) -> Result<Option<(PendingAuthorization, String)>, StoreError> {
+        assert!(!epoch.is_empty(), "an epoch is never empty");
         let Some(request) = self.pending(id).await? else {
             return Ok(None);
         };
@@ -624,7 +654,7 @@ impl Store {
             subject: subject.to_string(),
             scope: request.scope.clone(),
             session: session.map(str::to_string),
-            epoch: self.grants.epoch(subject).await?,
+            epoch,
             expires_at_ms: self.kv.now().saturating_add(millis(CODE_TTL)),
         };
         self.kv
@@ -680,7 +710,12 @@ impl Store {
     // ── Tokens ─────────────────────────────────────────────────────────
 
     /// Authorization-code grant with PKCE. The code is single-use whatever
-    /// the outcome, so a wrong verifier burns it.
+    /// the outcome, so a wrong verifier burns it; only a store failure
+    /// leaves it usable, because then nothing was decided.
+    ///
+    /// Every check that can fail on the store runs before the code is
+    /// consumed. After that, only issuing remains, and a failure there puts
+    /// the code back.
     pub async fn exchange_code(
         &self,
         client: &Client,
@@ -688,14 +723,59 @@ impl Store {
         code_verifier: &str,
         redirect_uri: Option<&str>,
     ) -> Result<TokenResponse, TokenError> {
+        let unknown = || TokenError::invalid_grant("unknown or already used code");
         if code.len() > MAX_ID_LEN {
-            return Err(TokenError::invalid_grant("unknown or already used code"));
+            return Err(unknown());
         }
-        let grant = self
-            .kv
-            .take::<CodeGrant>(&code_key(code))
-            .await?
-            .ok_or_else(|| TokenError::invalid_grant("unknown or already used code"))?;
+        let key = code_key(code);
+        let grant = self.kv.read::<CodeGrant>(&key).await?.ok_or_else(unknown)?;
+        if let Err(refused) = self.check_code(client, &grant, code_verifier, redirect_uri) {
+            self.kv.backend().delete(std::slice::from_ref(&key)).await?;
+            return Err(refused);
+        }
+        let family = random_token();
+        let live = self
+            .grants
+            .is_live(Binding {
+                subject: &grant.subject,
+                epoch: &grant.epoch,
+                family: &family,
+                session: grant.session.as_deref(),
+            })
+            .await?;
+        if !live {
+            self.kv.backend().delete(std::slice::from_ref(&key)).await?;
+            return Err(TokenError::invalid_grant("the approval has been revoked"));
+        }
+        // Of two concurrent exchanges, one consumes the code.
+        let grant = self.kv.take::<CodeGrant>(&key).await?.ok_or_else(unknown)?;
+        let issued = self
+            .issue(Issue {
+                client,
+                subject: &grant.subject,
+                scope: &grant.scope,
+                session: grant.session.as_deref(),
+                epoch: &grant.epoch,
+                family: &family,
+                existing: None,
+            })
+            .await;
+        if issued.as_ref().is_err_and(TokenError::is_transient) {
+            // Capacity and outages are transient: do not burn a valid code
+            // when no usable token pair could be stored.
+            self.put_back(&key, &grant, grant.expires_at_ms).await;
+        }
+        issued
+    }
+
+    /// Whether `grant` is the code this client may redeem with this verifier.
+    fn check_code(
+        &self,
+        client: &Client,
+        grant: &CodeGrant,
+        code_verifier: &str,
+        redirect_uri: Option<&str>,
+    ) -> Result<(), TokenError> {
         if self.kv.now() >= grant.expires_at_ms {
             return Err(TokenError::invalid_grant("the code has expired"));
         }
@@ -725,41 +805,7 @@ impl Store {
                 "code_verifier does not match code_challenge",
             ));
         }
-        let family = random_token();
-        let live = self
-            .grants
-            .is_live(Binding {
-                subject: &grant.subject,
-                epoch: &grant.epoch,
-                family: &family,
-                session: grant.session.as_deref(),
-            })
-            .await?;
-        if !live {
-            return Err(TokenError::invalid_grant("the approval has been revoked"));
-        }
-        let issued = self
-            .issue(Issue {
-                client,
-                subject: &grant.subject,
-                scope: &grant.scope,
-                session: grant.session.as_deref(),
-                epoch: &grant.epoch,
-                family: &family,
-                existing: None,
-            })
-            .await;
-        if issued
-            .as_ref()
-            .is_err_and(|error| error.error == "temporarily_unavailable")
-        {
-            // Capacity is transient; do not burn a valid code when no
-            // usable token pair could be stored.
-            self.kv
-                .write(&code_key(code), &grant, grant.expires_at_ms)
-                .await?;
-        }
-        issued
+        Ok(())
     }
 
     /// Refresh grant with rotation: the presented refresh token is retired
@@ -769,44 +815,47 @@ impl Store {
     /// names its family with no marker row kept for it. The family id only
     /// ever appears inside the family's own refresh tokens, so whoever can
     /// name it already holds one of them.
+    ///
+    /// The token is consumed only after every check that reads the store
+    /// has passed, so an outage during those checks leaves it untouched: a
+    /// retry after the store recovers is a refresh, not a reuse.
     pub async fn refresh(
         &self,
         client: &Client,
         refresh_token: &str,
     ) -> Result<TokenResponse, TokenError> {
-        let refused = || TokenError::invalid_grant("unknown or already used refresh token");
         if refresh_token.len() > MAX_ID_LEN {
-            return Err(refused());
-        }
-        let Some(record) = self
-            .kv
-            .take::<TokenRecord>(&token_key(refresh_token))
-            .await?
-        else {
-            if let Some(family) = family_of(refresh_token)
-                && self.grants.record(family).await?.is_some()
-            {
-                // A rotated-out token coming back means it leaked: end its family.
-                self.grants.revoke_family(family).await?;
-                tracing::warn!("refresh token reused; its grant family is revoked");
-            }
-            return Err(refused());
-        };
-        if record.kind != TokenKind::Refresh {
-            return Err(TokenError::invalid_grant("not a refresh token"));
-        }
-        if record.client_id != client.client_id {
             return Err(TokenError::invalid_grant(
-                "the token was issued to another client",
+                "unknown or already used refresh token",
             ));
         }
-        if self.kv.now() >= record.expires_at_ms {
-            return Err(TokenError::invalid_grant("the refresh token has expired"));
+        let key = token_key(refresh_token);
+        let Some(record) = self.kv.read::<TokenRecord>(&key).await? else {
+            return Err(self.reused(refresh_token).await?);
+        };
+        let refused = if record.kind != TokenKind::Refresh {
+            Some("not a refresh token")
+        } else if record.client_id != client.client_id {
+            Some("the token was issued to another client")
+        } else if self.kv.now() >= record.expires_at_ms {
+            Some("the refresh token has expired")
+        } else {
+            None
+        };
+        if let Some(why) = refused {
+            // A token presented wrongly is spent, as before it was read first.
+            self.kv.backend().delete(std::slice::from_ref(&key)).await?;
+            return Err(TokenError::invalid_grant(why));
         }
         if !self.grants.is_live(record.binding()).await? {
             return Err(TokenError::invalid_grant("the grant has been revoked"));
         }
         let existing = self.grants.record(&record.family).await?;
+        // Of two concurrent refreshes, one consumes the token; the other
+        // presented a token that is no longer current.
+        let Some(record) = self.kv.take::<TokenRecord>(&key).await? else {
+            return Err(self.reused(refresh_token).await?);
+        };
         let issued = self
             .issue(Issue {
                 client,
@@ -819,11 +868,40 @@ impl Store {
             })
             .await;
         if issued.is_err() {
-            self.kv
-                .write(&token_key(refresh_token), &record, record.expires_at_ms)
-                .await?;
+            self.put_back(&key, &record, record.expires_at_ms).await;
         }
         issued
+    }
+
+    /// The refusal for a refresh token that is not stored. One that names
+    /// a live family was rotated out and has come back, which means it
+    /// leaked: its family is revoked.
+    async fn reused(&self, refresh_token: &str) -> Result<TokenError, StoreError> {
+        if let Some(family) = family_of(refresh_token)
+            && self.grants.record(family).await?.is_some()
+        {
+            self.grants.revoke_family(family).await?;
+            tracing::warn!("refresh token reused; its grant family is revoked");
+        }
+        Ok(TokenError::invalid_grant(
+            "unknown or already used refresh token",
+        ))
+    }
+
+    /// Store a consumed credential again after issuing from it failed, so
+    /// the client can retry with it. The store has just failed, so this is
+    /// tried a few times; if it never lands the credential is lost and the
+    /// client must authorize again, which is logged.
+    async fn put_back<T: Serialize>(&self, key: &str, record: &T, expires_at_ms: u64) {
+        for attempt in 1..=PUT_BACK_ATTEMPTS {
+            match self.kv.write(key, record, expires_at_ms).await {
+                Ok(()) => return,
+                Err(error) => {
+                    tracing::warn!(%error, attempt, "could not restore a consumed credential");
+                }
+            }
+        }
+        tracing::error!("a credential was consumed and could not be restored");
     }
 
     /// Mint a token pair into `issue.family`, indexing the grant under its
@@ -1442,11 +1520,11 @@ pub async fn approve(
         }
         return Ok(response);
     }
-    if !session_is_live(&state, &subject, &session).await? {
-        return Err(unknown_request());
-    }
+    let epoch = live_session(&state, &subject, &session)
+        .await?
+        .ok_or_else(unknown_request)?;
     let (request, code) = store
-        .approve_in_session(&id, &subject, Some(&session.id))
+        .approve_in_session(&id, &subject, Some(&session.id), epoch)
         .await?
         .ok_or_else(unknown_request)?;
     tracing::info!(client_id = %request.client_id, %subject, "oauth authorization approved");
@@ -1529,6 +1607,30 @@ pub(crate) async fn session_is_live(
         return Ok(false);
     }
     state.grants().session_is_live(subject, session).await
+}
+
+/// The epoch to approve under when `session`, a Privy login of `subject`,
+/// may still approve: see [`crate::grants::Grants::live_session`].
+#[cfg(feature = "privy")]
+pub(crate) async fn live_session(
+    state: &AppState,
+    subject: &str,
+    session: &crate::tenants::LoginSession,
+) -> Result<Option<String>, StoreError> {
+    if state.privy().is_none() {
+        return Ok(None);
+    }
+    state.grants().live_session(subject, session).await
+}
+
+/// Without Privy no login session exists to approve.
+#[cfg(not(feature = "privy"))]
+pub(crate) async fn live_session(
+    _state: &AppState,
+    _subject: &str,
+    _session: &crate::tenants::LoginSession,
+) -> Result<Option<String>, StoreError> {
+    Ok(None)
 }
 
 /// Without Privy no login session exists to be live.
@@ -2044,14 +2146,29 @@ pub async fn link_complete(
     // to the session that attaches it and end when it signs out. They are
     // adopted before the wallet is bound, so a sign-out racing this link
     // either revokes them or leaves the guest without the wallet.
-    let adopted = session_is_live(&state, &subject, &session).await?
-        && state.grants().adopt_session(&guest, &session.id).await?;
-    if !adopted {
-        return Err(ApiError::new(
+    let signed_out = || {
+        ApiError::new(
             StatusCode::UNAUTHORIZED,
             "invalid_login",
             "You signed out before the wallet was linked. Sign in again.",
-        ));
+        )
+    };
+    if !session_is_live(&state, &subject, &session).await? {
+        return Err(signed_out());
+    }
+    match state.grants().adopt_session(&guest, &session.id).await? {
+        Adoption::Adopted => {}
+        Adoption::SessionSignedOut => return Err(signed_out()),
+        // An earlier attempt to link this connection was signed out, which
+        // revoked the connection's credentials. Attaching a wallet now would
+        // bring them back, so the app has to connect again instead.
+        Adoption::GuestRevoked => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "connection_ended",
+                "This connection was signed out before its wallet was linked. Connect the app again.",
+            ));
+        }
     }
     let mut linked = (*record).clone();
     linked.subject = guest.clone();
@@ -2213,8 +2330,9 @@ mod tests {
         let request = pending_for(client);
         let id = request.id.clone();
         store.create_pending(request).await.unwrap();
+        let epoch = store.grants.epoch(subject).await.unwrap();
         store
-            .approve_in_session(&id, subject, session)
+            .approve_in_session(&id, subject, session, epoch)
             .await
             .unwrap()
             .expect("a live request is approved")
@@ -2546,12 +2664,13 @@ mod tests {
         let guest = grant(&store, &client, "guest_1", None).await.unwrap();
 
         store.grants.revoke_session("sess_a").await.unwrap();
-        assert!(
-            !store
+        assert_eq!(
+            store
                 .grants
                 .adopt_session("guest_1", "sess_a")
                 .await
-                .unwrap()
+                .unwrap(),
+            Adoption::SessionSignedOut
         );
         assert!(
             live(&store, &guest.access_token).await,
@@ -2559,15 +2678,134 @@ mod tests {
         );
 
         // Control: a live session adopts them, and its sign-out ends them.
-        assert!(
+        assert_eq!(
             store
                 .grants
                 .adopt_session("guest_1", "sess_b")
                 .await
-                .unwrap()
+                .unwrap(),
+            Adoption::Adopted
         );
         store.grants.revoke_session("sess_b").await.unwrap();
         assert!(!live(&store, &guest.access_token).await);
+
+        // A later live session must not bring the signed-out tokens back.
+        assert_eq!(
+            store
+                .grants
+                .adopt_session("guest_1", "sess_c")
+                .await
+                .unwrap(),
+            Adoption::GuestRevoked
+        );
+        assert!(!live(&store, &guest.access_token).await);
+    }
+
+    /// A guest's grant lives a day, a signed-in one a month. Issuing the
+    /// short one through the same client must not make the registration
+    /// expire under the long one.
+    #[tokio::test]
+    async fn a_short_grant_does_not_cut_a_client_registration_short() {
+        let (store, now) = store_with_clock();
+        let client = register(&store).await;
+        let signed_in = grant(&store, &client, "sub_1", Some("sess_1"))
+            .await
+            .unwrap();
+        grant(&store, &client, "guest_1", None).await.unwrap();
+
+        advance(
+            &now,
+            GUEST_REFRESH_TTL + CLIENT_IDLE_TTL + Duration::from_secs(1),
+        );
+        assert!(
+            store.client(&client.client_id).await.unwrap().is_some(),
+            "the registration outlives the guest grant"
+        );
+        assert!(
+            store
+                .refresh(&client, &signed_in.refresh_token)
+                .await
+                .is_ok(),
+            "so the signed-in host still refreshes"
+        );
+    }
+
+    /// A store on a backend that fails on demand.
+    fn faulty_store() -> (Store, Arc<crate::store::conformance::Faulty>) {
+        let clock = crate::store::system_clock();
+        let backend = Arc::new(crate::store::conformance::Faulty::new(clock.clone()));
+        let kv = Kv::new(
+            backend.clone(),
+            Arc::new(crate::store::Sealer::random()),
+            clock,
+        );
+        (Store::new("https://cloud.test/", Grants::new(kv)), backend)
+    }
+
+    /// An outage during a refresh must not spend the refresh token: the
+    /// host retries with it once the store is back, and that retry must be
+    /// a refresh, not a reuse that revokes the whole connection.
+    #[tokio::test]
+    async fn a_store_outage_leaves_a_refresh_token_usable() {
+        use crate::store::conformance::Op;
+        let (store, backend) = faulty_store();
+        let client = register(&store).await;
+        let pair = issued_pair(&store, &client).await;
+
+        for (op, prefix, why) in [
+            (Op::GetMany, "epoch:", "the revocation check cannot be read"),
+            (Op::Get, "grant:", "the grant record cannot be read"),
+            (Op::Set, "grant:", "the rotated grant cannot be stored"),
+        ] {
+            backend.fail(op, prefix);
+            let refused = store
+                .refresh(&client, &pair.refresh_token)
+                .await
+                .expect_err(why);
+            assert!(refused.is_transient(), "{why}: {}", refused.description);
+        }
+        backend.heal();
+        let rotated = store
+            .refresh(&client, &pair.refresh_token)
+            .await
+            .expect("the same token refreshes after the outage");
+        assert!(live(&store, &rotated.access_token).await);
+        assert!(
+            store.refresh(&client, &pair.refresh_token).await.is_err(),
+            "and it is still single-use"
+        );
+    }
+
+    /// The same for an authorization code.
+    #[tokio::test]
+    async fn a_store_outage_leaves_a_code_redeemable() {
+        use crate::store::conformance::Op;
+        let (store, backend) = faulty_store();
+        let client = register(&store).await;
+        let code = code_for(&store, &client, "sub_1", None).await;
+
+        for (op, prefix) in [(Op::GetMany, "epoch:"), (Op::Set, "grant:")] {
+            backend.fail(op, prefix);
+            let refused = store
+                .exchange_code(&client, &code, VERIFIER, None)
+                .await
+                .expect_err("the store is failing");
+            assert!(refused.is_transient(), "{}", refused.description);
+        }
+        backend.heal();
+        assert!(
+            store
+                .exchange_code(&client, &code, VERIFIER, None)
+                .await
+                .is_ok()
+        );
+        assert!(
+            store
+                .exchange_code(&client, &code, VERIFIER, None)
+                .await
+                .is_err(),
+            "and it is still single-use"
+        );
     }
 
     #[tokio::test]
@@ -5539,6 +5777,15 @@ mod tests {
             Err(down())
         }
         async fn within_rate(&self, _: &str, _: u64, _: u64) -> Result<bool, StoreError> {
+            Err(down())
+        }
+        async fn replace(&self, _: &str, _: &[u8], _: &[u8]) -> Result<bool, StoreError> {
+            Err(down())
+        }
+        async fn extend(&self, _: &str, _: u64) -> Result<bool, StoreError> {
+            Err(down())
+        }
+        async fn scan(&self, _: u64, _: usize) -> Result<crate::store::Page, StoreError> {
             Err(down())
         }
     }

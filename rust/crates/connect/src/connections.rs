@@ -107,13 +107,18 @@ pub async fn revoke_all(
 ) -> Result<Response, ApiError> {
     let owner = signed_in(&state, &headers).await?;
     let subjects = state.tenants().wallet_subjects(&owner).await?;
-    for subject in &subjects {
-        state.grants().revoke_subject(subject).await?;
-    }
+    // The floor first, then the epochs: an approval reads its epoch before
+    // it checks its session (`Grants::live_session`). One that read an
+    // epoch replaced below is minted dead; one that reads the new epoch
+    // checks its session after this floor is stored, and is refused.
+    //
     // A second later than any token issued so far: issued-at is whole
     // seconds, and a sign-in in this same second must be refused too.
     let floor = unix_now().saturating_add(1);
     state.grants().sign_out_everywhere(&owner, floor).await?;
+    for subject in &subjects {
+        state.grants().revoke_subject(subject).await?;
+    }
     tracing::warn!(
         owner = %owner,
         subjects = subjects.len(),

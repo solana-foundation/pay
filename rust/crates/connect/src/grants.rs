@@ -16,6 +16,12 @@
 //! concurrently with a revocation is minted dead. Nothing here relies on
 //! finding and deleting every credential.
 //!
+//! An approval is minted under the epoch read *before* its login session
+//! was checked ([`Grants::live_session`]), and "revoke everything" raises
+//! the sign-out floor before it replaces epochs. Whichever way the two
+//! interleave, the approval either fails its session check or carries an
+//! epoch that the revocation then replaces.
+//!
 //! Each subject's grants are indexed in a capped sorted set per kind, which
 //! is what the connections page lists.
 
@@ -38,6 +44,10 @@ pub const MAX_LISTED_PER_KIND: usize = 64;
 /// The epoch of a subject that was never revoked.
 const FIRST_EPOCH: &str = "0";
 const TOMBSTONE: &str = "revoked";
+/// Login sessions that may attach a wallet to one guest. A link is retried
+/// after a failure, by the same person in another sign-in at most; past
+/// this the guest reconnects instead.
+const ADOPTIONS_MAX: usize = 4;
 /// Before this second (stored once, at the first start against a durable
 /// store), sign-outs were only remembered in process memory and are lost:
 /// a login session proven by an older token is refused.
@@ -91,6 +101,18 @@ pub struct Binding<'a> {
     pub epoch: &'a str,
     pub family: &'a str,
     pub session: Option<&'a str>,
+}
+
+/// How [`Grants::adopt_session`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Adoption {
+    /// The guest's grants now answer to the session, and are live.
+    Adopted,
+    /// The session is already signed out: it adopts nothing.
+    SessionSignedOut,
+    /// A session that adopted this guest earlier has signed out, or too
+    /// many have tried: the guest's grants are revoked and stay revoked.
+    GuestRevoked,
 }
 
 /// Grant bookkeeping and revocation over the durable store.
@@ -151,14 +173,29 @@ impl Grants {
             .unwrap_or_else(|| FIRST_EPOCH.to_string()))
     }
 
+    /// The epoch to mint an approval under, when `session` (a login of
+    /// `subject`) may still approve; `None` when it is signed out.
+    ///
+    /// The epoch is read before the session is checked, never after: see
+    /// the module documentation for why that order closes the race with
+    /// "revoke everything".
+    pub async fn live_session(
+        &self,
+        subject: &str,
+        session: &LoginSession,
+    ) -> Result<Option<String>, StoreError> {
+        let epoch = self.epoch(subject).await?;
+        if self.session_is_live(subject, session).await? {
+            Ok(Some(epoch))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Whether a credential issued under `binding` may still be used.
     pub async fn is_live(&self, binding: Binding<'_>) -> Result<bool, StoreError> {
         assert!(!binding.subject.is_empty() && !binding.family.is_empty());
-        let mut keys = vec![
-            epoch_key(binding.subject),
-            family_tombstone(binding.family),
-            adopted_key(binding.subject),
-        ];
+        let mut keys = vec![epoch_key(binding.subject), family_tombstone(binding.family)];
         if let Some(session) = binding.session {
             keys.push(session_tombstone(session));
         }
@@ -167,19 +204,32 @@ impl Grants {
         if epoch != binding.epoch || values[1].is_some() {
             return Ok(false);
         }
-        if binding.session.is_some() && values[3].is_some() {
-            return Ok(false);
+        match binding.session {
+            Some(_) => Ok(values[2].is_none()),
+            // A guest's session-less grants answer to every login that
+            // attached a wallet to the guest.
+            None => self.adopters_are_live(binding.subject).await,
         }
-        // A guest's session-less grants answer to the login that later
-        // attached a wallet to the guest.
-        match (&values[2], binding.session) {
-            (Some(adopted), None) => Ok(self
-                .kv
-                .read::<String>(&session_tombstone(adopted))
-                .await?
-                .is_none()),
-            _ => Ok(true),
-        }
+    }
+
+    /// Whether none of the login sessions that adopted the guest `subject`
+    /// has signed out. True for a guest nobody adopted.
+    async fn adopters_are_live(&self, subject: &str) -> Result<bool, StoreError> {
+        let adopters = self
+            .kv
+            .read::<Vec<String>>(&adopted_key(subject))
+            .await?
+            .unwrap_or_default();
+        assert!(
+            adopters.len() <= ADOPTIONS_MAX,
+            "adoptions are capped when written"
+        );
+        let tombstones: Vec<String> = adopters
+            .iter()
+            .map(|session| session_tombstone(session))
+            .collect();
+        let signed_out = self.kv.read_many::<String>(&tombstones).await?;
+        Ok(signed_out.iter().all(Option::is_none))
     }
 
     /// End one connection: every credential of `family`, now and later.
@@ -218,42 +268,71 @@ impl Grants {
     }
 
     /// Answer `subject`'s session-less grants (a guest's) to the login
-    /// `session` that attached a wallet: signing it out ends them. False,
-    /// adopting nothing, when that session is already signed out.
-    pub async fn adopt_session(&self, subject: &str, session: &str) -> Result<bool, StoreError> {
+    /// `session` that is attaching a wallet: signing it out ends them.
+    ///
+    /// Adoptions accumulate and are never replaced. A link that failed
+    /// after adopting can be retried in another session, but once any
+    /// adopter has signed out the guest's grants are revoked for good: a
+    /// later adoption must not bring them back.
+    pub async fn adopt_session(
+        &self,
+        subject: &str,
+        session: &str,
+    ) -> Result<Adoption, StoreError> {
         if self
             .kv
             .read::<String>(&session_tombstone(session))
             .await?
             .is_some()
         {
-            return Ok(false);
+            return Ok(Adoption::SessionSignedOut);
         }
+        let key = adopted_key(subject);
         self.kv
-            .write(
-                &adopted_key(subject),
-                &session.to_string(),
-                self.subject_state_expiry(),
-            )
+            .update::<Vec<String>, _>(&key, self.subject_state_expiry(), |adopters| {
+                let adopters = adopters.map(Vec::as_slice).unwrap_or_default();
+                if adopters.iter().any(|adopter| adopter == session)
+                    || adopters.len() >= ADOPTIONS_MAX
+                {
+                    return None;
+                }
+                let mut next = adopters.to_vec();
+                next.push(session.to_string());
+                Some(next)
+            })
             .await?;
-        // A sign-out between the check and the write is caught at use: the
-        // adopted session's tombstone is read with every guest grant.
-        Ok(true)
+        let adopters = self.kv.read::<Vec<String>>(&key).await?.unwrap_or_default();
+        if !adopters.iter().any(|adopter| adopter == session) {
+            // The list was full of other sessions.
+            return Ok(Adoption::GuestRevoked);
+        }
+        // Read after the write: a sign-out of any adopter, this one
+        // included, that raced the adoption is seen here and at every use.
+        if self.adopters_are_live(subject).await? {
+            Ok(Adoption::Adopted)
+        } else {
+            Ok(Adoption::GuestRevoked)
+        }
     }
 
     /// Refuse every login session of `subject` proven before `now_secs`:
-    /// "sign out everywhere".
+    /// "sign out everywhere". The floor only ever rises: of two overlapping
+    /// calls the later second wins whichever write lands last, so no
+    /// session signed out by one is let back in by the other.
     pub async fn sign_out_everywhere(
         &self,
         subject: &str,
         now_secs: u64,
     ) -> Result<(), StoreError> {
         self.kv
-            .write(
-                &floor_key(subject),
-                &now_secs.to_string(),
-                self.subject_state_expiry(),
-            )
+            .update::<String, _>(&floor_key(subject), self.subject_state_expiry(), |floor| {
+                match floor.map(|floor| floor.parse::<u64>()) {
+                    // An unreadable floor already refuses every session.
+                    Some(Err(_)) => None,
+                    Some(Ok(floor)) if floor >= now_secs => None,
+                    Some(Ok(_)) | None => Some(now_secs.to_string()),
+                }
+            })
             .await
     }
 
@@ -304,8 +383,13 @@ impl Grants {
 
     // ── The grant index ─────────────────────────────────────────────────
 
-    /// Index a new grant under its subject. A full index either drops the
-    /// subject's oldest grants of this kind, which are revoked, or refuses.
+    /// Index a new grant under its subject. A full index either gives up
+    /// the subject's oldest grants of this kind, which are revoked, or
+    /// refuses.
+    ///
+    /// A grant leaves the index only after its revocation is stored. If
+    /// that write fails, the old grant is still live, still listed and
+    /// still revocable, and the next admission tries again.
     pub async fn admit(
         &self,
         record: &GrantRecord,
@@ -316,11 +400,12 @@ impl Grants {
             cap <= MAX_LISTED_PER_KIND,
             "cap {cap} exceeds what a listing reads"
         );
+        let index = record.kind.index(&record.subject);
         let admitted = self
             .kv
             .backend()
             .zset_admit(ZsetAdmit {
-                key: &record.kind.index(&record.subject),
+                key: &index,
                 member: &record.family,
                 score: record.expires_at_ms,
                 live_after: self.kv.now(),
@@ -329,11 +414,28 @@ impl Grants {
                 expires_at: record.expires_at_ms,
             })
             .await?;
-        if let Admitted::Added { evicted } = &admitted {
-            for family in evicted {
+        let Admitted::Added { over_cap } = &admitted else {
+            return Ok(admitted);
+        };
+        let stored = async {
+            for family in over_cap {
                 self.revoke_family(family).await?;
+                // `revoke_family` unlists a grant that has a record; this
+                // also drops an entry whose record is already gone.
+                self.kv.backend().zset_remove(&index, family).await?;
             }
-            self.save(record).await?;
+            self.save(record).await
+        }
+        .await;
+        if let Err(error) = stored {
+            // The newcomer was never issued: leave no entry that would
+            // count against the subject's quota. Best effort, since the
+            // store is failing; an entry left behind lists nothing and
+            // expires with the grant it was for.
+            if let Err(cleanup) = self.kv.backend().zset_remove(&index, &record.family).await {
+                tracing::warn!(%cleanup, "could not unlist a grant that was not issued");
+            }
+            return Err(error);
         }
         Ok(admitted)
     }
@@ -491,13 +593,223 @@ mod tests {
             None,
             later,
         );
-        assert!(grants.adopt_session("guest_1", "sess_owner").await.unwrap());
+        assert_eq!(
+            grants.adopt_session("guest_1", "sess_owner").await.unwrap(),
+            Adoption::Adopted
+        );
         assert!(grants.is_live(binding(&guest)).await.unwrap());
         grants.revoke_session("sess_owner").await.unwrap();
         assert!(!grants.is_live(binding(&guest)).await.unwrap());
-        assert!(
-            !grants.adopt_session("guest_2", "sess_owner").await.unwrap(),
+        assert_eq!(
+            grants.adopt_session("guest_2", "sess_owner").await.unwrap(),
+            Adoption::SessionSignedOut,
             "a signed-out session adopts nothing"
+        );
+    }
+
+    /// A link that failed after adopting is retried in another session.
+    /// Once the first session has signed out, the guest's grants are
+    /// revoked, and the retry must not bring them back.
+    #[tokio::test]
+    async fn a_later_adoption_never_revives_a_signed_out_guest() {
+        let grants = Grants::new(Kv::memory());
+        let later = grants.kv.now() + 3_600_000;
+        let epoch = grants.epoch("guest_1").await.unwrap();
+        let guest = record("guest_1", "fam_g", epoch, None, later);
+
+        assert_eq!(
+            grants.adopt_session("guest_1", "sess_a").await.unwrap(),
+            Adoption::Adopted
+        );
+        // Retried while the first session is live: both now answer for it.
+        assert_eq!(
+            grants.adopt_session("guest_1", "sess_b").await.unwrap(),
+            Adoption::Adopted
+        );
+        assert!(grants.is_live(binding(&guest)).await.unwrap());
+
+        grants.revoke_session("sess_a").await.unwrap();
+        assert!(!grants.is_live(binding(&guest)).await.unwrap());
+        assert_eq!(
+            grants.adopt_session("guest_1", "sess_c").await.unwrap(),
+            Adoption::GuestRevoked
+        );
+        assert_eq!(
+            grants.adopt_session("guest_1", "sess_b").await.unwrap(),
+            Adoption::GuestRevoked,
+            "a session already on the list learns the guest is revoked"
+        );
+        assert!(!grants.is_live(binding(&guest)).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_guest_takes_a_bounded_number_of_adoptions() {
+        let grants = Grants::new(Kv::memory());
+        for index in 0..ADOPTIONS_MAX {
+            assert_eq!(
+                grants
+                    .adopt_session("guest_1", &format!("sess_{index}"))
+                    .await
+                    .unwrap(),
+                Adoption::Adopted
+            );
+        }
+        assert_eq!(
+            grants.adopt_session("guest_1", "sess_extra").await.unwrap(),
+            Adoption::GuestRevoked
+        );
+        // A session already on the list is not counted twice.
+        assert_eq!(
+            grants.adopt_session("guest_1", "sess_0").await.unwrap(),
+            Adoption::Adopted
+        );
+    }
+
+    /// Two overlapping "revoke everything" calls write their floors in
+    /// either order; the later second must win both ways.
+    #[tokio::test]
+    async fn the_sign_out_floor_never_moves_back() {
+        let grants = Grants::new(Kv::memory());
+        let session = |issued_at| LoginSession {
+            id: "s".to_string(),
+            issued_at,
+        };
+        grants.sign_out_everywhere("sub_a", 200).await.unwrap();
+        grants.sign_out_everywhere("sub_a", 150).await.unwrap();
+        assert!(
+            !grants
+                .session_is_live("sub_a", &session(180))
+                .await
+                .unwrap(),
+            "an older floor written later lets nothing back in"
+        );
+        assert!(
+            grants
+                .session_is_live("sub_a", &session(200))
+                .await
+                .unwrap()
+        );
+
+        let (low, high) = tokio::join!(
+            grants.sign_out_everywhere("sub_b", 300),
+            grants.sign_out_everywhere("sub_b", 400)
+        );
+        low.unwrap();
+        high.unwrap();
+        assert!(
+            !grants
+                .session_is_live("sub_b", &session(399))
+                .await
+                .unwrap()
+        );
+    }
+
+    /// The two orders in which an approval can meet "revoke everything":
+    /// floor first, then epoch. Either the approval's session check fails,
+    /// or what it mints carries an epoch that is then replaced.
+    #[tokio::test]
+    async fn an_approval_racing_revoke_everything_is_refused_or_minted_dead() {
+        let grants = Grants::new(Kv::memory());
+        let later = grants.kv.now() + 3_600_000;
+        let session = LoginSession {
+            id: "sess_1".to_string(),
+            issued_at: 100,
+        };
+
+        // The approval read its epoch and passed its session check before
+        // the revocation started.
+        let epoch = grants
+            .live_session("sub_a", &session)
+            .await
+            .unwrap()
+            .expect("the session is live");
+        grants.sign_out_everywhere("sub_a", 101).await.unwrap();
+        grants.revoke_subject("sub_a").await.unwrap();
+        let minted = record("sub_a", "fam_1", epoch, Some("sess_1"), later);
+        assert!(
+            !grants.is_live(binding(&minted)).await.unwrap(),
+            "minted under the replaced epoch"
+        );
+
+        // The approval starts between the revocation's two writes: the
+        // floor is stored, the epoch not yet replaced.
+        grants.sign_out_everywhere("sub_b", 101).await.unwrap();
+        assert!(
+            grants
+                .live_session("sub_b", &session)
+                .await
+                .unwrap()
+                .is_none(),
+            "the floor is already there to refuse it"
+        );
+        grants.revoke_subject("sub_b").await.unwrap();
+    }
+
+    /// Evicting the oldest grant must not unlist it before its revocation
+    /// is stored: a store failure in between would leave a live connection
+    /// nobody can see or revoke.
+    #[tokio::test]
+    async fn a_grant_stays_listed_until_its_revocation_is_stored() {
+        use crate::store::conformance::{Faulty, Op};
+        let clock = crate::store::system_clock();
+        let backend = std::sync::Arc::new(Faulty::new(clock.clone()));
+        let grants = Grants::new(Kv::new(
+            backend.clone(),
+            std::sync::Arc::new(crate::store::Sealer::random()),
+            clock,
+        ));
+        let now = grants.kv.now();
+        let epoch = grants.epoch("sub_a").await.unwrap();
+        let records: Vec<GrantRecord> = (0..3)
+            .map(|i| {
+                record(
+                    "sub_a",
+                    &format!("fam_{i}"),
+                    epoch.clone(),
+                    None,
+                    now + 1_000 + i,
+                )
+            })
+            .collect();
+        for r in &records[..2] {
+            grants.admit(r, 2, WhenFull::EvictLowest).await.unwrap();
+        }
+        let listed = |grants: Grants| async move {
+            grants
+                .list("sub_a")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.family)
+                .collect::<Vec<_>>()
+        };
+
+        backend.fail(Op::Set, "revoked:family:");
+        assert!(
+            grants
+                .admit(&records[2], 2, WhenFull::EvictLowest)
+                .await
+                .is_err()
+        );
+        backend.heal();
+        assert!(
+            grants.is_live(binding(&records[0])).await.unwrap(),
+            "the oldest grant was not revoked"
+        );
+        assert_eq!(
+            listed(grants.clone()).await,
+            vec!["fam_0".to_string(), "fam_1".to_string()],
+            "so it is still listed, and the grant that was not issued is not"
+        );
+
+        grants
+            .admit(&records[2], 2, WhenFull::EvictLowest)
+            .await
+            .unwrap();
+        assert!(!grants.is_live(binding(&records[0])).await.unwrap());
+        assert_eq!(
+            listed(grants.clone()).await,
+            vec!["fam_1".to_string(), "fam_2".to_string()]
         );
     }
 
