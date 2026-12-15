@@ -35,6 +35,10 @@ const TOKEN_2022_PROGRAM: Pubkey =
 const ASSOCIATED_TOKEN_PROGRAM: Pubkey =
     Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 
+/// Compute Budget `SetComputeUnitLimit` (tag, `u32`) and
+/// `SetComputeUnitPrice` (tag, `u64`): the two a payment sets, once each.
+const COMPUTE_UNIT_LIMIT: (u8, usize) = (2, 1 + 4);
+const COMPUTE_UNIT_PRICE: (u8, usize) = (3, 1 + 8);
 /// SPL Token and Token-2022 `TransferChecked`: tag, `u64` amount, `u8` decimals.
 const TRANSFER_CHECKED_TAG: u8 = 12;
 const TRANSFER_CHECKED_LEN: usize = 1 + 8 + 1;
@@ -82,6 +86,8 @@ pub enum Refusal {
     NotASigner,
     #[error("the wallet would pay the network fee; this wallet only pays through a sponsored fee")]
     WalletPaysFee,
+    #[error("the transaction could change the wallet account itself")]
+    WalletWritable,
     #[error("the transaction is already signed by someone else")]
     AlreadySigned,
     #[error("the transaction has {0} instructions, more than a payment needs")]
@@ -98,12 +104,17 @@ pub enum Refusal {
 
 /// Read `tx` as a payment from `wallet`, or refuse it.
 ///
-/// Accepted: compute-budget and memo instructions, creation of an associated
-/// token account funded by someone other than the wallet, and
-/// `TransferChecked` out of the wallet's own associated token account with
-/// the wallet as authority. The wallet must be a required signer, must not
-/// be the fee payer, and no other signer may have signed yet (the recent
-/// blockhash is replaced before signing, which would void their signature).
+/// Accepted: a compute-unit limit and price (once each), one memo naming no
+/// account, creation of an associated token account funded by someone other
+/// than the wallet, and `TransferChecked` out of the wallet's own associated
+/// token account with the wallet as authority. The wallet must be a
+/// read-only required signer, must not be the fee payer, and no other
+/// signer may have signed yet (the recent blockhash is replaced before
+/// signing, which would void their signature).
+///
+/// The page's decoder (`apps/connect/src/lib/transaction.ts`) applies the
+/// same rules to the same bytes. Where the two differ this one is the
+/// stricter, so nothing reaches the page that it would refuse.
 pub fn inspect(tx: &VersionedTransaction, wallet: &Pubkey) -> Result<Inspected, Refusal> {
     let keys = static_keys(&tx.message)?;
     let required = usize::from(tx.message.header().num_required_signatures);
@@ -118,6 +129,13 @@ pub fn inspect(tx: &VersionedTransaction, wallet: &Pubkey) -> Result<Inspected, 
     if signer_index == 0 {
         return Err(Refusal::WalletPaysFee);
     }
+    // Nothing a payment does needs to write to the wallet account. Signers
+    // come first in the keys, the read-only ones last among them.
+    let read_only_signers = usize::from(tx.message.header().num_readonly_signed_accounts);
+    let writable_signers = required.saturating_sub(read_only_signers);
+    if signer_index < writable_signers {
+        return Err(Refusal::WalletWritable);
+    }
     if tx.signatures.iter().any(|s| *s != Signature::default()) {
         return Err(Refusal::AlreadySigned);
     }
@@ -126,8 +144,9 @@ pub fn inspect(tx: &VersionedTransaction, wallet: &Pubkey) -> Result<Inspected, 
         return Err(Refusal::TooManyInstructions(instructions.len()));
     }
     let mut payments = Vec::new();
+    let mut seen = Seen::default();
     for instruction in instructions {
-        if let Some(payment) = inspect_instruction(instruction, keys, wallet)? {
+        if let Some(payment) = inspect_instruction(instruction, keys, wallet, &mut seen)? {
             payments.push(payment);
         }
     }
@@ -160,25 +179,42 @@ fn static_keys(message: &VersionedMessage) -> Result<&[Pubkey], Refusal> {
     }
 }
 
+/// The instructions a payment carries at most once.
+#[derive(Default)]
+struct Seen {
+    unit_limit: bool,
+    unit_price: bool,
+    memo: bool,
+}
+
+/// Mark `flag` seen, refusing a second occurrence.
+fn once(flag: &mut bool, twice: &'static str) -> Result<(), Refusal> {
+    if std::mem::replace(flag, true) {
+        return Err(Refusal::Instruction(twice));
+    }
+    Ok(())
+}
+
 /// The payment an instruction makes, `None` for one that moves nothing, or
 /// a refusal.
 fn inspect_instruction(
     instruction: &CompiledInstruction,
     keys: &[Pubkey],
     wallet: &Pubkey,
+    seen: &mut Seen,
 ) -> Result<Option<Payment>, Refusal> {
     let program = key_at(keys, instruction.program_id_index)?;
     if *program == COMPUTE_BUDGET_PROGRAM {
-        // It reads no account, so it can touch none.
-        if !instruction.accounts.is_empty() {
-            return Err(Refusal::Instruction(
-                "a compute-budget instruction names accounts",
-            ));
-        }
+        inspect_compute_budget(instruction, seen)?;
         return Ok(None);
     }
     if *program == MEMO_PROGRAM {
-        // A memo only records text; any account it names merely signs it.
+        // A memo that names accounts asks them to sign it; a payment's
+        // memo is only text.
+        if !instruction.accounts.is_empty() {
+            return Err(Refusal::Instruction("a memo that names accounts"));
+        }
+        once(&mut seen.memo, "more than one memo")?;
         return Ok(None);
     }
     if *program == ASSOCIATED_TOKEN_PROGRAM {
@@ -189,6 +225,30 @@ fn inspect_instruction(
         return inspect_transfer(instruction, keys, wallet, program).map(Some);
     }
     Err(Refusal::UnknownProgram(*program))
+}
+
+/// A compute-unit limit or price, each at most once. Any other
+/// compute-budget instruction is not one a payment sets.
+fn inspect_compute_budget(
+    instruction: &CompiledInstruction,
+    seen: &mut Seen,
+) -> Result<(), Refusal> {
+    // It reads no account, so it can touch none.
+    if !instruction.accounts.is_empty() {
+        return Err(Refusal::Instruction(
+            "a compute-budget instruction names accounts",
+        ));
+    }
+    let shape = (instruction.data.first().copied(), instruction.data.len());
+    if shape == (Some(COMPUTE_UNIT_LIMIT.0), COMPUTE_UNIT_LIMIT.1) {
+        return once(&mut seen.unit_limit, "the compute-unit limit is set twice");
+    }
+    if shape == (Some(COMPUTE_UNIT_PRICE.0), COMPUTE_UNIT_PRICE.1) {
+        return once(&mut seen.unit_price, "the compute-unit price is set twice");
+    }
+    Err(Refusal::Instruction(
+        "a compute-budget instruction other than a unit limit or price",
+    ))
 }
 
 /// Creating a token account for a recipient is part of paying them, as long
@@ -546,12 +606,39 @@ pub(crate) mod tests {
                 vec![budget_with_account, pay()],
             ),
             ("no payment at all", vec![budget(), memo("nothing")]),
+            ("two memos", vec![pay(), memo("one"), memo("two")]),
+            (
+                "a memo the wallet signs",
+                vec![pay(), {
+                    let mut ix = memo("signed");
+                    ix.accounts.push(AccountMeta::new_readonly(p.wallet, true));
+                    ix
+                }],
+            ),
+            (
+                "the compute-unit limit set twice",
+                vec![budget(), budget(), pay()],
+            ),
+            (
+                "a compute-budget instruction that is not a limit or price",
+                vec![
+                    Instruction {
+                        program_id: COMPUTE_BUDGET_PROGRAM,
+                        accounts: vec![],
+                        // RequestHeapFrame.
+                        data: vec![1, 0, 0, 4, 0],
+                    },
+                    pay(),
+                ],
+            ),
             (
                 "too many transfers",
                 (0..=PAYMENTS_MAX).map(|_| pay()).collect(),
             ),
             ("too many instructions", {
-                let mut all: Vec<Instruction> = (0..INSTRUCTIONS_MAX).map(|_| budget()).collect();
+                let mut all: Vec<Instruction> = (0..INSTRUCTIONS_MAX)
+                    .map(|_| create_account(&p.sponsor, &p.payee, Some(1)))
+                    .collect();
                 all.push(pay());
                 all
             }),
@@ -560,6 +647,69 @@ pub(crate) mod tests {
             let tx = unsigned(&p.sponsor, &instructions);
             assert!(inspect(&tx, &p.wallet).is_err(), "{what} must be refused");
         }
+    }
+
+    /// Each rule fires for its own reason, not because another happened to.
+    #[test]
+    fn refusals_name_the_rule_that_was_broken() {
+        let p = parties();
+        let pay = || transfer(&p.wallet, &p.payee, 50_000, &TOKEN_PROGRAM);
+        let refusal = |instructions: &[Instruction]| {
+            inspect(&unsigned(&p.sponsor, instructions), &p.wallet).unwrap_err()
+        };
+        let writable_wallet = {
+            let mut ix = pay();
+            ix.accounts[3] = AccountMeta::new(p.wallet, true);
+            ix
+        };
+        assert_eq!(refusal(&[writable_wallet]), Refusal::WalletWritable);
+        assert_eq!(
+            refusal(&[pay(), memo("one"), memo("two")]),
+            Refusal::Instruction("more than one memo")
+        );
+        assert_eq!(
+            refusal(&[budget(), budget(), pay()]),
+            Refusal::Instruction("the compute-unit limit is set twice")
+        );
+        let unknown = Pubkey::new_unique();
+        assert_eq!(
+            refusal(&[
+                pay(),
+                Instruction {
+                    program_id: unknown,
+                    accounts: vec![],
+                    data: vec![],
+                }
+            ]),
+            Refusal::UnknownProgram(unknown)
+        );
+        let mut approve = pay();
+        approve.data[0] = 4;
+        assert_eq!(
+            refusal(&[approve]),
+            Refusal::Instruction("a token instruction other than a checked transfer")
+        );
+        let mut foreign_source = pay();
+        foreign_source.accounts[0] = AccountMeta::new(Pubkey::new_unique(), false);
+        assert_eq!(
+            refusal(&[foreign_source]),
+            Refusal::Instruction(
+                "a transfer out of an account that is not the wallet's own for that token"
+            )
+        );
+        assert_eq!(
+            refusal(&[create_account(&p.wallet, &p.payee, Some(1)), pay()]),
+            // The wallet funds the account, which also makes it writable:
+            // that is caught first.
+            Refusal::WalletWritable
+        );
+        // A price and a limit together, once each, are a normal payment.
+        let price = Instruction {
+            program_id: COMPUTE_BUDGET_PROGRAM,
+            accounts: vec![],
+            data: vec![3, 1, 0, 0, 0, 0, 0, 0, 0],
+        };
+        assert!(inspect(&unsigned(&p.sponsor, &[budget(), price, pay()]), &p.wallet).is_ok());
     }
 
     #[test]
