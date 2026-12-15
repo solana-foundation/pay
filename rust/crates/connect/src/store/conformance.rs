@@ -75,6 +75,8 @@ pub(crate) enum Op {
     GetMany,
     Set,
     SetNew,
+    Replace,
+    Extend,
     Delete,
     ZsetRemove,
 }
@@ -145,9 +147,11 @@ impl Backend for Faulty {
         self.inner.zset_admit(admit).await
     }
     async fn replace(&self, key: &str, expected: &[u8], value: &[u8]) -> Result<bool, StoreError> {
+        self.check(Op::Replace, [key])?;
         self.inner.replace(key, expected, value).await
     }
     async fn extend(&self, key: &str, expires_at: u64) -> Result<bool, StoreError> {
+        self.check(Op::Extend, [key])?;
         self.inner.extend(key, expires_at).await
     }
     async fn scan(&self, cursor: u64, limit: usize) -> Result<Page, StoreError> {

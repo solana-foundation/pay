@@ -394,21 +394,18 @@ impl Approvals {
 
     /// Apply `step` to `wallet`'s approval `id`, atomically: `step` sees the
     /// stored approval and returns what to store and what to answer.
+    ///
+    /// The record keeps the expiry it was created with, which already
+    /// covers the retention window, so the transition is one write: a
+    /// decision that was stored is never answered with an error.
     async fn transition<R>(
         &self,
         id: &str,
         wallet: &str,
         step: impl Fn(&Approval) -> Result<(Option<Approval>, R), StepError>,
     ) -> Result<R, StepError> {
-        // Past the record's own expiry the write below only has to outlive
-        // the retention window.
-        let retain_until = self
-            .kv
-            .now()
-            .saturating_add(millis(APPROVAL_TTL))
-            .saturating_add(millis(RETAIN_AFTER_EXPIRY));
         self.kv
-            .update_with::<Approval, _, _>(&approval_key(id), retain_until, |stored| {
+            .revise_with::<Approval, _, _>(&approval_key(id), |stored| {
                 let Some(approval) = stored.filter(|approval| approval.wallet == wallet) else {
                     return (None, Err(StepError::Unknown));
                 };
@@ -811,11 +808,13 @@ mod tests {
             .await
             .unwrap();
 
+        // Everything a transition might do after its one write.
         backend.fail(Op::ZsetRemove, "approvals:");
         approvals
             .sign(&signed.id, &wallet, owner.sign(&message_of(&wire)))
             .await
             .expect("the signature is stored");
+        backend.fail(Op::Extend, "approval:");
         approvals
             .deny(&denied.id, &wallet)
             .await
@@ -834,6 +833,35 @@ mod tests {
         assert_eq!(outcome, Outcome::Denied);
         // Still indexed, but decided: nothing is left for the owner to do.
         assert!(approvals.pending(&wallet).await.unwrap().is_empty());
+    }
+
+    /// The other half: a decision that was not stored is an error, and the
+    /// approval is still the owner's to decide.
+    #[tokio::test]
+    async fn a_decision_that_cannot_be_stored_fails_and_leaves_it_pending() {
+        use crate::store::conformance::Op;
+        let (approvals, backend) = faulty();
+        let owner = owner(13);
+        let wallet = owner.wallet.to_string();
+        let (approval, transaction) = created(&approvals, &owner.wallet).await;
+        let signature = owner.sign(&transaction.message.serialize());
+
+        backend.fail(Op::Replace, "approval:");
+        assert!(matches!(
+            approvals.sign(&approval.id, &wallet, signature).await,
+            Err(StepError::Store(_))
+        ));
+        assert!(matches!(
+            approvals.deny(&approval.id, &wallet).await,
+            Err(StepError::Store(_))
+        ));
+        backend.heal();
+
+        assert_eq!(approvals.pending(&wallet).await.unwrap().len(), 1);
+        approvals
+            .sign(&approval.id, &wallet, signature)
+            .await
+            .unwrap();
     }
 
     /// A slot reserved for a record that was never stored would count

@@ -345,6 +345,39 @@ impl Kv {
         )))
     }
 
+    /// Change a record that exists, as [`Kv::update_with`] does, keeping
+    /// its expiry: one compare-and-swap and nothing after it, so a write
+    /// that happened is never reported as a failure. For records whose
+    /// expiry was fixed when they were created. `decide` is not asked to
+    /// create one: for an absent record it must return `None`.
+    pub async fn revise_with<T, R, F>(&self, key: &str, decide: F) -> Result<R, StoreError>
+    where
+        T: Serialize + DeserializeOwned,
+        F: Fn(Option<&T>) -> (Option<T>, R),
+    {
+        for _ in 0..UPDATE_ATTEMPTS {
+            let stored = self.backend.get(key).await?;
+            let current: Option<T> = stored
+                .as_deref()
+                .map(|sealed| self.open(key, sealed))
+                .transpose()?;
+            let (record, outcome) = decide(current.as_ref());
+            let Some(record) = record else {
+                return Ok(outcome);
+            };
+            let expected = stored
+                .as_deref()
+                .expect("a revision changes a record that exists; it never creates one");
+            let sealed = self.seal(key, &record)?;
+            if self.backend.replace(key, expected, &sealed).await? {
+                return Ok(outcome);
+            }
+        }
+        Err(StoreError::Unavailable(format!(
+            "`{key}` changed under {UPDATE_ATTEMPTS} consecutive updates"
+        )))
+    }
+
     /// Whether a previous secret is configured: a rotation is under way.
     pub fn is_rotating(&self) -> bool {
         self.sealer.has_previous()
