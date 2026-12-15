@@ -438,13 +438,25 @@ mod tests {
         assert!(fixture.signer.sign_transaction(&mut tx).await.is_err());
 
         // Everything that is not one payment is refused at the gate.
-        for intent in [
-            AuthIntent::SignIn("sign in to api.example.com".to_string()),
-            AuthIntent::OpenSession("open a session".to_string()),
-            AuthIntent::UseAccount("use the account".to_string()),
-            AuthIntent::authorize_subscription("$5.00", "plan", "api.example.com"),
+        for (kind, intent) in [
+            (
+                "sign-in",
+                AuthIntent::SignIn("sign in to api.example.com".to_string()),
+            ),
+            (
+                "session",
+                AuthIntent::OpenSession("open a session".to_string()),
+            ),
+            (
+                "account use",
+                AuthIntent::UseAccount("use the account".to_string()),
+            ),
+            (
+                "subscription",
+                AuthIntent::authorize_subscription("$5.00", "plan", "api.example.com"),
+            ),
         ] {
-            assert!(announce(&fixture, &intent).is_err(), "{intent:?}");
+            assert!(announce(&fixture, &intent).is_err(), "{kind}");
             assert!(fixture.signer.sign_transaction(&mut tx).await.is_err());
         }
         assert!(fixture.approvals.pending(&wallet).await.unwrap().is_empty());
