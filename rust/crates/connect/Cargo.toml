@@ -44,9 +44,11 @@ rmcp = { workspace = true, features = ["server", "transport-streamable-http-serv
 reqwest = { workspace = true, features = ["json"], optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
+solana-hash = { workspace = true }
 solana-keychain = { workspace = true }
 solana-message = { workspace = true }
 solana-pubkey = { workspace = true }
+solana-signature = { workspace = true }
 solana-transaction = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }

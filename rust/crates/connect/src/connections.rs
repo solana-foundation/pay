@@ -152,7 +152,7 @@ pub async fn revoke_all(
 }
 
 /// The Privy user a live sign-in's bearer proves, as a tenant subject.
-async fn signed_in(state: &AppState, headers: &HeaderMap) -> Result<String, ApiError> {
+pub(crate) async fn signed_in(state: &AppState, headers: &HeaderMap) -> Result<String, ApiError> {
     let (privy, token) = bearer(state, headers)?;
     let identity = privy
         .authenticate(token, state.grants())

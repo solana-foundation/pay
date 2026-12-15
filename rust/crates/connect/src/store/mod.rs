@@ -299,14 +299,32 @@ impl Kv {
         T: Serialize + DeserializeOwned,
         F: Fn(Option<&T>) -> Option<T>,
     {
+        self.update_with(key, expires_at, |current| (next(current), ()))
+            .await
+    }
+
+    /// [`Kv::update`], also returning what `decide` concluded from the
+    /// value it last saw: the one its write, if any, replaced. That is how
+    /// a caller learns why nothing was written, or what exactly was.
+    pub async fn update_with<T, R, F>(
+        &self,
+        key: &str,
+        expires_at: u64,
+        decide: F,
+    ) -> Result<R, StoreError>
+    where
+        T: Serialize + DeserializeOwned,
+        F: Fn(Option<&T>) -> (Option<T>, R),
+    {
         for _ in 0..UPDATE_ATTEMPTS {
             let stored = self.backend.get(key).await?;
             let current: Option<T> = stored
                 .as_deref()
                 .map(|sealed| self.open(key, sealed))
                 .transpose()?;
-            let Some(record) = next(current.as_ref()) else {
-                return Ok(());
+            let (record, outcome) = decide(current.as_ref());
+            let Some(record) = record else {
+                return Ok(outcome);
             };
             let sealed = self.seal(key, &record)?;
             let written = match &stored {
@@ -319,7 +337,7 @@ impl Kv {
                     // next read then finds nothing, which is its meaning.
                     self.backend.extend(key, expires_at).await?;
                 }
-                return Ok(());
+                return Ok(outcome);
             }
         }
         Err(StoreError::Unavailable(format!(

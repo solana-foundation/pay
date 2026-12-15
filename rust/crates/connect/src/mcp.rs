@@ -63,6 +63,20 @@ impl SessionOwners {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tenant {
     pub id: String,
+    /// The connection the request's token belongs to (its grant family),
+    /// so a payment can tell its owner which app is asking. `None` for a
+    /// static development token.
+    pub connection: Option<String>,
+}
+
+impl Tenant {
+    /// A tenant with no connection behind it: a static token, or a test.
+    pub fn unconnected(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            connection: None,
+        }
+    }
 }
 
 /// Connector configuration.
@@ -112,9 +126,7 @@ impl Config {
         if !self.tokens.iter().any(|t| t == token) {
             self.tokens.push(token.to_string());
         }
-        self.anonymous = Some(Tenant {
-            id: token_fingerprint(token),
-        });
+        self.anonymous = Some(Tenant::unconnected(token_fingerprint(token)));
         self
     }
 
@@ -181,9 +193,7 @@ impl Config {
         self.tokens
             .iter()
             .find(|t| constant_time_eq(t.as_bytes(), bearer.as_bytes()))
-            .map(|t| Tenant {
-                id: token_fingerprint(t),
-            })
+            .map(|t| Tenant::unconnected(token_fingerprint(t)))
     }
 }
 
@@ -585,10 +595,15 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn app_with_tenants(tenants: Arc<crate::tenants::TenantRegistry>) -> Router {
-        let context = Arc::new(crate::tenants::CloudContext::new(
-            tenants,
-            Arc::new(crate::tenants::FixedHistory(0)),
-        ));
+        let kv = crate::store::Kv::memory();
+        let context = Arc::new(
+            crate::tenants::CloudContext::new(tenants, Arc::new(crate::tenants::FixedHistory(0)))
+                .with_owner_signing(crate::tenants::OwnerSigning {
+                    approvals: crate::approval::Approvals::new(kv.clone()),
+                    grants: crate::grants::Grants::new(kv),
+                    pages_url: "https://connect.test/".to_string(),
+                }),
+        );
         router(
             Auth {
                 cfg: Arc::new(Config::new(

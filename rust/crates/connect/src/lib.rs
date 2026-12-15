@@ -22,6 +22,8 @@ use axum::routing::{get, post};
 use serde_json::json;
 
 #[cfg(feature = "mcp")]
+pub mod approval;
+#[cfg(feature = "mcp")]
 pub mod cli;
 #[cfg(feature = "privy")]
 pub mod connections;
@@ -70,6 +72,12 @@ pub struct AppState {
     /// Every grant's liveness and revocation, shared by OAuth, CLI and sign-in.
     #[cfg(feature = "mcp")]
     grants: grants::Grants,
+    /// Payments waiting for their wallet's owner to sign.
+    #[cfg(feature = "mcp")]
+    approvals: approval::Approvals,
+    /// Where a recent blockhash comes from when an owner is about to sign.
+    #[cfg(feature = "privy")]
+    blockhashes: Arc<dyn approval::routes::BlockhashSource>,
     /// The durable store every table above lives in.
     #[cfg(feature = "mcp")]
     kv: store::Kv,
@@ -261,6 +269,7 @@ impl AppState {
             )),
             cli: Arc::new(cli::Store::new(grants.clone())),
             grants,
+            approvals: approval::Approvals::new(kv.clone()),
             kv,
             ..Self::base(public_url)
         }
@@ -282,6 +291,10 @@ impl AppState {
             cli: Arc::new(cli::Store::new(grants::Grants::new(kv.clone()))),
             #[cfg(feature = "mcp")]
             grants: grants::Grants::new(kv.clone()),
+            #[cfg(feature = "mcp")]
+            approvals: approval::Approvals::new(kv.clone()),
+            #[cfg(feature = "privy")]
+            blockhashes: Arc::new(approval::routes::RpcBlockhashes),
             #[cfg(feature = "mcp")]
             kv,
             #[cfg(feature = "privy")]
@@ -354,6 +367,26 @@ impl AppState {
     #[cfg(feature = "mcp")]
     pub fn grants(&self) -> &grants::Grants {
         &self.grants
+    }
+
+    #[cfg(feature = "mcp")]
+    pub fn approvals(&self) -> &approval::Approvals {
+        &self.approvals
+    }
+
+    #[cfg(feature = "privy")]
+    pub fn blockhashes(&self) -> &dyn approval::routes::BlockhashSource {
+        self.blockhashes.as_ref()
+    }
+
+    /// Take recent blockhashes from somewhere other than the RPC (tests).
+    #[cfg(feature = "privy")]
+    pub fn with_blockhashes(
+        mut self,
+        blockhashes: Arc<dyn approval::routes::BlockhashSource>,
+    ) -> Self {
+        self.blockhashes = blockhashes;
+        self
     }
 
     #[cfg(feature = "mcp")]
@@ -484,7 +517,15 @@ pub fn router(state: AppState) -> Router {
     let proxied = proxied
         .route("/api/connections", get(connections::list))
         .route("/api/connections/revoke-all", post(connections::revoke_all))
-        .route("/api/connections/{id}/revoke", post(connections::revoke));
+        .route("/api/connections/{id}/revoke", post(connections::revoke))
+        .route("/api/approvals", get(approval::routes::list))
+        .route("/api/approvals/{id}", get(approval::routes::show))
+        .route(
+            "/api/approvals/{id}/prepare",
+            post(approval::routes::prepare),
+        )
+        .route("/api/approvals/{id}/sign", post(approval::routes::sign))
+        .route("/api/approvals/{id}/deny", post(approval::routes::deny));
     #[cfg(feature = "mcp")]
     let proxied = proxied.with_state(state.clone());
     #[cfg(feature = "mcp")]
@@ -498,7 +539,12 @@ pub fn router(state: AppState) -> Router {
         );
         let context = Arc::new(
             tenants::CloudContext::new(state.tenants.clone(), state.spend_history.clone())
-                .with_link_page(state.consent_page()),
+                .with_link_page(state.consent_page())
+                .with_owner_signing(tenants::OwnerSigning {
+                    approvals: state.approvals.clone(),
+                    grants: state.grants.clone(),
+                    pages_url: state.pages_url().to_string(),
+                }),
         );
         (
             mcp::Auth {

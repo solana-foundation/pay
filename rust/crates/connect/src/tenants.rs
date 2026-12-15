@@ -21,9 +21,7 @@ use pay_core::accounts::{Account, AccountsFile, AccountsStore, BackendKind, MAIN
 use pay_core::keystore::{AuthIntent, USD_MINOR_UNITS_PER_DOLLAR};
 use pay_core::remote::{CredentialSource, Credentials, MemoryCredentials};
 use pay_mcp::context::{CallScope, PayContext};
-use pay_mcp::policy::{
-    MemoryLedger, PolicyApproval, PolicyGate, Reserved, SpendLedger, SpendPolicy,
-};
+use pay_mcp::policy::{MemoryLedger, PolicyGate, Reserved, SpendLedger, SpendPolicy};
 use rmcp::service::{RequestContext, RoleServer};
 use serde::{Deserialize, Serialize};
 
@@ -152,24 +150,6 @@ impl TenantRecord {
     /// connection linked to one wallet shares one allowance.
     pub fn ledger_key(&self) -> String {
         format!("wallet:{}:{}", self.provider, self.wallet_id)
-    }
-
-    /// The `accounts.yml` entry this tenant would have on a laptop: a remote
-    /// account gated by policy (`auth_required` on, so the override applies).
-    fn account(&self) -> Account {
-        Account {
-            backend: BackendKind::Remote,
-            provider: Some(self.provider.clone()),
-            active: true,
-            auth_required: Some(true),
-            pubkey: Some(self.pubkey.clone()),
-            vault: None,
-            account: Some(self.wallet_id.clone()),
-            path: None,
-            secret_key_b58: None,
-            created_at: None,
-            subscriptions: Default::default(),
-        }
     }
 }
 
@@ -960,21 +940,54 @@ fn release_later(kv: Kv, key: String) {
     }
 }
 
-/// A read-only accounts store holding one tenant's single account, with
-/// its credentials in memory.
+/// A read-only accounts store holding one tenant's single account for one
+/// tool call. The account is on the `delegated` backend: its only
+/// credential is the handle of the signer registered for this call, the
+/// wallet's owner. No key and no provider secret is in it.
 pub struct TenantAccounts {
     file: AccountsFile,
     credentials: MemoryCredentials,
+    /// Keeps the call's signer reachable; dropped with the call.
+    _registration: pay_core::remote::delegated::Registration,
 }
 
 impl TenantAccounts {
-    pub fn new(record: &TenantRecord) -> Self {
+    pub fn owner_signed(
+        record: &TenantRecord,
+        signer: Arc<dyn pay_kit::solana_keychain::TransactionSigner>,
+    ) -> pay_core::Result<Self> {
+        assert_eq!(
+            signer.pubkey().to_string(),
+            record.pubkey,
+            "a call's signer signs for the tenant's own wallet"
+        );
+        let registration = pay_core::remote::delegated::register(signer)?;
         let mut file = AccountsFile::default();
-        file.upsert(MAINNET_NETWORK, &record.account_name, record.account());
-        Self {
+        file.upsert(
+            MAINNET_NETWORK,
+            &record.account_name,
+            Account {
+                backend: BackendKind::Remote,
+                provider: Some("delegated".to_string()),
+                active: true,
+                // The gate must run: it is how the signer learns what is
+                // being paid for.
+                auth_required: Some(true),
+                pubkey: Some(record.pubkey.clone()),
+                vault: None,
+                // The delegated backend identifies a wallet by its address.
+                account: Some(record.pubkey.clone()),
+                path: None,
+                secret_key_b58: None,
+                created_at: None,
+                subscriptions: Default::default(),
+            },
+        );
+        Ok(Self {
             file,
-            credentials: MemoryCredentials::new(record.credentials.clone()),
-        }
+            credentials: MemoryCredentials::new(registration.credentials()),
+            _registration: registration,
+        })
     }
 }
 
@@ -1070,6 +1083,18 @@ pub struct CloudContext {
     /// The page where a wallet-less subject attaches a wallet; the ticket
     /// goes in `?link=`. `None` leaves the error without a link.
     link_page: Option<String>,
+    /// How a payment reaches its wallet's owner. pay-connect has no other
+    /// way to sign, so without it no tool call can pay.
+    owner_signing: Option<OwnerSigning>,
+}
+
+/// What it takes to ask a wallet's owner for a signature.
+#[derive(Clone)]
+pub struct OwnerSigning {
+    pub approvals: crate::approval::Approvals,
+    pub grants: crate::grants::Grants,
+    /// connect.pay.sh, where the owner approves.
+    pub pages_url: String,
 }
 
 /// What the bearer middleware resolved a request's tenant to, before the
@@ -1077,8 +1102,14 @@ pub struct CloudContext {
 /// subject the message that tells the user how to attach one.
 #[derive(Clone)]
 pub enum ResolvedTenant {
-    Bound(Arc<TenantRecord>),
-    NoWallet { message: String },
+    Bound {
+        record: Arc<TenantRecord>,
+        /// The connection the request came through, as its owner knows it.
+        app: crate::approval::App,
+    },
+    NoWallet {
+        message: String,
+    },
 }
 
 impl CloudContext {
@@ -1087,7 +1118,37 @@ impl CloudContext {
             registry,
             history,
             link_page: None,
+            owner_signing: None,
         }
+    }
+
+    /// Let tool calls pay, by asking each wallet's owner to sign.
+    pub fn with_owner_signing(mut self, owner_signing: OwnerSigning) -> Self {
+        self.owner_signing = Some(OwnerSigning {
+            pages_url: owner_signing.pages_url.trim_end_matches('/').to_string(),
+            ..owner_signing
+        });
+        self
+    }
+
+    /// How the owner knows the connection `tenant` came through.
+    async fn app_of(&self, tenant: &Tenant) -> Result<crate::approval::App, StoreError> {
+        let unnamed = crate::approval::App {
+            name: "A connected app".to_string(),
+            host: crate::hosts::GENERIC.id.to_string(),
+            kind: crate::grants::GrantKind::McpHost,
+        };
+        let (Some(owner_signing), Some(family)) = (&self.owner_signing, &tenant.connection) else {
+            return Ok(unnamed);
+        };
+        Ok(match owner_signing.grants.record(family).await? {
+            Some(grant) => crate::approval::App {
+                name: grant.client_name.unwrap_or(unnamed.name),
+                host: grant.host,
+                kind: grant.kind,
+            },
+            None => unnamed,
+        })
     }
 
     /// Point wallet-less callers at `page` (`https://pay.sh/connect`).
@@ -1104,7 +1165,8 @@ impl CloudContext {
             .load_for_payment(&tenant.id, self.history.as_ref())
             .await?
         {
-            return Ok(ResolvedTenant::Bound(record));
+            let app = self.app_of(tenant).await?;
+            return Ok(ResolvedTenant::Bound { record, app });
         }
         let message = match &self.link_page {
             Some(page) if is_guest(&tenant.id) => {
@@ -1121,14 +1183,6 @@ impl CloudContext {
         };
         Ok(ResolvedTenant::NoWallet { message })
     }
-
-    fn approval(&self, record: &TenantRecord) -> PolicyApproval {
-        PolicyApproval {
-            subject: record.ledger_key(),
-            policy: record.policy,
-            ledger: self.registry.ledger.clone(),
-        }
-    }
 }
 
 /// What the bearer middleware resolved for this request.
@@ -1141,8 +1195,8 @@ fn resolved_of(call: &RequestContext<RoleServer>) -> Option<ResolvedTenant> {
 
 impl PayContext for CloudContext {
     fn scope(&self, call: &RequestContext<RoleServer>) -> Result<CallScope, rmcp::ErrorData> {
-        let record = match resolved_of(call) {
-            Some(ResolvedTenant::Bound(record)) => record,
+        let (record, app) = match resolved_of(call) {
+            Some(ResolvedTenant::Bound { record, app }) => (record, app),
             Some(ResolvedTenant::NoWallet { message }) => {
                 return Err(rmcp::ErrorData::invalid_request(message, None));
             }
@@ -1153,13 +1207,34 @@ impl PayContext for CloudContext {
                 ));
             }
         };
+        let owner_signing = self.owner_signing.as_ref().ok_or_else(|| {
+            rmcp::ErrorData::internal_error(
+                "This server cannot ask wallet owners to approve payments.".to_string(),
+                None,
+            )
+        })?;
+        // One signer per call, reachable only through this call's accounts:
+        // the owner of the wallet, asked on connect.pay.sh.
+        let wallet = crate::approval::inspect::parse_address(&record.pubkey).ok_or_else(|| {
+            rmcp::ErrorData::internal_error("This wallet's address is invalid.".to_string(), None)
+        })?;
+        let this_call = Arc::new(crate::approval::signer::Call::default());
+        let signer = Arc::new(crate::approval::signer::OwnerSigner {
+            approvals: owner_signing.approvals.clone(),
+            wallet,
+            app,
+            pages_url: owner_signing.pages_url.clone(),
+            call: this_call.clone(),
+        });
+        let accounts = TenantAccounts::owner_signed(&record, signer)
+            .map_err(|error| rmcp::ErrorData::internal_error(error.to_string(), None))?;
         Ok(CallScope {
-            accounts: Arc::new(TenantAccounts::new(&record)),
+            accounts: Arc::new(accounts),
             // Hosted wallets live on mainnet and there is exactly one.
             network_override: Some(MAINNET_NETWORK.to_string()),
             account_override: Some(record.account_name.clone()),
             rpc_url_override: None,
-            approval: Arc::new(self.approval(&record)),
+            approval: Arc::new(crate::approval::signer::OwnerApproval { call: this_call }),
             // Fail closed on challenge-selected terms: mainnet stablecoins
             // only, before any payment is built or signed.
             payment_permissions: Some(Arc::new(record.payment_permissions())),
@@ -1252,31 +1327,75 @@ mod tests {
         );
     }
 
+    /// A tool call's account names the wallet and carries no secret: its
+    /// only credential is the handle of the signer made for that call.
     #[test]
-    fn tenant_accounts_expose_one_gated_remote_account_and_its_credentials() {
-        let accounts = TenantAccounts::new(&record("sub_1"));
+    fn tenant_accounts_expose_one_gated_account_with_no_provider_secret() {
+        use pay_kit::solana_keychain::{
+            SignTransactionResult, SignerError, SolanaSigner, TransactionSigner,
+        };
+        struct Owner(solana_pubkey::Pubkey);
+        #[async_trait::async_trait]
+        impl SolanaSigner for Owner {
+            fn pubkey(&self) -> solana_pubkey::Pubkey {
+                self.0
+            }
+            async fn sign_message(
+                &self,
+                _: &[u8],
+            ) -> Result<solana_signature::Signature, SignerError> {
+                Err(SignerError::SigningFailed(
+                    "not signed in tests".to_string(),
+                ))
+            }
+            async fn is_available(&self) -> bool {
+                true
+            }
+        }
+        #[async_trait::async_trait]
+        impl TransactionSigner for Owner {
+            async fn sign_transaction(
+                &self,
+                _: &mut solana_transaction::versioned::VersionedTransaction,
+            ) -> Result<SignTransactionResult, SignerError> {
+                Err(SignerError::SigningFailed(
+                    "not signed in tests".to_string(),
+                ))
+            }
+        }
+
+        let tenant = record("sub_1");
+        let wallet = crate::approval::inspect::parse_address(&tenant.pubkey).unwrap();
+        let accounts = TenantAccounts::owner_signed(&tenant, Arc::new(Owner(wallet))).unwrap();
         let file = accounts.load().unwrap();
         let (name, account) = file.account_for_network(MAINNET_NETWORK).unwrap();
         assert_eq!(name, "grok");
         assert_eq!(account.backend, BackendKind::Remote);
-        assert_eq!(account.provider.as_deref(), Some("test-provider"));
-        assert_eq!(account.account.as_deref(), Some("acc_1"));
+        assert_eq!(account.provider.as_deref(), Some("delegated"));
+        assert_eq!(account.account.as_deref(), Some(tenant.pubkey.as_str()));
         assert!(
             account.auth_required_for_network(MAINNET_NETWORK),
-            "policy must apply"
+            "the gate must run: it tells the signer what is being paid"
         );
         assert!(accounts.save(&file).is_err());
 
-        let creds = accounts
+        let credentials = accounts
             .credential_source()
             .load(
                 "grok",
-                "test-provider",
+                "delegated",
                 Gate::Disabled,
                 &AuthIntent::default_payment(),
             )
             .unwrap();
-        assert_eq!(creds["secret_key"], "sk_test_1");
+        assert_eq!(
+            credentials.keys().collect::<Vec<_>>(),
+            vec![pay_core::remote::delegated::HANDLE_FIELD],
+            "nothing a provider could sign with"
+        );
+        for secret in tenant.credentials.values() {
+            assert!(!credentials.values().any(|value| value == secret));
+        }
     }
 
     /// Over HTTPS a cookie is read only under its `__Host-` name, which a
@@ -1965,24 +2084,6 @@ mod tests {
             .commit();
     }
 
-    #[tokio::test]
-    async fn hosted_mcp_approval_shares_the_cli_wallet_allowance() {
-        let ledger = Arc::new(MemoryLedger::new());
-        let registry = Arc::new(TenantRegistry::with_ledger(ledger.clone()));
-        let context = CloudContext::new(registry.clone(), Arc::new(FixedHistory(0)));
-        let stable = record("sub_owner");
-        counted(&registry, &stable).await;
-        let mut guest = stable.clone();
-        guest.subject = "guest_one".to_string();
-        let approval = context.approval(&guest);
-        assert_eq!(approval.subject, stable.ledger_key());
-        registry
-            .reserve_cli_transaction(&stable, 10_000)
-            .unwrap()
-            .commit();
-        assert_eq!(ledger.spent_today(&approval.subject), 10_000);
-    }
-
     // ── Through /connect ───────────────────────────────────────────────────
 
     use crate::mcp::tests::{INIT, INITIALIZED, app_with_tenants, mcp_post, sse_json};
@@ -2041,12 +2142,10 @@ mod tests {
         let registry = Arc::new(TenantRegistry::new());
         let context = CloudContext::new(registry.clone(), Arc::new(FixedHistory(0)))
             .with_link_page("https://pay.test/connect/");
-        let guest = Tenant {
-            id: "guest_1".to_string(),
-        };
+        let guest = Tenant::unconnected("guest_1");
         let message = |resolved| match resolved {
             ResolvedTenant::NoWallet { message } => message,
-            ResolvedTenant::Bound(_) => panic!("a guest has no wallet"),
+            ResolvedTenant::Bound { .. } => panic!("a guest has no wallet"),
         };
         let first = message(context.resolve(&guest).await.unwrap());
         let ticket = registry.live_link("guest_1").await.unwrap();
@@ -2058,9 +2157,7 @@ mod tests {
         // Only guests get a link: a link attaches a wallet to a guest.
         let signed_in = message(
             context
-                .resolve(&Tenant {
-                    id: "sub_1".to_string(),
-                })
+                .resolve(&Tenant::unconnected("sub_1"))
                 .await
                 .unwrap(),
         );

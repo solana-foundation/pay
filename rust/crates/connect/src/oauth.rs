@@ -1039,7 +1039,10 @@ impl Store {
         if !self.grants.is_live(record.binding()).await? {
             return Ok(None);
         }
-        Ok(Some(Tenant { id: record.subject }))
+        Ok(Some(Tenant {
+            id: record.subject,
+            connection: Some(record.family),
+        }))
     }
 }
 
