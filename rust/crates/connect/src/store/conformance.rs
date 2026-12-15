@@ -74,6 +74,7 @@ pub(crate) enum Op {
     Get,
     GetMany,
     Set,
+    SetNew,
     Delete,
     ZsetRemove,
 }
@@ -130,6 +131,7 @@ impl Backend for Faulty {
         self.inner.set(key, value, expires_at).await
     }
     async fn set_new(&self, key: &str, value: &[u8], expires_at: u64) -> Result<bool, StoreError> {
+        self.check(Op::SetNew, [key])?;
         self.inner.set_new(key, value, expires_at).await
     }
     async fn take(&self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {

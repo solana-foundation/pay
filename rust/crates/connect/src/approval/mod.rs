@@ -259,9 +259,20 @@ impl Approvals {
                 &approval,
                 self.retained_until(&approval),
             )
-            .await?;
-        assert!(written, "approval ids are 256-bit random and never collide");
-        Ok(approval)
+            .await;
+        match written {
+            Ok(written) => {
+                assert!(written, "approval ids are 256-bit random and never collide");
+                Ok(approval)
+            }
+            Err(error) => {
+                // The slot was reserved for a record that does not exist:
+                // give it back, or it counts against the wallet's cap while
+                // `pending` shows nothing to decide.
+                self.unlist(&approval.id, &approval.wallet).await;
+                Err(error.into())
+            }
+        }
     }
 
     /// `wallet`'s approval `id`, whatever its state; `None` when there is
@@ -345,7 +356,8 @@ impl Approvals {
             Ok((Some(next), ()))
         })
         .await?;
-        self.unlist(id, wallet).await
+        self.unlist(id, wallet).await;
+        Ok(())
     }
 
     /// Record that the owner refused.
@@ -360,7 +372,8 @@ impl Approvals {
             Ok((Some(next), ()))
         })
         .await?;
-        self.unlist(id, wallet).await
+        self.unlist(id, wallet).await;
+        Ok(())
     }
 
     /// Wait for the owner to decide on `id`, for `patience` at most.
@@ -427,14 +440,20 @@ impl Approvals {
             .await?
     }
 
-    /// Stop listing a decided approval among the wallet's pending ones.
-    /// Garbage collection: `pending` also filters by status.
-    async fn unlist(&self, id: &str, wallet: &str) -> Result<(), StepError> {
-        self.kv
+    /// Stop listing an approval among the wallet's pending ones. Best
+    /// effort, because the decision (or the failed write) it follows is
+    /// already final: an entry left behind is hidden by `pending`, which
+    /// filters by status, and stops counting against the cap when the
+    /// approval expires, [`APPROVAL_TTL`] at most.
+    async fn unlist(&self, id: &str, wallet: &str) {
+        let removed = self
+            .kv
             .backend()
             .zset_remove(&wallet_index(wallet), id)
-            .await?;
-        Ok(())
+            .await;
+        if let Err(error) = removed {
+            tracing::warn!(%error, "an approval stayed in its wallet's pending index");
+        }
     }
 
     fn retained_until(&self, approval: &Approval) -> u64 {
@@ -495,6 +514,7 @@ mod tests {
     use super::*;
     use crate::store::conformance::manual_clock;
     use ed25519_dalek::{Signer, SigningKey};
+    use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
     const TOKEN_PROGRAM: Pubkey =
@@ -805,6 +825,88 @@ mod tests {
             })
             .await;
         assert!(matches!(refused, Err(CreateError::TooManyPending)));
+    }
+
+    fn faulty() -> (Approvals, Arc<crate::store::conformance::Faulty>) {
+        let clock = crate::store::system_clock();
+        let backend = Arc::new(crate::store::conformance::Faulty::new(clock.clone()));
+        let kv = Kv::new(
+            backend.clone(),
+            Arc::new(crate::store::Sealer::random()),
+            clock,
+        );
+        (Approvals::new(kv), backend)
+    }
+
+    /// Once the decision is stored the payment can complete, so a failure
+    /// to tidy the pending index must not be reported as a failed approval.
+    #[tokio::test]
+    async fn a_stored_decision_succeeds_even_when_the_index_cannot_be_tidied() {
+        use crate::store::conformance::Op;
+        let (approvals, backend) = faulty();
+        let owner = owner(11);
+        let wallet = owner.wallet.to_string();
+        let (signed, _) = created(&approvals, &owner.wallet).await;
+        let (denied, _) = created(&approvals, &owner.wallet).await;
+        let wire = approvals
+            .prepare(&signed.id, &wallet, Hash::new_from_array([7; 32]))
+            .await
+            .unwrap();
+
+        backend.fail(Op::ZsetRemove, "approvals:");
+        approvals
+            .sign(&signed.id, &wallet, owner.sign(&message_of(&wire)))
+            .await
+            .expect("the signature is stored");
+        approvals
+            .deny(&denied.id, &wallet)
+            .await
+            .expect("the refusal is stored");
+        backend.heal();
+
+        let outcome = approvals
+            .wait(&signed.id, &wallet, Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, Outcome::Signed(_)));
+        let outcome = approvals
+            .wait(&denied.id, &wallet, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Denied);
+        // Still indexed, but decided: nothing is left for the owner to do.
+        assert!(approvals.pending(&wallet).await.unwrap().is_empty());
+    }
+
+    /// A slot reserved for a record that was never stored would count
+    /// against the cap while the owner sees nothing to decide.
+    #[tokio::test]
+    async fn an_approval_that_cannot_be_stored_gives_its_slot_back() {
+        use crate::store::conformance::Op;
+        let (approvals, backend) = faulty();
+        let owner = owner(12);
+        let transaction = payment(&owner.wallet);
+
+        backend.fail(Op::SetNew, "approval:");
+        for _ in 0..PENDING_PER_WALLET {
+            let failed = approvals
+                .create(NewApproval {
+                    wallet: owner.wallet,
+                    app: app(),
+                    summary: "never stored",
+                    amount_usd_minor: None,
+                    transaction: &transaction,
+                })
+                .await;
+            assert!(matches!(failed, Err(CreateError::Store(_))));
+        }
+        backend.heal();
+
+        for _ in 0..PENDING_PER_WALLET {
+            created(&approvals, &owner.wallet).await;
+        }
+        let pending = approvals.pending(&owner.wallet.to_string()).await.unwrap();
+        assert_eq!(pending.len(), PENDING_PER_WALLET);
     }
 
     /// The last check before a payment leaves must not trust the store.
