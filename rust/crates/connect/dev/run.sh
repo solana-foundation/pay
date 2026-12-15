@@ -158,7 +158,7 @@ $( [ -n "$STATIC_TOKEN" ] && printf '  Header-authenticated host (Grok custom co
 
   Pages:  ${PAY_CONNECT_PAGES_URL:-https://pay.sh}/connect   ${PAY_CONNECT_PAGES_URL:-https://pay.sh}/onramp
   OAuth:  $PUBLIC_URL/.well-known/oauth-authorization-server
-$( if [ -n "${PRIVY_APP_ID:-}" ]; then printf '  Privy:  consent page signs users in with app %s; wallets get signer %s\n' "$PRIVY_APP_ID" "${PRIVY_SIGNER_ID:-?}"; else printf '  Privy:  off (set PRIVY_APP_ID, PRIVY_APP_SECRET, PRIVY_VERIFICATION_KEY,\n          PRIVY_AUTHORIZATION_PRIVATE_KEY, PRIVY_SIGNER_ID in .env)\n'; fi )
+$( if [ -n "${PRIVY_APP_ID:-}" ]; then printf '  Privy:  consent page signs users in with app %s; each wallet is signed for by its owner only\n' "$PRIVY_APP_ID"; else printf '  Privy:  off (set PRIVY_APP_ID, PRIVY_APP_SECRET and PRIVY_VERIFICATION_KEY in .env)\n'; fi )
 
 $( if [ "$FUNNEL" = 1 ]; then printf '  Grok custom connector URL:  %s/connect   (stable: Tailscale Funnel)\n' "$PUBLIC_URL"; elif [ "$TUNNEL" = 1 ]; then printf '  Grok custom connector URL:  %s/connect\n  (quick tunnels get a new hostname each start; re-add the connector after a restart)\n' "$PUBLIC_URL"; else printf '  For Grok itself you need a public HTTPS URL: rerun with --funnel (Tailscale) or --tunnel (cloudflared),\n  or pass --public-url https://<your-host> behind your own proxy.\n'; fi )
   Ctrl-C stops everything.

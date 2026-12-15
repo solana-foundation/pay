@@ -355,6 +355,16 @@ freezes a tenant without moving funds.
     Memorystore instance, every record AES-GCM sealed, and revocation is
     checked on every use. See
     [ADR 0003](adr/0003-connect-durable-state-and-revocation.md).
+13. **Hosted wallets are signed for by their owner (2026-12-15).** Reverses
+    the signing half of 11. pay's authorization key as an additional signer
+    meant its two Privy secrets could move every hosted wallet's funds.
+    pay-connect now holds no signer: the wallet is created in the user's
+    browser, a wallet with any other signer is refused, and each payment
+    is approved by its owner with a passkey on connect.pay.sh, reached by
+    MCP URL elicitation. Where this document describes pay-connect creating
+    wallets, adding its signer, `signer_required`, or signing through
+    pay-core's `privy` provider, that is how it worked before this
+    decision. See [ADR 0004](adr/0004-connect-owner-signed-payments.md).
 
 ## Track A: pay-connect service
 

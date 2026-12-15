@@ -64,11 +64,10 @@ roll the rotation out fully, restart once more, and wait for that start's
 `reseal pass finished` line. Browser cookies signed with the old secret
 stop verifying when it is removed: those browsers sign in again.
 
-**Bindings never store signing credentials.** A `TenantRecord` carries the
-Privy app secret and authorization key, identical for every tenant. The
-stored form (`StoredTenant`) omits them; `TenantRegistry::get` attaches the
-operator credentials from this process's configuration. The store never
-holds the key that signs for every wallet.
+**A binding names a wallet and nothing to sign with.** No key signs for a
+hosted wallet but its owner's ([ADR 0004](0004-connect-owner-signed-payments.md)),
+so a `TenantRecord` holds the provider, the wallet id and its address, and
+the store holds the same.
 
 **Revocation is checked at use, not enforced by deletion.** Each credential
 records its subject, epoch, family and login session.
@@ -194,5 +193,6 @@ of every refresh token. The connect web app serves the page at `connect.pay.sh/c
   any restore.
 - **First rollout** refuses Privy tokens issued before it (sign-outs made
   before then were never stored), and disconnects hosts one last time.
-- **No user-set limits yet.** The connections page revokes; changing the
-  $1/$10 default policy or approving recipients is still to do.
+- **No spending limits.** Each payment is approved by its wallet's owner
+  (ADR 0004), so the $1 and $10 policy no longer gates anything; its code
+  in `tenants.rs` is still there and should go.
