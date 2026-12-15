@@ -118,6 +118,25 @@ pub fn validate_code_challenge(challenge: &str) -> Result<(), ApiError> {
     }
 }
 
+/// Largest JSON body the consent page or the CLI sends: a decision, a
+/// code and its verifier, or a payment id. Real ones are under 1 KiB.
+pub const MAX_DECISION_BODY_BYTES: usize = 8 * 1024;
+
+/// Parse a JSON request body of at most `max_bytes`.
+///
+/// The size is checked here, next to the parse, and not left to the
+/// router's default limit (2 MiB): what a handler will deserialize is
+/// bounded by a number chosen for that handler.
+pub fn json_body<T: serde::de::DeserializeOwned>(
+    body: &[u8],
+    max_bytes: usize,
+) -> Result<T, String> {
+    if body.len() > max_bytes {
+        return Err(format!("the body is larger than {max_bytes} bytes"));
+    }
+    serde_json::from_slice(body).map_err(|error| error.to_string())
+}
+
 pub fn random_token() -> String {
     let mut bytes = [0_u8; 32];
     rand::thread_rng().fill_bytes(&mut bytes);
@@ -141,4 +160,24 @@ pub fn redirect_url(callback: &str, code: &str, state: &str) -> String {
         .append_pair("code", code)
         .append_pair("state", state);
     url.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_json_body_is_parsed_up_to_its_limit_and_refused_past_it() {
+        let body = br#"{"guest":true}"#;
+        let parsed: serde_json::Value = json_body(body, body.len()).unwrap();
+        assert_eq!(parsed["guest"], true);
+        let refused = json_body::<serde_json::Value>(body, body.len() - 1).unwrap_err();
+        assert!(refused.contains("larger than"), "{refused}");
+        // Well-formed but oversized: the size is what is refused, not the JSON.
+        let padded = format!(r#"{{"pad":"{}"}}"#, "x".repeat(MAX_DECISION_BODY_BYTES));
+        assert!(
+            json_body::<serde_json::Value>(padded.as_bytes(), MAX_DECISION_BODY_BYTES).is_err()
+        );
+        assert!(json_body::<serde_json::Value>(b"not json", 64).is_err());
+    }
 }

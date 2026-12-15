@@ -25,7 +25,9 @@ use url::Url;
 use crate::AppState;
 use crate::grants::{Adoption, Binding, GrantKind, GrantRecord, Grants};
 use crate::mcp::Tenant;
-use crate::protocol::{ApiError, is_base64url_alphabet, random_token, sha256_hex};
+use crate::protocol::{
+    ApiError, MAX_DECISION_BODY_BYTES, is_base64url_alphabet, json_body, random_token, sha256_hex,
+};
 use crate::store::{Admitted, Kv, StoreError, WhenFull, ZsetAdmit, millis};
 
 pub const ACCESS_TTL: Duration = Duration::from_secs(60 * 60);
@@ -1115,7 +1117,7 @@ pub struct RegistrationRequest {
 /// `POST /oauth/register`
 pub async fn register(State(state): State<AppState>, body: Bytes) -> Result<Response, ApiError> {
     let store = oauth_of(&state)?;
-    let req: RegistrationRequest = serde_json::from_slice(&body).map_err(|e| {
+    let req: RegistrationRequest = json_body(&body, MAX_REGISTRATION_BYTES).map_err(|e| {
         ApiError::bad_request("invalid_client_metadata", format!("Invalid JSON: {e}"))
     })?;
     tracing::info!(
@@ -1441,7 +1443,9 @@ pub async fn approve(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let store = oauth_of(&state)?;
-    let body: ApproveBody = serde_json::from_slice(&body).unwrap_or_default();
+    // An empty, malformed or oversized body is not a guest's request: it
+    // approves only with the bearer or the continuation cookie below.
+    let body: ApproveBody = json_body(&body, MAX_DECISION_BODY_BYTES).unwrap_or_default();
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -2103,7 +2107,8 @@ pub async fn link_complete(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let body: LinkCompleteBody = serde_json::from_slice(&body).unwrap_or_default();
+    // An empty, malformed or oversized body confirms nothing.
+    let body: LinkCompleteBody = json_body(&body, MAX_DECISION_BODY_BYTES).unwrap_or_default();
     if !body.confirm || !state.tenants().link_cookie_matches(&headers, &ticket) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,

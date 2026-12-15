@@ -31,8 +31,8 @@ use crate::oauth::{
     require_continuation,
 };
 use crate::protocol::{
-    ApiError, pkce_challenge, random_token, redirect_url, sha256_hex, validate_callback,
-    validate_code_challenge, validate_state,
+    ApiError, MAX_DECISION_BODY_BYTES, json_body, pkce_challenge, random_token, redirect_url,
+    sha256_hex, validate_callback, validate_code_challenge, validate_state,
 };
 use crate::store::{Kv, StoreError, WhenFull, millis};
 
@@ -650,9 +650,10 @@ pub async fn complete_topup(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Json<Decision>, ApiError> {
-    let request: TopupCompleteRequest = serde_json::from_slice(&body).map_err(|error| {
-        ApiError::bad_request("invalid_request", format!("invalid JSON body: {error}"))
-    })?;
+    let request: TopupCompleteRequest =
+        json_body(&body, MAX_DECISION_BODY_BYTES).map_err(|error| {
+            ApiError::bad_request("invalid_request", format!("invalid JSON body: {error}"))
+        })?;
     if request.payment_id.trim().is_empty() {
         return Err(ApiError::bad_request(
             "invalid_request",
@@ -760,7 +761,7 @@ pub async fn complete(
     State(state): State<AppState>,
     body: Bytes,
 ) -> Result<Json<CompleteResponse>, ApiError> {
-    let request: CompleteRequest = serde_json::from_slice(&body).map_err(|error| {
+    let request: CompleteRequest = json_body(&body, MAX_DECISION_BODY_BYTES).map_err(|error| {
         ApiError::bad_request("invalid_request", format!("invalid JSON body: {error}"))
     })?;
     let (subject, token) = state
