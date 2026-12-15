@@ -38,8 +38,11 @@ user out, and Privy sign-outs were forgotten on restart (compensated by
 refusing every token older than the process).
 
 **Two layers.** `store::Backend` is a handful of atomic primitives over bytes
-(get, set with absolute expiry, set-if-absent, get-and-delete, delete, a
-capped scored set, a fixed-window counter). `store::Kv` stores typed records
+(get, set with absolute expiry, set-if-absent, replace-if-unchanged,
+extend-expiry, get-and-delete, delete, scan, a capped scored set, a
+fixed-window counter). `Kv::update` builds read-modify-write on
+replace-if-unchanged, for the few records that must not lose a concurrent
+write (the sign-out floor, a guest's adoptions). `store::Kv` stores typed records
 through it. The memory backend implements the same primitives with the same
 expiry rules on an injectable clock, and `store/conformance.rs` runs one
 suite against both, so unit tests exercise the production logic.
@@ -47,9 +50,16 @@ suite against both, so unit tests exercise the production logic.
 **Sealed records.** `Kv` encrypts every value with AES-256-GCM (`ring`) under
 a key derived by HKDF from `PAY_CONNECT_SECRET`, with the storage key name as
 associated data: a record cannot be read, forged, or moved to another key.
-Token and code keys are SHA-256 hashes of the secret value. A rotation keeps
-the old secret in `PAY_CONNECT_SECRET_PREVIOUS` for 90 days; records and
-cookies are written with the new key and read with either.
+Token and code keys are SHA-256 hashes of the secret value. A rotation sets
+the new secret and moves the old one to `PAY_CONNECT_SECRET_PREVIOUS`;
+records and cookies are written with the new key and read with either.
+Using a record does not rewrite it, and some live for more than a year
+(bindings, epochs, the durable-since mark), so every start with a previous
+secret reseals the whole store in the background (`Kv::reseal`: scan, then
+replace-if-unchanged, keeping each expiry). Remove the previous secret only
+after a start has logged that pass finishing *and* no instance still runs
+with the old secret as its current one. Browser cookies signed with the old
+secret stop verifying at that point: those browsers sign in again.
 
 **Bindings never store signing credentials.** A `TenantRecord` carries the
 Privy app secret and authorization key, identical for every tenant. The
@@ -59,11 +69,37 @@ holds the key that signs for every wallet.
 
 **Revocation is checked at use, not enforced by deletion.** Each credential
 records its subject, epoch, family and login session.
-`grants::Grants::is_live` reads the subject's epoch, the family tombstone,
-the session tombstone and the guest's adopted session in one batched read.
-A revocation writes a tombstone or replaces the epoch; deletes afterwards are
-garbage collection. A token minted concurrently with a revocation is minted
-dead, so there is no window to close with locks.
+`grants::Grants::is_live` reads the subject's epoch, the family tombstone
+and the session tombstone in one batched read; a guest's grant also reads
+the sessions that adopted the guest and their tombstones. A revocation
+writes a tombstone or replaces the epoch; deletes afterwards are garbage
+collection. A token minted concurrently with a revocation is minted dead,
+so there is no window to close with locks.
+
+Four orderings keep that true under concurrency and partial failure:
+
+- **Approval against revoke-all.** An approval reads its subject's epoch
+  *before* it checks its login session (`Grants::live_session`), and
+  revoke-all raises the sign-out floor *before* it replaces epochs. An
+  approval that read the old epoch is minted dead; one that reads the new
+  epoch checks its session after the floor is stored, and is refused.
+- **The floor only rises.** Two overlapping revoke-alls store the later
+  second whichever write lands last (`Kv::update`).
+- **A grant is unlisted after it is revoked, never before.** A full index
+  names the grants over its cap and leaves them in place; each is removed
+  once its tombstone is stored. A failure in between leaves the old grant
+  live, listed and revocable.
+- **A code or refresh token is consumed last.** Every check that reads the
+  store runs first, so an outage leaves the credential untouched and a
+  retry is not mistaken for reuse. If issuing fails after consumption the
+  credential is put back.
+
+A guest's adoptions accumulate and are never replaced (four at most): once
+any session that tried to attach a wallet has signed out, the guest's grants
+stay revoked, and a later link is refused with `connection_ended` rather
+than reviving them. A client registration's expiry only moves later, so a
+one-day guest grant never cuts short a client that a 30-day grant still
+refreshes through.
 
 | Action | Effect |
 | --- | --- |
