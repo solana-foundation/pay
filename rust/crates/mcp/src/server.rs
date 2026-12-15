@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::context::{LocalContext, PayContext};
 use crate::tools;
-use crate::wallet_cli::{LedgerState, LedgerTopup, WalletCli};
+use crate::wallet_cli::{LedgerState, LedgerTopup};
 use pay_core::client::fetch::OutboundPolicy;
 
 pub struct PayMcp {
@@ -61,19 +61,12 @@ impl PayMcp {
     }
 
     /// Offer Ledger top-ups when this machine has `wallet-cli`, and suggest
-    /// enrolling when it has no profile yet. Runs `wallet-cli`, so only
-    /// `pay mcp` calls it.
+    /// installing or enrolling when it is not set up yet. Runs `wallet-cli`,
+    /// so only `pay mcp` calls it.
     pub(crate) fn with_detected_ledger_topup(mut self) -> Self {
         self.ledger_topup = LedgerState::new(ledger_topup_for(
             crate::context::enforced_network().as_deref(),
-            || {
-                WalletCli::find_on_path()?
-                    .with_defaults(
-                        crate::context::env_non_empty("PAY_LEDGER_PROFILE"),
-                        crate::context::env_non_empty("PAY_LEDGER_ACCOUNT"),
-                    )
-                    .setup()
-            },
+            crate::wallet_cli::detect,
         ));
         self
     }
@@ -95,7 +88,7 @@ impl PayMcp {
                 ),
                 1,
             ),
-            Some(LedgerTopup::NeedsEnrollment(_)) | None => base.to_string(),
+            Some(LedgerTopup::NeedsEnrollment(_) | LedgerTopup::Missing) | None => base.to_string(),
         }
     }
 
@@ -252,8 +245,7 @@ This tool never moves funds: it returns a QR PNG and the funding address, and
             tools::topup::TopupMethod::Ledger => self.ledger_topup.current().await,
             _ => self.ledger_topup.snapshot(),
         };
-        let wallet_cli = ledger.as_ref().map(LedgerTopup::wallet_cli);
-        tools::topup::run(params, &scope, wallet_cli, move || ct.is_cancelled()).await
+        tools::topup::run(params, &scope, ledger.as_ref(), move || ct.is_cancelled()).await
     }
 
     #[tool(description = r#"Earn stablecoins by selling this agent's inference.
@@ -361,6 +353,7 @@ fn ledger_topup_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wallet_cli::WalletCli;
     use rmcp::ServerHandler;
 
     #[test]
@@ -437,7 +430,9 @@ mod tests {
         assert!(hosted.ledger_topup.snapshot().is_none());
         assert!(!mention(&hosted));
 
-        // One enrollment away: no Ledger line yet, `get_balance` suggests enrolling.
+        // Not set up yet: no Ledger line, `get_balance` suggests the next step.
+        local.ledger_topup = LedgerState::new(Some(LedgerTopup::Missing));
+        assert!(!mention(&local));
         local.ledger_topup = LedgerState::new(Some(LedgerTopup::NeedsEnrollment(WalletCli::at(
             "/usr/local/bin/wallet-cli",
         ))));

@@ -38,7 +38,9 @@ avoid Pay.
 - `topup`: funding instructions when the balance is too low: `mobile_wallet`,
   `onramp`, or `ledger` (a USDC transfer approved on the user's Ledger, offered
   on mainnet when `wallet-cli` with Ledger Agent Intent is set up; with
-  `wallet-cli` but no enrolled profile, suggest `wallet-cli agent-intent enroll`).
+  `wallet-cli` but no enrolled profile, suggest `wallet-cli agent-intent enroll`;
+  without `wallet-cli`, offer the install steps `get_balance` gives and run each
+  only with the user's OK).
 
 ## Workflow
 

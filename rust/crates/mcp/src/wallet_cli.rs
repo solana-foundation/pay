@@ -1,6 +1,7 @@
 //! The user's own `wallet-cli`, which proposes Ledger Agent Intent transfers
 //! for `topup` with `method: "ledger"`. `agent-intent send` only proposes:
-//! the user approves on their Ledger. Pay never installs `wallet-cli`.
+//! the user approves on their Ledger. Pay never installs `wallet-cli`: without
+//! it, the agent gets the install steps to run with the user's OK.
 
 use std::ffi::OsStr;
 use std::io::Read;
@@ -34,18 +35,32 @@ pub(crate) enum LedgerTopup {
     Ready(WalletCli),
     /// `wallet-cli` with no enrolled profile yet: one enrollment away.
     NeedsEnrollment(WalletCli),
+    /// No `wallet-cli` on `PATH`: an install and an enrollment away.
+    Missing,
 }
 
-impl LedgerTopup {
-    pub(crate) fn wallet_cli(&self) -> &WalletCli {
-        match self {
-            Self::Ready(wallet_cli) | Self::NeedsEnrollment(wallet_cli) => wallet_cli,
-        }
-    }
+/// Ledger top-ups on this machine, or `None` when its `wallet-cli` fails.
+// TODO: runs wallet-cli synchronously (~1s, up to the 15s list timeout);
+// move it off `pay mcp` startup if it delays MCP handshakes.
+pub(crate) fn detect() -> Option<LedgerTopup> {
+    detect_in(&std::env::var_os("PATH").unwrap_or_default())
+}
+
+fn detect_in(path: &OsStr) -> Option<LedgerTopup> {
+    let Some(wallet_cli) = WalletCli::find_in(path) else {
+        tracing::info!("no wallet-cli on PATH; suggesting its install");
+        return Some(LedgerTopup::Missing);
+    };
+    wallet_cli
+        .with_defaults(
+            crate::context::env_non_empty("PAY_LEDGER_PROFILE"),
+            crate::context::env_non_empty("PAY_LEDGER_ACCOUNT"),
+        )
+        .setup()
 }
 
 /// The Ledger top-up state of one `pay mcp` process: found at start-up, and
-/// checked again while the user is one enrollment away.
+/// checked again while `wallet-cli` is missing or has no enrolled profile.
 #[derive(Debug, Default)]
 pub(crate) struct LedgerState {
     state: std::sync::RwLock<Option<LedgerTopup>>,
@@ -68,12 +83,14 @@ impl LedgerState {
         self.state.read().map(|state| state.clone()).unwrap_or(None)
     }
 
-    /// The state now: while one enrollment away, list profiles again (at most
-    /// once a minute), so a profile enrolled since start-up counts.
+    /// The state now: while not set up, look again (at most once a minute),
+    /// so a `wallet-cli` installed or a profile enrolled since start-up counts.
     pub(crate) async fn current(&self) -> Option<LedgerTopup> {
         let state = self.snapshot();
-        let Some(LedgerTopup::NeedsEnrollment(wallet_cli)) = &state else {
-            return state;
+        let enrolling = match &state {
+            Some(LedgerTopup::NeedsEnrollment(wallet_cli)) => Some(wallet_cli.clone()),
+            Some(LedgerTopup::Missing) => None,
+            _ => return state,
         };
         if let Ok(mut rechecked) = self.rechecked.lock() {
             if rechecked.is_some_and(|at| at.elapsed() < ENROLLMENT_RECHECK) {
@@ -81,11 +98,13 @@ impl LedgerState {
             }
             *rechecked = Some(Instant::now());
         }
-        let wallet_cli = wallet_cli.clone();
-        let refreshed = tokio::task::spawn_blocking(move || wallet_cli.setup())
-            .await
-            .ok()
-            .flatten();
+        let refreshed = tokio::task::spawn_blocking(move || match enrolling {
+            Some(wallet_cli) => wallet_cli.setup(),
+            None => detect(),
+        })
+        .await
+        .ok()
+        .flatten();
         match refreshed {
             Some(now) => {
                 if let Ok(mut slot) = self.state.write() {
@@ -173,13 +192,6 @@ struct FailureDetail {
 }
 
 impl WalletCli {
-    /// The `wallet-cli` on `PATH`, if any.
-    // TODO: runs wallet-cli synchronously (~1s, up to the 15s list timeout);
-    // move it off `pay mcp` startup if it delays MCP handshakes.
-    pub(crate) fn find_on_path() -> Option<Self> {
-        Self::find_in(&std::env::var_os("PATH")?)
-    }
-
     /// Whether this `wallet-cli` can propose top-ups now, or after enrolling.
     pub(crate) fn setup(self) -> Option<LedgerTopup> {
         match self.enrolled_profiles() {
@@ -743,6 +755,31 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         assert!(fake(&dir, "not json", 0).setup().is_none());
+    }
+
+    #[test]
+    fn detect_suggests_installing_only_without_wallet_cli() {
+        let empty = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            detect_in(empty.path().as_os_str()),
+            Some(LedgerTopup::Missing)
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let enrolled = r#"{"status":"success","profiles":[
+            {"profileId":"a","profileStatus":"enrolled","environment":"production"}]}"#;
+        fake(&dir, enrolled, 0);
+        assert!(matches!(
+            detect_in(dir.path().as_os_str()),
+            Some(LedgerTopup::Ready(_))
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        fake(&dir, "not json", 0);
+        assert!(
+            detect_in(dir.path().as_os_str()).is_none(),
+            "broken, not missing"
+        );
     }
 
     #[tokio::test]

@@ -8,7 +8,7 @@ use rmcp::schemars;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::wallet_cli::{LedgerTopup, Profile, ProposedTransfer, TransferProposal, WalletCli};
+use crate::wallet_cli::{LedgerTopup, Profile, ProposedTransfer, TransferProposal};
 
 const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const DEFAULT_AMOUNT_USDC: f64 = 5.0;
@@ -23,9 +23,10 @@ const LEDGER_INSTRUCTIONS: &str = "Send the user target_url to approve the trans
 /// What `get_balance` and a failed paid `curl` tell the agent when `wallet-cli`
 /// is installed but has no enrolled profile.
 pub(crate) const LEDGER_ENROLL_HINT: &str = "Ledger top-ups are one step away: `wallet-cli` is \
-     installed but has no enrolled Agent Intent profile. When the balance cannot cover the next \
-     paid call and the user has a Ledger, suggest enrolling once with `wallet-cli agent-intent \
-     enroll` (see its `--help`; approved on the device); `topup` with `method: \"ledger\"` then \
+     installed but has no enrolled Agent Intent profile. When the balance cannot cover the whole \
+     task or the next paid call and the user has a Ledger, suggest enrolling once with \
+     `wallet-cli agent-intent enroll` (see its `--help`; approved on the device), then \
+     `wallet-cli agent-intent sync --profile <profile>`; `topup` with `method: \"ledger\"` then \
      works without restarting.";
 /// The same, when Ledger top-ups are set up.
 pub(crate) const LEDGER_TOPUP_HINT: &str = "Ledger top-ups are set up: when the balance cannot \
@@ -34,6 +35,14 @@ pub(crate) const LEDGER_TOPUP_HINT: &str = "Ledger top-ups are set up: when the 
      the shortfall if larger) and send the user `target_url`, unless they rejected one in this \
      conversation or one still awaits their approval; nothing moves until they approve it on \
      their Ledger.";
+/// The same, when this machine has no `wallet-cli`.
+pub(crate) const LEDGER_INSTALL_HINT: &str = "Ledger top-ups need Ledger's `wallet-cli`, which \
+     is not installed here. When the balance cannot cover the whole task or the next paid call \
+     and the user has a Ledger, offer to set it up, and run each step only after they agree: \
+     `npm i -g @ledgerhq/wallet-cli`, then `wallet-cli agent-intent enroll` (see its `--help`; the \
+     user approves it once on their Ledger), then `wallet-cli agent-intent sync --profile \
+     <profile>`. Guide: https://developers.ledger.com/docs/ai-tools/agent-intent. `topup` with \
+     `method: \"ledger\"` then works without restarting.";
 const LEDGER_DESCRIPTION: &str = "Top up Pay";
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, Serialize)]
@@ -138,7 +147,7 @@ struct ResolvedAccount {
 pub async fn run(
     params: Params,
     scope: &crate::context::CallScope,
-    wallet_cli: Option<&WalletCli>,
+    ledger: Option<&LedgerTopup>,
     is_cancelled: impl Fn() -> bool + Send + 'static,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
     let accounts = match scope.accounts.load() {
@@ -196,7 +205,7 @@ pub async fn run(
             let proposed = match propose_ledger_topup(
                 &params,
                 scope,
-                wallet_cli,
+                ledger,
                 &accounts,
                 &account,
                 amount_usdc,
@@ -270,14 +279,22 @@ pub async fn run(
 async fn propose_ledger_topup(
     params: &Params,
     scope: &crate::context::CallScope,
-    wallet_cli: Option<&WalletCli>,
+    ledger: Option<&LedgerTopup>,
     accounts: &pay_core::accounts::AccountsFile,
     account: &ResolvedAccount,
     amount_usdc: f64,
     is_cancelled: impl Fn() -> bool + Send + 'static,
 ) -> Result<ProposedTransfer, String> {
-    let Some(wallet_cli) = wallet_cli.cloned() else {
-        return Err(LEDGER_UNAVAILABLE.to_string());
+    let wallet_cli = match ledger {
+        Some(LedgerTopup::Ready(wallet_cli) | LedgerTopup::NeedsEnrollment(wallet_cli)) => {
+            wallet_cli.clone()
+        }
+        Some(LedgerTopup::Missing) => {
+            return Err(format!(
+                "{LEDGER_INSTALL_HINT} Until then, use `mobile_wallet` or `onramp`."
+            ));
+        }
+        None => return Err(LEDGER_UNAVAILABLE.to_string()),
     };
     let mainnet = pay_core::accounts::MAINNET_NETWORK;
     if let Some(network) = scope.network_override.as_deref().filter(|n| *n != mainnet) {
@@ -438,6 +455,7 @@ pub(crate) fn ledger_topup_hint(
     match ledger? {
         LedgerTopup::Ready(_) => Some(LEDGER_TOPUP_HINT),
         LedgerTopup::NeedsEnrollment(_) => Some(LEDGER_ENROLL_HINT),
+        LedgerTopup::Missing => Some(LEDGER_INSTALL_HINT),
     }
 }
 
@@ -600,6 +618,7 @@ fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wallet_cli::WalletCli;
 
     fn scope(local_files: Option<crate::context::LocalFiles>) -> crate::context::CallScope {
         crate::context::CallScope {
@@ -762,7 +781,10 @@ mod tests {
             cli: Option<&WalletCli>,
             is_cancelled: impl Fn() -> bool + Send + 'static,
         ) -> Result<serde_json::Value, String> {
-            let result = run(params, scope, cli, is_cancelled).await.unwrap();
+            let ledger = cli.cloned().map(LedgerTopup::Ready);
+            let result = run(params, scope, ledger.as_ref(), is_cancelled)
+                .await
+                .unwrap();
             let text = result.content[0].as_text().unwrap().text.clone();
             if result.is_error == Some(true) {
                 return Err(text);
@@ -840,6 +862,20 @@ mod tests {
         async fn without_wallet_cli_points_to_the_other_methods() {
             let err = call(params(), &pay_scope(), None).await.unwrap_err();
             assert!(err.contains("`mobile_wallet` or `onramp`"), "{err}");
+            assert!(!err.contains("npm"), "hosted: nothing to install");
+        }
+
+        #[tokio::test]
+        async fn without_wallet_cli_on_this_machine_gives_the_install_steps() {
+            let result = run(params(), &pay_scope(), Some(&LedgerTopup::Missing), || {
+                false
+            })
+            .await
+            .unwrap();
+            let text = &result.content[0].as_text().unwrap().text;
+            assert_eq!(result.is_error, Some(true));
+            assert!(text.contains("npm i -g @ledgerhq/wallet-cli"), "{text}");
+            assert!(text.contains("`mobile_wallet` or `onramp`"), "{text}");
         }
 
         #[tokio::test]
@@ -1052,9 +1088,10 @@ mod tests {
         #[tokio::test]
         #[ignore = "requires a local wallet-cli with an enrolled Agent Intent profile"]
         async fn real_wallet_cli_dry_run() {
-            let cli = WalletCli::find_on_path()
-                .expect("wallet-cli on PATH")
-                .with_dry_run();
+            let Some(LedgerTopup::Ready(cli)) = crate::wallet_cli::detect() else {
+                panic!("needs wallet-cli with an enrolled profile on PATH");
+            };
+            let cli = cli.with_dry_run();
             let real = Params {
                 amount_usdc: Some(1.0),
                 ledger_profile: std::env::var("PAY_LEDGER_E2E_PROFILE").ok(),
@@ -1073,6 +1110,7 @@ mod tests {
         let cli = || WalletCli::at("/usr/local/bin/wallet-cli");
         let ready = LedgerTopup::Ready(cli());
         let enrollable = LedgerTopup::NeedsEnrollment(cli());
+        let missing = LedgerTopup::Missing;
         assert_eq!(
             ledger_topup_hint(Some(&ready), "mainnet"),
             Some(LEDGER_TOPUP_HINT)
@@ -1088,9 +1126,28 @@ mod tests {
             "wallet-cli agent-intent \
      enroll"
         ));
+        assert!(LEDGER_ENROLL_HINT.contains("agent-intent sync"));
+        assert_eq!(
+            ledger_topup_hint(Some(&missing), "mainnet"),
+            Some(LEDGER_INSTALL_HINT)
+        );
+        for step in [
+            "npm i -g @ledgerhq/wallet-cli",
+            "agent-intent enroll",
+            "agent-intent sync",
+            "only after they agree",
+            "https://developers.ledger.com/docs/ai-tools/agent-intent",
+        ] {
+            assert!(LEDGER_INSTALL_HINT.contains(step), "{step}");
+        }
         assert_eq!(ledger_topup_hint(None, "mainnet"), None);
         for network in ["localnet", "devnet"] {
             assert_eq!(ledger_topup_hint(Some(&ready), network), None, "{network}");
+            assert_eq!(
+                ledger_topup_hint(Some(&missing), network),
+                None,
+                "{network}"
+            );
             assert_eq!(
                 ledger_topup_hint(Some(&enrollable), network),
                 None,
