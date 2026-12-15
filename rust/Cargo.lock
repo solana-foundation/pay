@@ -5234,10 +5234,12 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "solana-hash 4.7.0",
  "solana-keychain",
  "solana-message 4.5.0",
  "solana-pay-kit",
  "solana-pubkey 3.0.0",
+ "solana-signature",
  "solana-transaction 4.2.0",
  "thiserror 2.0.20",
  "tokio",
@@ -8926,7 +8928,7 @@ dependencies = [
 [[package]]
 name = "solana-pay-kit"
 version = "0.10.0"
-source = "git+https://github.com/solana-foundation/pay-kit.git?rev=7995d342069022463bce255e229e2feddfe9123e#7995d342069022463bce255e229e2feddfe9123e"
+source = "git+https://github.com/solana-foundation/pay-kit.git?rev=e71df8cd594bd790db1fa8247273135dfa7d3d8c#e71df8cd594bd790db1fa8247273135dfa7d3d8c"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
