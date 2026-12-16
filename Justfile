@@ -83,6 +83,12 @@ update target:
 lint:
     cd typescript && pnpm --filter @solana/pay lint
     cd rust && cargo clippy --workspace --all-targets -- -D warnings
+    node agent-plugins/build.mjs check
+
+# Package the hosted connector for every marketplace: `just connectors sync`,
+# `just connectors check`, `just connectors dist <dir>`
+connectors *ARGS:
+    node agent-plugins/build.mjs {{ARGS}}
 
 # Test everything
 test:

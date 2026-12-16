@@ -15,6 +15,42 @@ package. It contains:
 
 There is no executable code and nothing that downloads or updates itself.
 
+`plugin.json` and `mcp.json` are the source for every host's format.
+`agent-plugins/build.mjs` derives the Claude Code files (`.claude-plugin/`,
+`.mcp.json`), the Gemini CLI extension, the MCP Registry entry and the
+marketplace ZIPs from them; run `just connectors sync` after editing either.
+
+## Install in Claude Code
+
+```
+/plugin install pay --marketplace solana-foundation/pay
+```
+
+## Install in Claude, ChatGPT, Gemini, Grok or Muse
+
+Until Pay is listed in a host's directory, add it as a custom connector with
+the server URL `https://mcp.pay.sh/connect` and sign in when asked:
+
+- **Claude**: Settings → Connectors → Add custom connector.
+- **ChatGPT**: enable developer mode in the Apps settings, then create an app
+  with the URL.
+- **Gemini** (gemini.google.com, personal accounts in the US): add a custom
+  app with the URL.
+- **Grok** (grok.com): Connectors → New Connector → Custom.
+- **Muse**: ask Muse to build a custom connector for the URL.
+
+## Install in Antigravity or Gemini CLI
+
+Download `pay-agent-plugin-<version>.zip` (Antigravity) or
+`pay-gemini-extension-<version>.zip` (Gemini CLI) from the
+[latest `connectors-v*` release](https://github.com/solana-foundation/pay/releases),
+unzip it, and install the directory:
+
+```bash
+agy plugin install ./pay-agent-plugin
+gemini extensions install ./pay-gemini-extension
+```
+
 ## Install in Hermes Agent
 
 From the Hermes plugin catalog:
