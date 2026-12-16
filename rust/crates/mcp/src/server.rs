@@ -22,6 +22,9 @@ pub struct PayMcp {
     catalog_outbound: OutboundPolicy,
 }
 
+/// Tools the hosted connector never lists or dispatches.
+const HOSTED_DISABLED_TOOLS: &[&str] = &["sell_inference", "create_skill"];
+
 impl Default for PayMcp {
     fn default() -> Self {
         Self::new()
@@ -46,10 +49,15 @@ impl PayMcp {
         }
     }
 
-    /// Hosted connectors cannot launch an inference worker on the user's machine.
+    /// Hosted connectors expose only what a remote wallet connection needs:
+    /// no inference worker on the user's machine (`sell_inference`), and no
+    /// provider authoring (`create_skill`), which belongs with the developer's
+    /// code and the local CLI.
     pub fn with_hosted_context(context: Arc<dyn PayContext>) -> Self {
         let mut server = Self::with_context(context);
-        server.tool_router.disable_route("sell_inference");
+        for tool in HOSTED_DISABLED_TOOLS {
+            server.tool_router.disable_route(*tool);
+        }
         server.catalog_outbound = OutboundPolicy::PublicInternetOnly;
         server
     }
@@ -311,6 +319,39 @@ mod tests {
         let mcp = PayMcp::new();
         let info = mcp.get_info();
         assert_eq!(info.protocol_version, ProtocolVersion::V_2025_06_18);
+    }
+
+    #[test]
+    fn only_local_servers_expose_provider_authoring() {
+        let local = PayMcp::new();
+        assert!(local.tool_router.has_route("create_skill"));
+        assert!(
+            local
+                .get_info()
+                .instructions
+                .unwrap()
+                .contains("create_skill")
+        );
+        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()));
+        assert!(!hosted.tool_router.has_route("create_skill"));
+        assert!(hosted.tool_router.is_disabled("create_skill"));
+        assert!(
+            !hosted
+                .get_info()
+                .instructions
+                .unwrap()
+                .contains("create_skill")
+        );
+        for tool in hosted.tool_router.list_all() {
+            assert_ne!(tool.name, "create_skill");
+            assert!(
+                !tool
+                    .description
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("create_skill")
+            );
+        }
     }
 
     #[test]

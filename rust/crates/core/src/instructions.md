@@ -23,7 +23,6 @@ Never answer "Can pay do X" from memory; check `list_catalog`.
   when using `onramp`.
 - Balance empty or too low for the task: explain the shortfall and offer
   `topup` to deposit stablecoins.
-- Provider authoring or review: call `create_skill({content})`.
 
 Pay can cover paid APIs and catalog-backed workflows such as web search,
 scraping, enrichment, social data, live research, AI/media generation, OCR,

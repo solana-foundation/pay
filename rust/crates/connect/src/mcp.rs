@@ -780,6 +780,12 @@ pub(crate) mod tests {
                 .unwrap()
                 .contains("sell_inference")
         );
+        assert!(
+            !init[0]["result"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("create_skill")
+        );
 
         let (status, _, _) = mcp_post(&app, Some("tok-alpha"), Some(&session), INITIALIZED).await;
         assert_eq!(status, StatusCode::ACCEPTED);
@@ -807,12 +813,25 @@ pub(crate) mod tests {
             "tool metadata must not recommend it"
         );
 
-        let call = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sell_inference","arguments":{}}}"#;
-        let (status, _, body) = mcp_post(&app, Some("tok-alpha"), Some(&session), call).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let response = sse_json(&body);
-        assert_eq!(response[0]["error"]["code"], -32602, "{body}");
-        assert_eq!(response[0]["error"]["message"], "tool not found", "{body}");
+        assert!(!tools.iter().any(|name| name == "create_skill"));
+        assert!(
+            !body.contains("create_skill"),
+            "tool metadata must not recommend it"
+        );
+
+        for (id, tool) in [(3, "sell_inference"), (4, "create_skill")] {
+            let call = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{tool}","arguments":{{}}}}}}"#
+            );
+            let (status, _, body) = mcp_post(&app, Some("tok-alpha"), Some(&session), &call).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let response = sse_json(&body);
+            assert_eq!(response[0]["error"]["code"], -32602, "{tool}: {body}");
+            assert_eq!(
+                response[0]["error"]["message"], "tool not found",
+                "{tool}: {body}"
+            );
+        }
     }
 
     #[tokio::test]
