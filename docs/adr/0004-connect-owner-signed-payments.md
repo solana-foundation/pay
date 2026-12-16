@@ -1,7 +1,7 @@
 # ADR 0004: Hosted wallets are signed for by their owner
 
 Status: accepted · Living design
-Updated: 2026-12-15
+Updated: 2026-12-16
 
 ## Scope and concepts
 
@@ -92,8 +92,15 @@ Through the MCP connector:
    (`Approvals::create`, after inspection) and, when the client supports MCP
    URL elicitation, sends `https://connect.pay.sh/a/<id>`. A client that
    declines the link has refused the payment. A client without URL
-   elicitation is not told anything: the owner finds the payment on
-   connect.pay.sh's home page.
+   elicitation (Grok Bot, observed 2026-12-16) gets the link in the tool's
+   answer instead: the `curl` handler runs the call in a task and races it
+   against `ApprovalPolicy::early_answer`; when the signer announces the
+   approval it answers at once with a Markdown link and the approval id,
+   and the task keeps waiting (`pay_mcp::detached`). The agent then calls
+   `get_payment_result` with the id, which waits up to 55 seconds for the
+   decision and returns the original request's response to the same
+   wallet only. The owner can also find the payment on connect.pay.sh's
+   home page.
 4. The page (signed-in owner, `/api/approvals/*`) fetches the transaction
    (`POST …/prepare`), decodes, shows, signs with the wallet, and posts the
    signature.
@@ -154,8 +161,11 @@ transaction.
   signed-in session could sign. If the app secret alone can add a signer or
   act for a user, pay-connect's Privy credentials still matter. Both need a
   spike against a real Privy app before this is relied on.
-- **Hosts without URL elicitation** show nothing; the owner must know to
-  open connect.pay.sh.
+- **Hosts without URL elicitation** depend on the agent showing the link
+  from the tool's answer and coming back for the result. A detached call
+  lives in the process that ran it (at most 256 at once, results kept 10
+  minutes), so it does not survive a restart or a second instance; past
+  the cap a call waits in place as before.
 - **The owner has under a minute.** That is the life of a blockhash, and
   enough for a signed-in owner with the link in front of them; an owner who
   has to sign in first will usually miss it and need the app to ask again.

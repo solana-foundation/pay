@@ -800,6 +800,7 @@ pub(crate) mod tests {
             .collect();
         for expected in [
             "curl",
+            "get_payment_result",
             "get_balance",
             "topup",
             "list_catalog",
