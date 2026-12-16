@@ -17,8 +17,11 @@ There is no executable code and nothing that downloads or updates itself.
 
 `plugin.json` and `mcp.json` are the source for every host's format.
 `agent-plugins/build.mjs` derives the Claude Code files (`.claude-plugin/`,
-`.mcp.json`), the Gemini CLI extension, the MCP Registry entry and the
-marketplace ZIPs from them; run `just connectors sync` after editing either.
+`.mcp.json`), Antigravity's `mcp_config.json`, the Gemini CLI extension, the
+MCP Registry entry and the marketplace ZIPs from them; run
+`just connectors sync` after editing either. Keep `mcp.json` to Agent Plugins
+1.0.0 fields (`type`, `url`, `headers`): Hermes refuses a server entry with
+any other, and the build enforces it.
 
 ## Install in Claude Code
 
