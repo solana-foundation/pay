@@ -95,12 +95,41 @@ jobs:
   # Store reviewers open these links; a 404 is an automatic rejection, so a
   # release with a dead listing URL is not worth cutting.
   listing-urls:
-    name: Check listing URLs
+    name: Check listing URLs and OAuth endpoints
     needs: package
     if: needs.package.outputs.publish == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pay-connectors-${{ needs.package.outputs.version }}
+          path: dist/connectors
+      # ChatGPT uses the endpoints in its ZIP, not the server's metadata, so
+      # a route that moved in pay-connect would break sign-in silently.
+      - name: The ChatGPT ZIP's OAuth endpoints match the live server's metadata
+        env:
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          unzip -p "dist/connectors/pay-chatgpt-${VERSION}.zip" mcp.json > chatgpt-mcp.json
+          node - <<'JS'
+          const assert = require("node:assert/strict");
+          const fs = require("node:fs");
+          const [server] = Object.values(JSON.parse(fs.readFileSync("chatgpt-mcp.json", "utf8")).mcpServers);
+          const auth = server.extensions["com.openai"].auth;
+          const origin = new URL(server.url).origin;
+          fetch(`${origin}/.well-known/oauth-authorization-server`, { signal: AbortSignal.timeout(20000) })
+            .then((response) => {
+              assert.equal(response.status, 200, "authorization server metadata");
+              return response.json();
+            })
+            .then((metadata) => {
+              assert.equal(auth.authorizationUrl, metadata.authorization_endpoint);
+              assert.equal(auth.tokenUrl, metadata.token_endpoint);
+              assert.equal(auth.registrationUrl, metadata.registration_endpoint);
+              console.log("OAuth endpoints match", origin);
+            });
+          JS
       # Fails only on a page that is gone or broken. solana.com sits behind
       # Vercel's bot checkpoint, which answers scripts 429 while browsers
       # (and reviewers) get the page, so any other status is a warning.
@@ -144,7 +173,7 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --target "${GITHUB_SHA}" \
             --title "Pay connector ${VERSION}" \
-            --notes "Marketplace packages for the hosted Pay connector (https://mcp.pay.sh/connect). Upload pay-agent-plugin-${VERSION}.zip to ChatGPT; fill the other portals from SUBMISSIONS.md. See docs/adr/0005-connector-distribution.md."
+            --notes "Marketplace packages for the hosted Pay connector (https://mcp.pay.sh/connect). Upload pay-chatgpt-${VERSION}.zip to ChatGPT; fill the other portals from SUBMISSIONS.md. See docs/adr/0005-connector-distribution.md."
 
   # GitHub OIDC proves this repository owns io.github.solana-foundation/*;
   # no secret is stored. Independent of listing URLs: the registry lists the
