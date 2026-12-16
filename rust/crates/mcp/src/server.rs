@@ -9,6 +9,7 @@ use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use std::sync::Arc;
 
 use crate::context::{LocalContext, PayContext};
+use crate::detached::Detached;
 use crate::tools;
 use pay_core::client::fetch::OutboundPolicy;
 
@@ -20,10 +21,16 @@ pub struct PayMcp {
     /// come from remote catalog data, so a hosted server keeps them on the
     /// public internet.
     catalog_outbound: OutboundPolicy,
+    /// Paid calls that answered early with an approval link.
+    detached: Arc<Detached>,
 }
 
 /// Tools the hosted connector never lists or dispatches.
 const HOSTED_DISABLED_TOOLS: &[&str] = &["sell_inference", "create_skill"];
+
+/// Tools only the hosted connector serves: a local server signs with the
+/// user's own key and never answers a paid call early.
+const HOSTED_ONLY_TOOLS: &[&str] = &["get_payment_result"];
 
 impl Default for PayMcp {
     fn default() -> Self {
@@ -41,12 +48,17 @@ impl PayMcp {
     /// A server whose calls are resolved by `context`, with local tools enabled.
     /// Hosted deployments must use [`Self::with_hosted_context`].
     pub fn with_context(context: Arc<dyn PayContext>) -> Self {
-        Self {
+        let mut server = Self {
             tool_router: Self::tool_router(),
             session_cache: Arc::new(tools::curl::SessionCache::default()),
             context,
             catalog_outbound: OutboundPolicy::Unrestricted,
+            detached: Arc::new(Detached::default()),
+        };
+        for tool in HOSTED_ONLY_TOOLS {
+            server.tool_router.disable_route(*tool);
         }
+        server
     }
 
     /// Hosted connectors expose only what a remote wallet connection needs:
@@ -57,6 +69,9 @@ impl PayMcp {
         let mut server = Self::with_context(context);
         for tool in HOSTED_DISABLED_TOOLS {
             server.tool_router.disable_route(*tool);
+        }
+        for tool in HOSTED_ONLY_TOOLS {
+            server.tool_router.enable_route(tool);
         }
         server.catalog_outbound = OutboundPolicy::PublicInternetOnly;
         server
@@ -96,7 +111,43 @@ and does not submit the request or payment.
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let scope = self.context.scope(&ctx)?;
-        tools::curl::run(params, ctx.peer, self.session_cache.clone(), scope).await
+        let early = scope.approval.early_answer();
+        let call = tools::curl::run(params, ctx.peer, self.session_cache.clone(), scope);
+        match early {
+            None => call.await,
+            // The payment may wait on an approval this client cannot show:
+            // run it in a task so the tool can answer with the link first.
+            Some(early) => self.detached.run(tokio::spawn(call), early).await,
+        }
+    }
+
+    #[tool(
+        description = r#"Get the response of a paid request that is waiting for the user's approval.
+
+When `curl` answers with an approval link instead of a response, show the user
+the link, then call this with the `id` from that answer. It waits for the user
+to approve or decline (up to about a minute) and returns the original
+request's response, or why the payment did not happen."#
+    )]
+    async fn get_payment_result(
+        &self,
+        Parameters(params): Parameters<tools::get_payment_result::Params>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        if !tools::get_payment_result::is_approval_id(&params.id) {
+            return Err(rmcp::ErrorData::invalid_params(
+                "That is not a payment id.",
+                None,
+            ));
+        }
+        let scope = self.context.scope(&ctx)?;
+        let Some(payer) = scope.approval.payer() else {
+            return Err(rmcp::ErrorData::invalid_params(
+                "No payment waits for approval on this connection.",
+                None,
+            ));
+        };
+        self.detached.collect(&params.id, &payer).await
     }
 
     #[tool(
@@ -319,6 +370,22 @@ mod tests {
         let mcp = PayMcp::new();
         let info = mcp.get_info();
         assert_eq!(info.protocol_version, ProtocolVersion::V_2025_06_18);
+    }
+
+    #[test]
+    fn only_hosted_servers_collect_early_payment_answers() {
+        let local = PayMcp::new();
+        assert!(!local.tool_router.has_route("get_payment_result"));
+        assert!(local.tool_router.has_route("curl"));
+        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()));
+        assert!(hosted.tool_router.has_route("get_payment_result"));
+        assert!(
+            hosted
+                .tool_router
+                .list_all()
+                .iter()
+                .any(|tool| tool.name == "get_payment_result")
+        );
     }
 
     #[test]

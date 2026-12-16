@@ -1209,7 +1209,10 @@ impl PayContext for CloudContext {
             network_override: Some(MAINNET_NETWORK.to_string()),
             account_override: Some(record.account_name.clone()),
             rpc_url_override: None,
-            approval: Arc::new(crate::approval::signer::OwnerApproval { call: this_call }),
+            approval: Arc::new(crate::approval::signer::OwnerApproval {
+                call: this_call,
+                wallet,
+            }),
             // Fail closed on challenge-selected terms: mainnet stablecoins
             // only, before any payment is built or signed.
             payment_permissions: Some(Arc::new(record.payment_permissions())),

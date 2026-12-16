@@ -2,13 +2,17 @@
 
 mod auth;
 pub mod context;
+pub mod detached;
 pub mod permissions;
 pub mod policy;
 mod server;
 mod tools;
 
 pub use auth::ElicitationAuth;
-pub use context::{ApprovalHold, ApprovalPolicy, CallScope, LocalContext, LocalFiles, PayContext};
+pub use context::{
+    ApprovalHold, ApprovalPolicy, CallScope, EarlyAnswer, LocalContext, LocalFiles, PayContext,
+    PendingApproval,
+};
 pub use permissions::{ApprovedRecipients, McpPermissions, PermissionConfig};
 
 use rmcp::ServiceExt;

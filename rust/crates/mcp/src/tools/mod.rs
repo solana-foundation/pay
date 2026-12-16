@@ -2,6 +2,7 @@ pub mod create_skill;
 pub mod curl;
 pub mod get_balance;
 pub mod get_catalog_entry;
+pub mod get_payment_result;
 pub mod list_catalog;
 pub mod search_catalog;
 pub mod sell_inference;

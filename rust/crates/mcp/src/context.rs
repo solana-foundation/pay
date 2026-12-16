@@ -144,6 +144,39 @@ pub trait ApprovalPolicy: Send + Sync {
     fn failure_note(&self) -> Option<String> {
         None
     }
+
+    /// For approvals made outside the client (a hosted wallet's owner, on a
+    /// web page): a channel that fires once if the call ends up waiting on an
+    /// approval the client cannot show. The tool then answers the agent with
+    /// the link at once and the call finishes in the background. `None`: the
+    /// call always runs to its end before answering.
+    fn early_answer(&self) -> Option<EarlyAnswer> {
+        None
+    }
+
+    /// Who this caller pays as, so a call that answered early is collected
+    /// only by the same payer. `None` where calls never answer early.
+    fn payer(&self) -> Option<String> {
+        None
+    }
+}
+
+/// What a tool call tells the agent while its approval is still open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApproval {
+    /// The approval's id: what `get_payment_result` collects the call by.
+    pub id: String,
+    /// For the agent to show the user, with the link to approve at.
+    pub message: String,
+}
+
+/// See [`ApprovalPolicy::early_answer`].
+pub struct EarlyAnswer {
+    /// The payer, as [`ApprovalPolicy::payer`] names it.
+    pub payer: String,
+    /// Sent at most once; dropped unsent when the call never waits on an
+    /// approval the client cannot show.
+    pub pending: tokio::sync::oneshot::Receiver<PendingApproval>,
 }
 
 /// Reservations made for one signing operation, released on drop unless
