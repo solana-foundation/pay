@@ -1118,6 +1118,20 @@ pub struct RegistrationRequest {
 }
 
 /// `POST /oauth/register`
+/// Where a registration's callbacks go, as `scheme://host` only: enough to
+/// tell which host registered, never a path or query that could carry a
+/// secret. At most [`MAX_REDIRECT_URIS`] are listed, as many as are kept.
+fn redirect_origins(uris: &[String]) -> String {
+    uris.iter()
+        .take(MAX_REDIRECT_URIS)
+        .map(|uri| match url::Url::parse(uri) {
+            Ok(url) => format!("{}://{}", url.scheme(), url.host_str().unwrap_or("")),
+            Err(_) => "invalid".to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub async fn register(State(state): State<AppState>, body: Bytes) -> Result<Response, ApiError> {
     let store = oauth_of(&state)?;
     let req: RegistrationRequest = json_body(&body, MAX_REGISTRATION_BYTES).map_err(|e| {
@@ -1126,6 +1140,7 @@ pub async fn register(State(state): State<AppState>, body: Bytes) -> Result<Resp
     tracing::info!(
         name = req.client_name.as_deref().unwrap_or("-"),
         redirect_count = req.redirect_uris.len(),
+        redirects = %redirect_origins(&req.redirect_uris),
         auth = req.token_endpoint_auth_method.as_deref().unwrap_or("none"),
         "oauth registration request"
     );
@@ -2283,6 +2298,27 @@ mod tests {
 
     fn advance(now: &AtomicU64, by: Duration) {
         now.fetch_add(millis(by), Ordering::SeqCst);
+    }
+
+    #[test]
+    fn registration_logs_name_callbacks_by_origin_only() {
+        let uris = [
+            "https://www.cursor.com/agents/mcp/oauth/callback?token=secret".to_string(),
+            "cursor://anysphere.cursor-mcp/oauth/callback".to_string(),
+            "http://localhost:8787/callback".to_string(),
+            "not a url".to_string(),
+        ];
+        let logged = redirect_origins(&uris);
+        assert_eq!(
+            logged,
+            "https://www.cursor.com cursor://anysphere.cursor-mcp http://localhost invalid"
+        );
+        assert!(!logged.contains("secret") && !logged.contains("callback"));
+        let many = vec!["https://a.example/cb".to_string(); MAX_REDIRECT_URIS + 5];
+        assert_eq!(
+            redirect_origins(&many).split(' ').count(),
+            MAX_REDIRECT_URIS
+        );
     }
 
     async fn register(store: &Store) -> Client {
