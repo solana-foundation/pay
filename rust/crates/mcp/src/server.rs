@@ -65,8 +65,14 @@ impl PayMcp {
     /// no inference worker on the user's machine (`sell_inference`), and no
     /// provider authoring (`create_skill`), which belongs with the developer's
     /// code and the local CLI.
-    pub fn with_hosted_context(context: Arc<dyn PayContext>) -> Self {
+    ///
+    /// `detached` holds paid calls that answered early with an approval
+    /// link. It must be shared by every session of the process: a client may
+    /// collect a result from another MCP session than the call's (Duet does,
+    /// 2026-12-16), and `get_payment_result` checks the payer, not the session.
+    pub fn with_hosted_context(context: Arc<dyn PayContext>, detached: Arc<Detached>) -> Self {
         let mut server = Self::with_context(context);
+        server.detached = detached;
         for tool in HOSTED_DISABLED_TOOLS {
             server.tool_router.disable_route(*tool);
         }
@@ -399,11 +405,20 @@ mod tests {
     }
 
     #[test]
+    fn every_hosted_session_shares_one_store_of_early_answers() {
+        let shared: Arc<Detached> = Arc::default();
+        let first = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), shared.clone());
+        let second = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), shared.clone());
+        assert!(Arc::ptr_eq(&first.detached, &second.detached));
+        assert!(Arc::ptr_eq(&first.detached, &shared));
+    }
+
+    #[test]
     fn only_hosted_servers_collect_early_payment_answers() {
         let local = PayMcp::new();
         assert!(!local.tool_router.has_route("get_payment_result"));
         assert!(local.tool_router.has_route("curl"));
-        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()));
+        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default());
         assert!(hosted.tool_router.has_route("get_payment_result"));
         assert!(
             hosted
@@ -425,7 +440,7 @@ mod tests {
                 .unwrap()
                 .contains("create_skill")
         );
-        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()));
+        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default());
         assert!(!hosted.tool_router.has_route("create_skill"));
         assert!(hosted.tool_router.is_disabled("create_skill"));
         assert!(
@@ -451,7 +466,7 @@ mod tests {
     fn only_local_servers_expose_inference_selling() {
         let local = PayMcp::new();
         assert!(local.tool_router.has_route("sell_inference"));
-        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()));
+        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default());
         assert!(!hosted.tool_router.has_route("sell_inference"));
         assert!(hosted.tool_router.is_disabled("sell_inference"));
         assert!(
@@ -476,7 +491,7 @@ mod tests {
     #[test]
     fn only_local_servers_fetch_catalog_details_from_local_hosts() {
         assert_eq!(PayMcp::new().catalog_outbound, OutboundPolicy::Unrestricted);
-        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()));
+        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default());
         assert_eq!(hosted.catalog_outbound, OutboundPolicy::PublicInternetOnly);
     }
 

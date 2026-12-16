@@ -239,13 +239,21 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Routes for the connector: `/connect` and everything under it. Each session
-/// gets a `PayMcp` resolving its calls through `context`.
+/// gets a `PayMcp` resolving its calls through `context`; all of them share
+/// one store of paid calls waiting for approval, since a client may collect a
+/// result from another session than the one that made the call.
 pub fn router(auth: Auth, context: Arc<dyn pay_mcp::PayContext>) -> Router {
     let transport =
         StreamableHttpServerConfig::default().with_allowed_hosts(auth.cfg.allowed_hosts.clone());
+    let detached: Arc<pay_mcp::detached::Detached> = Arc::default();
     let service: StreamableHttpService<pay_mcp::PayMcp, LocalSessionManager> =
         StreamableHttpService::new(
-            move || Ok(pay_mcp::PayMcp::with_hosted_context(context.clone())),
+            move || {
+                Ok(pay_mcp::PayMcp::with_hosted_context(
+                    context.clone(),
+                    detached.clone(),
+                ))
+            },
             Default::default(),
             transport,
         );

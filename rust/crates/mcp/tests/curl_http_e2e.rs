@@ -236,7 +236,7 @@ async fn call_http(case: &HttpCase) -> CallToolResult {
     // Poll both initialization futures together; there is no detached startup task.
     let (server, client) = tokio::join!(
         if case.hosted {
-            PayMcp::with_hosted_context(Arc::new(TestContext { hosted: true }))
+            PayMcp::with_hosted_context(Arc::new(TestContext { hosted: true }), Arc::default())
         } else {
             PayMcp::with_context(Arc::new(TestContext { hosted: false }))
         }
