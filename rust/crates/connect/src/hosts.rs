@@ -145,6 +145,22 @@ pub static HOSTS: &[HostProfile] = &[
             completes_oauth: true,
         },
     },
+    // Meta's Muse: its app registers as "Muse" with Meta's agent callback
+    // (observed 2026-12-16).
+    HostProfile {
+        id: "muse",
+        display_name: "Muse",
+        client_names: &["Muse"],
+        redirects: &[Redirect::Exact(
+            "https://agent.meta.ai/api/hatch/oauth/callback",
+        )],
+        also_accepts: &[],
+        quirks: Quirks {
+            dynamic_registration: true,
+            static_header: false,
+            completes_oauth: true,
+        },
+    },
     HostProfile {
         id: "claude",
         display_name: "Claude",
@@ -495,6 +511,19 @@ mod tests {
         );
         // An unverified client cannot borrow the name.
         assert!(names_known_host("Grok Bot") && names_known_host("grok-bot"));
+    }
+
+    #[test]
+    fn muse_is_recognised_by_its_callback() {
+        let callback = "https://agent.meta.ai/api/hatch/oauth/callback";
+        assert_eq!(identify(Some("Muse"), &uris(&[callback])).id, "muse");
+        assert_eq!(identify(None, &uris(&[callback])).id, "muse");
+        assert_eq!(by_id("muse").display_name, "Muse");
+        // The name alone, beside someone else's callback, is no known host.
+        assert_eq!(
+            identify(Some("Muse"), &uris(&["https://attacker.example/cb"])).id,
+            "generic"
+        );
     }
 
     #[test]
