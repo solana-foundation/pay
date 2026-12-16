@@ -101,11 +101,19 @@ server. Both plugins can be installed side by side.
 
 ## What to know before installing
 
-- **Spends money.** The `curl` tool pays HTTP 402 challenges from your Pay
-  balance in stablecoins. Pay asks for confirmation of each payment through MCP
-  elicitation; Hermes shows the request to you and declines it when nobody can
-  answer (cron, unattended runs). Hosted Pay also enforces its own spending
-  policy. Hosted confirmations do not use local Touch ID.
+- **Spends money, only with your signature.** The `curl` tool pays HTTP 402
+  challenges from your Pay balance in stablecoins. You sign each payment
+  yourself on connect.pay.sh with your wallet's passkey; the hosted server
+  holds no key that can spend from your wallet, and accepts only a plain
+  payment transaction. Pay sends the approval link (`https://connect.pay.sh/a/<id>`)
+  as an MCP URL elicitation; declining that link refuses the payment. A
+  payment left unsigned also waits on connect.pay.sh's home page, and the call
+  gives up after about 50 seconds, naming the link. Under cron and other
+  unattended runs nobody can sign, so paid calls fail and nothing is spent.
+- **Hermes and approval links.** Hermes releases that decline MCP URL
+  elicitations refuse every hosted payment this way; catalog tools still
+  work. Use a Hermes release that shows URL elicitations, or the
+  [`pay-cli`](../pay-cli/README.md) plugin, to pay from Hermes.
 - **Network calls.** Tool calls go to `mcp.pay.sh`, and paid requests reach
   the catalog provider you choose through the Pay gateway.
 - **Remote tool set.** The tools are served by the hosted MCP server at runtime
