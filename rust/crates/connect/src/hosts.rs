@@ -61,7 +61,11 @@ pub struct HostProfile {
     pub display_name: &'static str,
     /// `client_name` values the host registers under.
     client_names: &'static [&'static str],
+    /// Callbacks that identify this host.
     redirects: &'static [Redirect],
+    /// Callbacks this host may also register, which do not identify it
+    /// because another host registers them too.
+    also_accepts: &'static [Redirect],
     pub quirks: Quirks,
 }
 
@@ -69,7 +73,12 @@ impl HostProfile {
     /// Whether a code sent to `uri` stays with this host: one of its own
     /// callbacks, or loopback on the user's machine.
     fn accepts_redirect(&self, uri: &Url) -> bool {
-        is_loopback(uri) || self.redirects.iter().any(|r| r.matches(uri))
+        is_loopback(uri)
+            || self
+                .redirects
+                .iter()
+                .chain(self.also_accepts)
+                .any(|r| r.matches(uri))
     }
 
     /// A name or callback claims a profile only when every registered
@@ -95,6 +104,9 @@ impl HostProfile {
     }
 }
 
+/// Where Cursor's cloud agents, and Grok Bot on top of them, receive codes.
+const CURSOR_CLOUD_CALLBACK: &str = "https://www.cursor.com/agents/mcp/oauth/callback";
+
 /// The hosts pay-connect knows, in the order they are tried. A host that
 /// matches none is `GENERIC`, served exactly like the others.
 pub static HOSTS: &[HostProfile] = &[
@@ -106,6 +118,7 @@ pub static HOSTS: &[HostProfile] = &[
             Redirect::Exact("https://grok.com/connectors-oauth-exchange-code/"),
             Redirect::Exact("https://grok.com/connectors/oauth/callback"),
         ],
+        also_accepts: &[],
         // Observed 2026-09-17: registers, then never opens the
         // authorization endpoint, and sends no header from its dialog.
         quirks: Quirks {
@@ -114,11 +127,30 @@ pub static HOSTS: &[HostProfile] = &[
             completes_oauth: false,
         },
     },
+    // Grok Bot (SpaceXAI and Cursor) runs on Cursor's cloud agents: it
+    // registers as "Cursor", with user agent `Cursor/1.0.0`, and Cursor's
+    // cloud-agent callback (observed 2026-12-16). Nothing else in the
+    // registration tells it apart, so that callback is shown as Grok Bot,
+    // Cursor's own cloud agents included; Cursor's desktop app, which uses
+    // `cursor://` and loopback without that callback, stays "Cursor".
+    HostProfile {
+        id: "grok-bot",
+        display_name: "Grok Bot",
+        client_names: &[],
+        redirects: &[Redirect::Exact(CURSOR_CLOUD_CALLBACK)],
+        also_accepts: &[Redirect::Scheme("cursor")],
+        quirks: Quirks {
+            dynamic_registration: true,
+            static_header: false,
+            completes_oauth: true,
+        },
+    },
     HostProfile {
         id: "claude",
         display_name: "Claude",
         client_names: &["Claude", "claude.ai", "Claude Web"],
         redirects: &[Redirect::Exact("https://claude.ai/api/mcp/auth_callback")],
+        also_accepts: &[],
         quirks: Quirks {
             dynamic_registration: true,
             static_header: false,
@@ -133,6 +165,7 @@ pub static HOSTS: &[HostProfile] = &[
             Redirect::Exact("https://chatgpt.com/connector_platform_oauth_redirect"),
             Redirect::Prefix("https://chatgpt.com/connector/oauth/"),
         ],
+        also_accepts: &[],
         quirks: Quirks {
             dynamic_registration: true,
             static_header: false,
@@ -144,9 +177,10 @@ pub static HOSTS: &[HostProfile] = &[
         display_name: "Cursor",
         client_names: &["Cursor", "Cursor Agents"],
         redirects: &[
-            Redirect::Exact("https://www.cursor.com/agents/mcp/oauth/callback"),
+            Redirect::Exact(CURSOR_CLOUD_CALLBACK),
             Redirect::Scheme("cursor"),
         ],
+        also_accepts: &[],
         quirks: Quirks {
             dynamic_registration: true,
             static_header: true,
@@ -164,6 +198,7 @@ pub static HOSTS: &[HostProfile] = &[
                 path: "/oauth/callback",
             },
         ],
+        also_accepts: &[],
         quirks: Quirks {
             dynamic_registration: true,
             static_header: true,
@@ -177,6 +212,7 @@ pub static HOSTS: &[HostProfile] = &[
         redirects: &[Redirect::Loopback {
             path: "/auth/callback",
         }],
+        also_accepts: &[],
         quirks: Quirks {
             dynamic_registration: true,
             static_header: true,
@@ -191,6 +227,7 @@ pub static GENERIC: HostProfile = HostProfile {
     display_name: "An MCP client",
     client_names: &[],
     redirects: &[],
+    also_accepts: &[],
     quirks: Quirks {
         dynamic_registration: true,
         static_header: false,
@@ -219,7 +256,7 @@ pub fn redirect_allowed(uri: &str) -> Result<Url, &'static str> {
         scheme => {
             let known = HOSTS
                 .iter()
-                .flat_map(|h| h.redirects.iter())
+                .flat_map(|h| h.redirects.iter().chain(h.also_accepts))
                 .any(|r| matches!(r, Redirect::Scheme(s) if *s == scheme));
             if known {
                 Ok(url)
@@ -411,6 +448,53 @@ mod tests {
         );
         assert!(redirect_allowed("https://grok.com/cb#frag").is_err());
         assert!(redirect_allowed("nope").is_err());
+    }
+
+    #[test]
+    fn cursor_cloud_callback_is_grok_bot_and_desktop_stays_cursor() {
+        let cloud = "https://www.cursor.com/agents/mcp/oauth/callback";
+        let desktop = "cursor://anysphere.cursor-mcp/oauth/callback";
+        let loopback = "http://localhost:8787/callback";
+        // What Grok Bot sends: Cursor's name and Cursor's cloud callback.
+        for set in [
+            vec![cloud],
+            vec![cloud, loopback],
+            vec![cloud, desktop],
+            vec![cloud, desktop, loopback],
+        ] {
+            assert_eq!(
+                identify(Some("Cursor"), &uris(&set)).id,
+                "grok-bot",
+                "{set:?}"
+            );
+            assert_eq!(identify(None, &uris(&set)).id, "grok-bot", "{set:?}");
+        }
+        assert_eq!(by_id("grok-bot").display_name, "Grok Bot");
+        // Cursor's desktop app never registers the cloud callback.
+        assert_eq!(
+            identify(Some("Cursor"), &uris(&[desktop, loopback])).id,
+            "cursor"
+        );
+        assert_eq!(identify(None, &uris(&[desktop])).id, "cursor");
+        // A foreign callback beside the cloud one is no known host.
+        assert_eq!(
+            identify(
+                Some("Cursor"),
+                &uris(&[cloud, "https://attacker.example/cb"])
+            )
+            .id,
+            "generic"
+        );
+        // Connections approved before the remap keep verifying as Cursor.
+        assert_eq!(verified("cursor", cloud).id, "cursor");
+        assert_eq!(verified("grok-bot", cloud).id, "grok-bot");
+        assert_eq!(verified("grok-bot", desktop).id, "grok-bot");
+        assert_eq!(
+            verified("grok-bot", "https://attacker.example/cb").id,
+            "generic"
+        );
+        // An unverified client cannot borrow the name.
+        assert!(names_known_host("Grok Bot") && names_known_host("grok-bot"));
     }
 
     #[test]
