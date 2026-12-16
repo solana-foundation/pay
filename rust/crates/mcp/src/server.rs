@@ -324,7 +324,8 @@ impl ServerHandler for PayMcp {
             .with_server_info(
                 rmcp::model::Implementation::new("pay", env!("CARGO_PKG_VERSION"))
                     .with_title("Pay")
-                    .with_website_url("https://pay.sh"),
+                    .with_website_url("https://pay.sh")
+                    .with_icons(pay_icons()),
             )
             .with_instructions(if self.tool_router.has_route("sell_inference") {
                 pay_core::instructions::INSTRUCTIONS
@@ -332,6 +333,20 @@ impl ServerHandler for PayMcp {
                 pay_core::instructions::HOSTED_INSTRUCTIONS
             })
     }
+}
+
+/// pay.sh's icon, so hosts show it instead of a letter. Served by
+/// pay-connect at its public origin (`rust/crates/connect/src/icons.rs`);
+/// an SVG for hosts that scale it, a PNG for those that do not.
+fn pay_icons() -> Vec<rmcp::model::Icon> {
+    vec![
+        rmcp::model::Icon::new("https://mcp.pay.sh/icon.svg")
+            .with_mime_type("image/svg+xml")
+            .with_sizes(vec!["any".to_string()]),
+        rmcp::model::Icon::new("https://mcp.pay.sh/icon-512.png")
+            .with_mime_type("image/png")
+            .with_sizes(vec!["512x512".to_string()]),
+    ]
 }
 
 #[cfg(test)]
@@ -345,6 +360,17 @@ mod tests {
         assert_eq!(info.server_info.name, "pay");
         assert_eq!(info.server_info.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(info.server_info.title.as_deref(), Some("Pay"));
+        let icons = info.server_info.icons.expect("hosts show pay.sh's icon");
+        assert!(
+            icons
+                .iter()
+                .all(|icon| icon.src.starts_with("https://mcp.pay.sh/"))
+        );
+        assert!(
+            icons
+                .iter()
+                .any(|icon| icon.mime_type.as_deref() == Some("image/png"))
+        );
     }
 
     #[test]

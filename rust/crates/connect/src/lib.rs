@@ -31,6 +31,7 @@ pub mod connections;
 pub mod grants;
 #[cfg(feature = "mcp")]
 pub mod hosts;
+mod icons;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 #[cfg(feature = "mcp")]
@@ -433,6 +434,7 @@ impl AppState {
 pub fn router(state: AppState) -> Router {
     let router = Router::new()
         .route("/health", get(health))
+        .merge(icons::routes())
         .route("/", get(redirect_pages_root))
         .route("/cli", get(cli::start_topup))
         .route("/fund", get(redirect_fund))
