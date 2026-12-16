@@ -1,0 +1,202 @@
+# ADR 0005: Distributing the hosted connector to AI hosts
+
+Status: accepted · Living design
+Updated: 2026-12-16
+
+## Scope and concepts
+
+How the hosted Pay MCP server, `https://mcp.pay.sh/connect` (pay-connect, with
+its human steps on connect.pay.sh), reaches users of ChatGPT, Claude, Gemini,
+Grok and Muse, and of the developer CLIs around them. The server and its OAuth
+are [ADR 0003](0003-connect-durable-state-and-revocation.md) and
+[ADR 0004](0004-connect-owner-signed-payments.md); the host registry of OAuth
+callbacks is `rust/crates/connect/src/hosts.rs`.
+
+| Term | Meaning |
+| --- | --- |
+| Custom connector | A user pastes the server URL into a host. Works without any listing. |
+| Directory listing | The host's own catalog, reached through a reviewed submission. |
+| Package | A file a host or portal ingests: a plugin ZIP, a manifest, a registry entry. |
+
+## Current design and rationale
+
+**One source, every format derived.** `agent-plugins/pay/plugin.json` and
+`mcp.json` are an [Agent Plugins v1](https://agent-plugins.org/specification)
+package, which is already what ChatGPT ingests, what Antigravity loads
+natively and what Hermes installs. Listing copy, reviewer test cases and OAuth
+endpoints for ChatGPT live under `extensions["com.openai"]` in those files.
+`agent-plugins/build.mjs` (no dependencies) derives everything else and
+asserts the strictest field limits across portals, so a listing that one
+portal would refuse fails the build instead:
+
+| Output | Kept in | Consumed by |
+| --- | --- | --- |
+| `.claude-plugin/marketplace.json`, `agent-plugins/pay/.claude-plugin/plugin.json`, `agent-plugins/pay/.mcp.json` | git (checked for drift by `just lint` and CI) | Claude Code (`/plugin install pay --marketplace solana-foundation/pay`), Anthropic's plugin directory |
+| `pay-agent-plugin-<v>.zip` | release asset | ChatGPT upload, Antigravity, Hermes |
+| `pay-gemini-extension-<v>.zip` | release asset | Gemini CLI |
+| `server.json` | release asset, published | MCP Registry as `io.github.solana-foundation/pay` |
+| `SUBMISSIONS.md` | release asset | Claude directory, Google Connected Apps and Muse portals, filled by hand |
+
+ZIPs are reproducible: fixed entry order and timestamps, `SHA256SUMS` beside
+them.
+
+**Everything publishes from this public repository; nothing needs a secret.**
+No host signs packages, so there are no certificates. The MCP Registry
+authenticates the workflow with GitHub OIDC, which grants the
+`io.github.solana-foundation/*` namespace to this organisation's repositories.
+The Claude Code marketplace publishes by merging to `main`. The portals have no
+upload API, so pay-web-ui gains nothing by hosting the pipeline.
+
+## End-to-end flow
+
+1. Edit `agent-plugins/pay/plugin.json` or `mcp.json`, bump `version`, run
+   `just connectors sync`, commit.
+2. CI (`.github/workflows/connectors.yml`) builds the artifacts, runs
+   `claude plugin validate --strict --profile directory`, and uploads
+   `pay-connectors-<v>` on every PR.
+3. Push tag `connectors-v<version>` (or dispatch with `publish` from `main`).
+   The workflow refuses a tag that differs from `plugin.json`'s version, then:
+   - publishes `server.json` to the MCP Registry (an identical version is a
+     no-op; changed content needs a new version);
+   - checks no listing URL is missing or broken, then creates the GitHub release with
+     the ZIPs, `server.json`, `SUBMISSIONS.md` and `SHA256SUMS`.
+4. By hand, per portal, from the release (next section).
+
+## Per host
+
+Researched 2026-12-16 from each vendor's documentation; links are the sources.
+
+### ChatGPT (OpenAI plugins, formerly apps)
+
+- **Submit:** upload `pay-agent-plugin-<v>.zip` at
+  [platform.openai.com/plugins](https://developers.openai.com/plugins/deploy/submission).
+  Needs an organisation owner (or the Apps Management Write role) and business
+  verification of the Solana Foundation. No fee. No upload API: manual.
+- **Package:** `plugin.json` and `mcp.json` at the ZIP root, at least one
+  skill, a logo; 5 positive and 3 negative test cases; four HTTPS listing URLs
+  (website, support, privacy, terms). A demo video URL and a reviewer account
+  without MFA go in the dashboard, not the ZIP.
+- **Server:** RFC 9728 and 8414 metadata, PKCE S256, `resource` honoured as the
+  token audience, RFC 9207 `iss` in the authorization response, and a
+  domain-verification token at `/.well-known/openai-apps-challenge`. Tool
+  annotations (`readOnlyHint`, `destructiveHint`, `openWorldHint`) are scanned
+  and checked by reviewers. Callbacks:
+  `https://chatgpt.com/connector_platform_oauth_redirect` and
+  `https://chatgpt.com/connector/oauth/{id}` (already in `hosts.rs`).
+- **Policy:** [plugin guidelines](https://developers.openai.com/plugins/plugin-guidelines)
+  §5.1 allows commerce only for physical goods, and §5.2 prohibits "execution
+  of money transfers, crypto transfers". As written, a pay-per-call plugin
+  is refused. Exception requested ([RFD 0001](../rfd/0001-directory-policy-exceptions.md)).
+
+### Claude (Anthropic)
+
+- **Connectors Directory:** web form at
+  [claude.ai/directory/manage](https://claude.com/docs/connectors/building/submission),
+  manual. Name, one-liner (200), description (2,000), categories, docs,
+  privacy and support URLs, icon, slug. Every tool needs a `title` and
+  `readOnlyHint` or `destructiveHint`
+  ([review criteria](https://claude.com/docs/connectors/building/review-criteria)).
+  OAuth with DCR works as is; callback `https://claude.ai/api/mcp/auth_callback`.
+- **Plugin directory:** submitted in the same portal from this public repo;
+  after the first submission, pushes to `main` are picked up and re-scanned
+  automatically ([plugins](https://claude.com/docs/plugins/submit)).
+- **Claude Code marketplace:** this repository, live on merge.
+- **Desktop extensions (MCPB):** local servers only and no longer accepted in
+  the directory; not used.
+- **Policy:** the [directory policy](https://support.claude.com/en/articles/13145358-anthropic-software-directory-policy)
+  excludes software that transfers money or crypto "unless otherwise expressly
+  permitted by us in writing", for connectors and plugins alike. Needs a
+  written exception (mcp-review@anthropic.com; [RFD 0001](../rfd/0001-directory-policy-exceptions.md)). The Claude Code marketplace is
+  ours and not subject to it.
+
+### Gemini (Google; "Duet" was Gemini for Workspace)
+
+- **Gemini app, listed:** [Connected Apps](https://developers.google.com/connected-apps/mcp)
+  through the Google Connected Console after an interest form. Streamable HTTP,
+  DCR accepted, token at `/.well-known/google-connected-apps`, 512×512 icon,
+  one sentence under 30 words, 3 capabilities, 3 prompts (two starting with
+  `@Pay`), terms and privacy URLs, `destructiveHint` on anything that moves
+  money, a seeded reviewer account. Manual.
+- **Policy:** the [Connected Apps policy](https://developers.google.com/connected-apps/connected-apps-policy)
+  prohibits apps that "wrap or repackage third-party APIs" the developer does
+  not own and all agent-to-agent interaction. A catalog of third-party paid
+  APIs is at risk; ask Google before applying ([RFD 0001](../rfd/0001-directory-policy-exceptions.md)).
+- **Gemini app, custom:** personal US accounts can add the URL as a custom app.
+- **Gemini Enterprise:** each customer's admin adds the server with a
+  pre-registered OAuth client; Cloud Marketplace lists A2A agents only.
+- **Workspace side panel:** named partners only; no public path.
+- **Gemini CLI:** the extension ZIP installs from a directory. The gallery
+  crawls repositories with `gemini-extension.json` at the root and the
+  `gemini-cli-extension` topic, which this monorepo cannot offer. Gemini CLI
+  stopped serving consumer accounts on 2026-06-18 in favour of Antigravity.
+- **Antigravity:** loads the Agent Plugins ZIP as is (`agy plugin install`);
+  its marketplace is by interest form.
+
+### Grok (xAI)
+
+- Custom connector at grok.com → Connectors → Custom, also on mobile; Business
+  teams need an admin to add it in console.x.ai first.
+- No submission path to xAI's own catalog is documented; it reads as a
+  partnership. Nothing to package.
+- Grok registers with DCR and the callback
+  `https://grok.com/connectors-oauth-exchange-code/` (in `hosts.rs`). As of
+  2026-09-17 it stopped after registration with our server
+  ([report](../grok-connector-report.md)); retest before promoting Grok.
+
+### Muse (Meta)
+
+- [Muse Connector Platform](https://platform.muse.ai/docs): a reviewed
+  submission (risk assessment, tool review, end-to-end QA) asking for per-tool
+  read/write documentation, OAuth client credentials, business verification,
+  privacy and product terms, support and security contacts, and a test account
+  with no email or SMS code. Manual; no manifest format.
+- Meta AI Connectors (developer preview since 2026-09-24) takes applications
+  in waves at [dev.meta.ai/products/connectors](http://dev.meta.ai/products/connectors).
+- Without a listing, a Muse user asks Muse to build a custom connector from the
+  URL; whether its OAuth completes is untested.
+
+## Implementation map
+
+- `agent-plugins/pay/plugin.json`, `mcp.json`, `skills/`, `assets/logo.png`:
+  the source.
+- `agent-plugins/build.mjs`: derivation, limits, artifacts.
+- `.github/workflows/connectors.yml`: build, validate, release, registry.
+- `Justfile`: `just connectors sync|check|dist <dir>`; `just lint` runs `check`.
+
+## Verification
+
+- `just connectors check` fails when a committed derived file is stale.
+- `just connectors dist /tmp/a && just connectors dist /tmp/b` gives identical
+  `SHA256SUMS`.
+- `claude plugin validate --strict --profile directory agent-plugins/pay` and
+  `claude plugin validate --strict .` pass.
+- Not run here: an upload to any portal, an MCP Registry publish, or
+  `agy plugin validate`; the first tagged release exercises the registry.
+
+## Trade-offs and gaps
+
+Before any directory submission is worth making:
+
+- **Policy:** OpenAI, Anthropic and Google each exclude a server that moves
+  money or crypto, or wraps third-party APIs, without an exception. The
+  Solana Foundation is asking each for a written exception:
+  [RFD 0001](../rfd/0001-directory-policy-exceptions.md).
+- **Listing URLs:** the listing uses the Solana Foundation's
+  `https://solana.com/privacy` and `https://solana.com/tos`. solana.com answers
+  scripts with Vercel's bot checkpoint (429), so the release job fails only on
+  a missing or broken page (404, 410, 5xx, no answer) and warns otherwise.
+  Pay collects no personal data (everything it handles is public on-chain);
+  the per-portal privacy answers are in
+  [RFD 0001](../rfd/0001-directory-policy-exceptions.md).
+- **Tool annotations:** no tool in `rust/crates/mcp/src/server.rs` declares a
+  `title`, `readOnlyHint` or `destructiveHint`. ChatGPT, Claude and Google
+  review them.
+- **OAuth details for ChatGPT:** the authorization server metadata does not
+  advertise `authorization_response_iss_parameter_supported`; RFC 9207 `iss`
+  and the `/.well-known/openai-apps-challenge` token are unverified.
+- **Reviewer accounts:** ChatGPT, Google and Muse require a test account that
+  signs in without an emailed code; the Privy email-code sign-in needs a
+  reviewer path.
+- **Gemini CLI gallery and `agy plugin install <repo>`** need the manifest at a
+  repository root; serving them would take a separate mirror repository, which
+  is not worth it while Gemini CLI is closed to consumers.
