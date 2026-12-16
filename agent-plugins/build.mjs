@@ -3,8 +3,8 @@
 //
 // The source is the Agent Plugins v1 package in `agent-plugins/pay`
 // (plugin.json, mcp.json, skills/, assets/). It is already the format
-// ChatGPT, Antigravity and Hermes read; every other format is derived here
-// so the copies cannot drift.
+// Antigravity and Hermes read, and ChatGPT's apart from one OAuth block;
+// every other format is derived here so the copies cannot drift.
 //
 //   node agent-plugins/build.mjs sync         write the derived files that are committed
 //   node agent-plugins/build.mjs check        fail if a committed derived file is stale
@@ -12,9 +12,9 @@
 //
 // Committed (git is how Claude Code marketplaces publish):
 //   .claude-plugin/marketplace.json, agent-plugins/pay/.claude-plugin/plugin.json,
-//   agent-plugins/pay/.mcp.json
+//   agent-plugins/pay/.mcp.json, agent-plugins/pay/mcp_config.json (Antigravity)
 // Artifacts (see docs/adr/0005-connector-distribution.md for where each goes):
-//   pay-agent-plugin-<v>.zip, pay-gemini-extension-<v>.zip, server.json,
+//   pay-agent-plugin-<v>.zip, pay-chatgpt-<v>.zip, pay-gemini-extension-<v>.zip, server.json,
 //   SUBMISSIONS.md, SHA256SUMS
 
 import assert from "node:assert/strict";
@@ -31,7 +31,7 @@ const PLUGIN_DIR = path.join(REPO_ROOT, PLUGIN_DIR_RELATIVE);
 
 // Files that make up the portable package. README.md stays out of the ZIP:
 // OpenAI's validator lists the files it accepts and a README is not one.
-const PACKAGE_ROOTS = ["plugin.json", "mcp.json", "skills", "assets"];
+const PACKAGE_ROOTS = ["plugin.json", "mcp.json", "mcp_config.json", "skills", "assets"];
 
 // The package is a handful of files; these bounds catch a stray directory
 // being swept into a release rather than describe a real need.
@@ -54,6 +54,22 @@ const OPENAI_CATEGORIES = new Set([
   "Data & Analytics", "Communication", "Education & Research", "Security",
   "Finance", "Healthcare", "Travel", "Entertainment", "Other",
 ]);
+
+// The source mcp.json must stay valid Agent Plugins 1.0.0, whose server
+// entries forbid extra fields; Hermes reads only 1.0.0 and drops a server
+// that carries any, which then fails the whole plugin. ChatGPT's OAuth block
+// is therefore added to the ChatGPT ZIP's copy only.
+const MCP_SCHEMA_V1 = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json";
+const MCP_REMOTE_FIELDS = new Set(["type", "url", "headers"]);
+
+// pay-connect's OAuth routes, relative to the server's origin; they match
+// what https://mcp.pay.sh/.well-known/oauth-authorization-server advertises,
+// which the release workflow checks.
+const OAUTH_PATHS = Object.freeze({
+  authorizationUrl: "/oauth/authorize",
+  tokenUrl: "/oauth/token",
+  registrationUrl: "/oauth/register",
+});
 
 // The MCP Registry namespace GitHub OIDC grants this repository.
 const REGISTRY_NAME = "io.github.solana-foundation/pay";
@@ -95,6 +111,7 @@ function usage(message) {
 function loadSource() {
   const plugin = readJson(path.join(PLUGIN_DIR, "plugin.json"));
   const mcp = readJson(path.join(PLUGIN_DIR, "mcp.json"));
+  validateMcpV1(mcp);
   const serverNames = Object.keys(mcp.mcpServers ?? {});
   assert.equal(serverNames.length, 1, "exactly one MCP server per plugin (OpenAI rule)");
   const server = mcp.mcpServers[serverNames[0]];
@@ -105,6 +122,15 @@ function loadSource() {
   const source = { plugin, server, serverName: serverNames[0], listing, review };
   validateSource(source);
   return source;
+}
+
+function validateMcpV1(mcp) {
+  assert.deepEqual(Object.keys(mcp).sort(), ["$schema", "mcpServers"], "mcp.json top-level keys");
+  assert.equal(mcp.$schema, MCP_SCHEMA_V1, "mcp.json must target Agent Plugins 1.0.0 (Hermes)");
+  for (const [name, server] of Object.entries(mcp.mcpServers)) {
+    const extra = Object.keys(server).filter((key) => !MCP_REMOTE_FIELDS.has(key));
+    assert.deepEqual(extra, [], `mcp.json server '${name}' has fields 1.0.0 forbids: ${extra}`);
+  }
 }
 
 function validateSource({ plugin, server, listing, review }) {
@@ -162,6 +188,7 @@ function derivedFiles(source) {
     [".claude-plugin/marketplace.json", json(claudeMarketplace(source))],
     [`${PLUGIN_DIR_RELATIVE}/.claude-plugin/plugin.json`, json(claudePlugin(source))],
     [`${PLUGIN_DIR_RELATIVE}/.mcp.json`, json(claudeMcp(source))],
+    [`${PLUGIN_DIR_RELATIVE}/mcp_config.json`, json(antigravityMcp(source))],
   ];
 }
 
@@ -203,6 +230,32 @@ function claudePlugin({ plugin, listing }) {
 // taken for a stdio server.
 function claudeMcp({ server, serverName }) {
   return { mcpServers: { [serverName]: { type: "http", url: server.url } } };
+}
+
+// Antigravity reads mcp.json only behind its Agent Plugins flag and loads
+// this native file otherwise. With dynamic registration no `oauth` block is
+// needed.
+function antigravityMcp({ server, serverName }) {
+  return { mcpServers: { [serverName]: { url: server.url } } };
+}
+
+// ChatGPT's documented form: the 1.0.0 schema id with a `com.openai` auth
+// block on the server, as in OpenAI's own submission example.
+function chatgptMcp({ server, serverName }) {
+  const origin = new URL(server.url).origin;
+  const endpoints = Object.fromEntries(
+    Object.entries(OAUTH_PATHS).map(([key, route]) => [key, `${origin}${route}`]),
+  );
+  return {
+    $schema: MCP_SCHEMA_V1,
+    mcpServers: {
+      [serverName]: {
+        type: server.type,
+        url: server.url,
+        extensions: { "com.openai": { auth: { type: "oauth", ...endpoints, client: { mode: "dcr" } } } },
+      },
+    },
+  };
 }
 
 function geminiExtension({ plugin, server, serverName }) {
@@ -250,12 +303,18 @@ function buildDist(source, outDir) {
   fs.mkdirSync(outDir, { recursive: true });
 
   const agentPlugin = files.map((relative) => [relative, fs.readFileSync(path.join(PLUGIN_DIR, relative))]);
+  // ChatGPT gets its own mcp.json and none of the other hosts' files.
+  const chatgpt = agentPlugin
+    .filter(([relative]) => relative !== "mcp_config.json")
+    .map(([relative, content]) =>
+      relative === "mcp.json" ? [relative, Buffer.from(json(chatgptMcp(source)))] : [relative, content]);
   const gemini = [
     ["gemini-extension.json", Buffer.from(json(geminiExtension(source)))],
     ...agentPlugin.filter(([relative]) => relative.startsWith("skills/")),
   ];
   const artifacts = [
     zip(path.join(outDir, `pay-agent-plugin-${version}.zip`), agentPlugin),
+    zip(path.join(outDir, `pay-chatgpt-${version}.zip`), chatgpt),
     zip(path.join(outDir, `pay-gemini-extension-${version}.zip`), gemini),
     writeFile(path.join(outDir, "server.json"), json(registryServer(source))),
     writeFile(path.join(outDir, "SUBMISSIONS.md"), submissionSheet(source)),
