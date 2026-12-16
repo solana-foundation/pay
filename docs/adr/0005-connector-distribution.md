@@ -22,9 +22,20 @@ callbacks is `rust/crates/connect/src/hosts.rs`.
 
 **One source, every format derived.** `agent-plugins/pay/plugin.json` and
 `mcp.json` are an [Agent Plugins v1](https://agent-plugins.org/specification)
-package, which is already what ChatGPT ingests, what Antigravity loads
-natively and what Hermes installs. Listing copy, reviewer test cases and OAuth
-endpoints for ChatGPT live under `extensions["com.openai"]` in those files.
+package, which is what Hermes installs, what Antigravity loads behind its
+Agent Plugins flag, and what ChatGPT ingests apart from one block. ChatGPT's
+listing copy and reviewer test cases live under `extensions["com.openai"]` in
+`plugin.json`.
+
+**The source `mcp.json` stays strictly Agent Plugins 1.0.0.** That schema
+forbids any field on a server entry beyond `type`, `url` and `headers`, and
+Hermes, which reads only 1.0.0, drops a server that carries one, which then
+fails the whole plugin ("server declaration 'pay' has no matching mcp.json
+server"). ChatGPT's OAuth block (`extensions["com.openai"].auth` on the
+server, allowed from 1.1.0) is therefore added only to the ChatGPT ZIP, built
+from the server's origin and pay-connect's `/oauth/*` routes; `build.mjs`
+refuses a source `mcp.json` with extra fields, and the release checks the
+ZIP's endpoints against the live authorization server metadata.
 `agent-plugins/build.mjs` (no dependencies) derives everything else and
 asserts the strictest field limits across portals, so a listing that one
 portal would refuse fails the build instead:
@@ -32,7 +43,9 @@ portal would refuse fails the build instead:
 | Output | Kept in | Consumed by |
 | --- | --- | --- |
 | `.claude-plugin/marketplace.json`, `agent-plugins/pay/.claude-plugin/plugin.json`, `agent-plugins/pay/.mcp.json` | git (checked for drift by `just lint` and CI) | Claude Code (`/plugin install pay --marketplace solana-foundation/pay`), Anthropic's plugin directory |
-| `pay-agent-plugin-<v>.zip` | release asset | ChatGPT upload, Antigravity, Hermes |
+| `agent-plugins/pay/mcp_config.json` | git, and in the agent-plugin ZIP | Antigravity without its Agent Plugins flag |
+| `pay-agent-plugin-<v>.zip` | release asset | Antigravity, Hermes |
+| `pay-chatgpt-<v>.zip` | release asset | ChatGPT upload |
 | `pay-gemini-extension-<v>.zip` | release asset | Gemini CLI |
 | `server.json` | release asset, published | MCP Registry as `io.github.solana-foundation/pay` |
 | `SUBMISSIONS.md` | release asset | Claude directory, Google Connected Apps and Muse portals, filled by hand |
@@ -68,7 +81,7 @@ Researched 2026-12-16 from each vendor's documentation; links are the sources.
 
 ### ChatGPT (OpenAI plugins, formerly apps)
 
-- **Submit:** upload `pay-agent-plugin-<v>.zip` at
+- **Submit:** upload `pay-chatgpt-<v>.zip` at
   [platform.openai.com/plugins](https://developers.openai.com/plugins/deploy/submission).
   Needs an organisation owner (or the Apps Management Write role) and business
   verification of the Solana Foundation. No fee. No upload API: manual.
@@ -86,7 +99,7 @@ Researched 2026-12-16 from each vendor's documentation; links are the sources.
 - **Policy:** [plugin guidelines](https://developers.openai.com/plugins/plugin-guidelines)
   §5.1 allows commerce only for physical goods, and §5.2 prohibits "execution
   of money transfers, crypto transfers". As written, a pay-per-call plugin
-  is refused. Exception requested ([RFD 0001](../rfd/0001-directory-policy-exceptions.md)).
+  is refused without a written exception.
 
 ### Claude (Anthropic)
 
@@ -106,7 +119,7 @@ Researched 2026-12-16 from each vendor's documentation; links are the sources.
 - **Policy:** the [directory policy](https://support.claude.com/en/articles/13145358-anthropic-software-directory-policy)
   excludes software that transfers money or crypto "unless otherwise expressly
   permitted by us in writing", for connectors and plugins alike. Needs a
-  written exception (mcp-review@anthropic.com; [RFD 0001](../rfd/0001-directory-policy-exceptions.md)). The Claude Code marketplace is
+  written exception (mcp-review@anthropic.com). The Claude Code marketplace is
   ours and not subject to it.
 
 ### Gemini (Google; "Duet" was Gemini for Workspace)
@@ -120,7 +133,7 @@ Researched 2026-12-16 from each vendor's documentation; links are the sources.
 - **Policy:** the [Connected Apps policy](https://developers.google.com/connected-apps/connected-apps-policy)
   prohibits apps that "wrap or repackage third-party APIs" the developer does
   not own and all agent-to-agent interaction. A catalog of third-party paid
-  APIs is at risk; ask Google before applying ([RFD 0001](../rfd/0001-directory-policy-exceptions.md)).
+  APIs is at risk; ask Google before applying.
 - **Gemini app, custom:** personal US accounts can add the URL as a custom app.
 - **Gemini Enterprise:** each customer's admin adds the server with a
   pre-registered OAuth client; Cloud Marketplace lists A2A agents only.
@@ -129,8 +142,10 @@ Researched 2026-12-16 from each vendor's documentation; links are the sources.
   crawls repositories with `gemini-extension.json` at the root and the
   `gemini-cli-extension` topic, which this monorepo cannot offer. Gemini CLI
   stopped serving consumer accounts on 2026-06-18 in favour of Antigravity.
-- **Antigravity:** loads the Agent Plugins ZIP as is (`agy plugin install`);
-  its marketplace is by interest form.
+- **Antigravity:** installs the agent-plugin ZIP (`agy plugin install`); it
+  reads `mcp.json` behind its `enable-agent-plugins-spec` flag and the derived
+  `mcp_config.json` otherwise. `agy plugin validate` finds one server and one
+  skill. Its marketplace is by interest form.
 
 ### Grok (xAI)
 
@@ -170,8 +185,12 @@ Researched 2026-12-16 from each vendor's documentation; links are the sources.
   `SHA256SUMS`.
 - `claude plugin validate --strict --profile directory agent-plugins/pay` and
   `claude plugin validate --strict .` pass.
-- Not run here: an upload to any portal, an MCP Registry publish, or
-  `agy plugin validate`; the first tagged release exercises the registry.
+- Hermes's own loader (`hermes_cli/agent_plugins.py`, `load_agent_plugin`)
+  loads `agent-plugins/pay` with the `pay` server, the `pay` skill and no
+  diagnostics; `agy plugin validate agent-plugins/pay` reports one server and
+  one skill.
+- Not run here: an upload to any portal, or an MCP Registry publish; the first
+  tagged release exercises the registry.
 
 ## Trade-offs and gaps
 
@@ -179,15 +198,17 @@ Before any directory submission is worth making:
 
 - **Policy:** OpenAI, Anthropic and Google each exclude a server that moves
   money or crypto, or wraps third-party APIs, without an exception. The
-  Solana Foundation is asking each for a written exception:
-  [RFD 0001](../rfd/0001-directory-policy-exceptions.md).
+  Solana Foundation is asking each for a written exception (from 2026-12-16);
+  record any conditions attached to a grant here.
 - **Listing URLs:** the listing uses the Solana Foundation's
   `https://solana.com/privacy` and `https://solana.com/tos`. solana.com answers
   scripts with Vercel's bot checkpoint (429), so the release job fails only on
   a missing or broken page (404, 410, 5xx, no answer) and warns otherwise.
   Pay collects no personal data (everything it handles is public on-chain);
-  the per-portal privacy answers are in
-  [RFD 0001](../rfd/0001-directory-policy-exceptions.md).
+  the portals' data-category answer is: none collected; public wallet
+  addresses and transactions; sign-in by Privy, which holds the email; hashed
+  OAuth tokens and the sign-in-to-wallet binding in pay-connect
+  ([ADR 0003](0003-connect-durable-state-and-revocation.md)).
 - **Tool annotations:** no tool in `rust/crates/mcp/src/server.rs` declares a
   `title`, `readOnlyHint` or `destructiveHint`. ChatGPT, Claude and Google
   review them.
