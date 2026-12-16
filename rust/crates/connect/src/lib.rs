@@ -507,6 +507,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/connections/revoke-all", post(connections::revoke_all))
         .route("/api/connections/{id}/revoke", post(connections::revoke))
         .route("/api/approvals", get(approval::routes::list))
+        .route("/api/payments", get(approval::routes::payments))
         .route("/api/approvals/{id}", get(approval::routes::show))
         .route(
             "/api/approvals/{id}/prepare",

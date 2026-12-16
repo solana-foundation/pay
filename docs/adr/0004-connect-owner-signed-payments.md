@@ -107,6 +107,13 @@ Through the MCP connector:
 5. The waiting call, which polls the store, applies the signature and
    continues the payment. After 50 seconds without a decision it fails
    and names the link.
+6. The accepted signature also files the payment in the wallet's activity
+   (`approval::history`): the app, pay's summary and the transfers read from
+   the transaction, kept 90 days, at most 200 per wallet, the oldest
+   dropped first. `GET /api/payments` lists them for the signed-in owner.
+   A record means the owner approved; settlement happens at the payee
+   afterwards and is not tracked here. Failing to file it never fails the
+   signature.
 
 Through the CLI: `POST /v1/wallets/{wallet}/sign-transaction` answers `202`
 with the approval's id and page. The CLI prints the link and polls
@@ -130,6 +137,7 @@ transaction.
 | Approval store, `apply_signature` | `rust/crates/connect/src/approval/mod.rs` |
 | Signer and gate for a tool call | `rust/crates/connect/src/approval/signer.rs` |
 | Approval API for the page | `rust/crates/connect/src/approval/routes.rs` |
+| Approved-payment activity | `rust/crates/connect/src/approval/history.rs` |
 | CLI signing endpoints | `rust/crates/connect/src/wallet_api.rs` |
 | Wallet lookup, sole-signer check | `rust/crates/connect/src/privy.rs`, `oauth.rs` (`approve_with_privy`) |
 | Signer supplied by the host process | `rust/crates/core/src/remote/delegated.rs` |

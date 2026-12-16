@@ -23,6 +23,7 @@
 //! Approvals live in the durable store, so the instance that receives the
 //! signature need not be the one whose tool call waits for it.
 
+pub mod history;
 pub mod inspect;
 #[cfg(feature = "privy")]
 pub mod routes;
@@ -321,24 +322,35 @@ impl Approvals {
         signature: Signature,
     ) -> Result<(), StepError> {
         let now = self.kv.now();
-        self.transition(id, wallet, |approval| {
-            if !approval.is_open(now) {
-                return Err(StepError::NotPending);
-            }
-            let message = stored_transaction(approval).message.serialize();
-            let key = parse_address(&approval.wallet).expect("a stored wallet is an address");
-            if !signature.verify(key.as_ref(), &message) {
-                return Err(StepError::InvalidSignature);
-            }
-            let mut next = approval.clone();
-            next.status = Status::Signed {
-                signature: signature.to_string(),
-            };
-            Ok((Some(next), ()))
-        })
-        .await?;
+        let signed = self
+            .transition(id, wallet, |approval| {
+                if !approval.is_open(now) {
+                    return Err(StepError::NotPending);
+                }
+                let message = stored_transaction(approval).message.serialize();
+                let key = parse_address(&approval.wallet).expect("a stored wallet is an address");
+                if !signature.verify(key.as_ref(), &message) {
+                    return Err(StepError::InvalidSignature);
+                }
+                let mut next = approval.clone();
+                next.status = Status::Signed {
+                    signature: signature.to_string(),
+                };
+                Ok((Some(next.clone()), next))
+            })
+            .await?;
         self.unlist(id, wallet).await;
+        // Best effort: the signature is stored and the payment proceeds
+        // whether or not its owner's activity list hears of it.
+        if let Err(error) = history::record(&self.kv, &signed, now).await {
+            tracing::warn!(%error, "an approved payment was not added to its wallet's activity");
+        }
         Ok(())
+    }
+
+    /// What `wallet`'s owner has approved, newest first.
+    pub async fn paid(&self, wallet: &str) -> Result<Vec<history::Paid>, StoreError> {
+        history::list(&self.kv, wallet).await
     }
 
     /// Record that the owner refused.
@@ -587,6 +599,103 @@ mod tests {
             transaction.signatures[index]
                 .verify(owner.wallet.as_ref(), &transaction.message.serialize())
         );
+    }
+
+    async fn sign_it(approvals: &Approvals, owner: &Owner, approval: &Approval) {
+        let wallet = owner.wallet.to_string();
+        let wire = approvals
+            .transaction_to_sign(&approval.id, &wallet)
+            .await
+            .unwrap();
+        approvals
+            .sign(&approval.id, &wallet, owner.sign(&message_of(&wire)))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_approved_payment_is_listed_for_its_owner_only_newest_first() {
+        let approvals = Approvals::new(Kv::memory());
+        let stranger = owner(12);
+        let owner = owner(11);
+        let wallet = owner.wallet.to_string();
+        let (first, _) = created(&approvals, &owner.wallet).await;
+        sign_it(&approvals, &owner, &first).await;
+        let (second, _) = created(&approvals, &owner.wallet).await;
+        sign_it(&approvals, &owner, &second).await;
+
+        let paid = approvals.paid(&wallet).await.unwrap();
+        assert_eq!(paid.len(), 2);
+        let ids: Vec<&str> = paid.iter().map(|p| p.id.as_str()).collect();
+        assert!(ids.contains(&first.id.as_str()) && ids.contains(&second.id.as_str()));
+        assert!(
+            paid[0].approved_at_ms >= paid[1].approved_at_ms,
+            "newest first"
+        );
+        assert_eq!(paid[0].summary, "Pay $0.05 to api.example.com");
+        assert_eq!(
+            paid[0].payments, first.payments,
+            "the transfers read from the transaction"
+        );
+        assert_eq!(paid[0].app, app());
+
+        // Another wallet sees none of it.
+        assert!(
+            approvals
+                .paid(&stranger.wallet.to_string())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn denied_or_expired_payments_are_not_listed() {
+        let approvals = Approvals::new(Kv::memory());
+        let owner = owner(13);
+        let wallet = owner.wallet.to_string();
+        let (denied, _) = created(&approvals, &owner.wallet).await;
+        approvals.deny(&denied.id, &wallet).await.unwrap();
+        let (_pending, _) = created(&approvals, &owner.wallet).await;
+        assert!(approvals.paid(&wallet).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_activity_list_keeps_the_newest_and_forgets_after_retention() {
+        let (clock_fn, clock) = manual_clock();
+        let kv = Kv::memory_with_clock(clock_fn);
+        let approvals = Approvals::new(kv.clone());
+        let owner = owner(14);
+        let wallet = owner.wallet.to_string();
+        let (approval, _) = created(&approvals, &owner.wallet).await;
+        let start = kv.now();
+        for index in 0..history::HISTORY_PER_WALLET + 3 {
+            let mut copy = approval.clone();
+            copy.id = format!("copy{index}");
+            history::record(&kv, &copy, start + index as u64)
+                .await
+                .unwrap();
+        }
+        let paid = approvals.paid(&wallet).await.unwrap();
+        assert_eq!(paid.len(), history::HISTORY_PER_WALLET);
+        assert_eq!(
+            paid[0].id,
+            format!("copy{}", history::HISTORY_PER_WALLET + 2)
+        );
+        assert!(
+            paid.iter().all(|p| p.id != "copy0" && p.id != "copy2"),
+            "oldest dropped"
+        );
+        // Evicted records are deleted, not only unlisted.
+        assert!(
+            kv.read::<history::Paid>("paid:copy0")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        clock.fetch_add(millis(history::HISTORY_RETENTION) + 1_000, Ordering::SeqCst);
+        assert!(approvals.paid(&wallet).await.unwrap().is_empty());
     }
 
     #[tokio::test]
