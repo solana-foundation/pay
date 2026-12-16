@@ -3,7 +3,18 @@
   "mcpServers": {
     "pay": {
       "type": "streamable-http",
-      "url": "https://mcp.pay.sh/connect"
+      "url": "https://mcp.pay.sh/connect",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "authorizationUrl": "https://mcp.pay.sh/oauth/authorize",
+            "tokenUrl": "https://mcp.pay.sh/oauth/token",
+            "registrationUrl": "https://mcp.pay.sh/oauth/register",
+            "client": { "mode": "dcr" }
+          }
+        }
+      }
     }
   }
 }
