@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use crate::context::{LocalContext, PayContext};
 use crate::tools;
+use crate::wallet_cli::{LedgerState, LedgerTopup};
 use pay_core::client::fetch::OutboundPolicy;
 
 pub struct PayMcp {
@@ -20,6 +21,9 @@ pub struct PayMcp {
     /// come from remote catalog data, so a hosted server keeps them on the
     /// public internet.
     catalog_outbound: OutboundPolicy,
+    /// The user's `wallet-cli`, when it can propose Ledger top-ups now or
+    /// after a one-time enrollment.
+    ledger_topup: LedgerState,
 }
 
 impl Default for PayMcp {
@@ -43,15 +47,49 @@ impl PayMcp {
             session_cache: Arc::new(tools::curl::SessionCache::default()),
             context,
             catalog_outbound: OutboundPolicy::Unrestricted,
+            ledger_topup: LedgerState::default(),
         }
     }
 
-    /// Hosted connectors cannot launch an inference worker on the user's machine.
+    /// Hosted connectors cannot launch an inference worker on the user's machine,
+    /// nor run the user's `wallet-cli`.
     pub fn with_hosted_context(context: Arc<dyn PayContext>) -> Self {
         let mut server = Self::with_context(context);
         server.tool_router.disable_route("sell_inference");
         server.catalog_outbound = OutboundPolicy::PublicInternetOnly;
         server
+    }
+
+    /// Offer Ledger top-ups when this machine has `wallet-cli`, and suggest
+    /// installing or enrolling when it is not set up yet. Runs `wallet-cli`,
+    /// so only `pay mcp` calls it.
+    pub(crate) fn with_detected_ledger_topup(mut self) -> Self {
+        self.ledger_topup = LedgerState::new(ledger_topup_for(
+            crate::context::enforced_network().as_deref(),
+            crate::wallet_cli::detect,
+        ));
+        self
+    }
+
+    fn instructions(&self) -> String {
+        let base = if self.tool_router.has_route("sell_inference") {
+            pay_core::instructions::INSTRUCTIONS
+        } else {
+            pay_core::instructions::HOSTED_INSTRUCTIONS
+        };
+        // In Tool Routing, so it stays inside the first 4096 characters, all
+        // that clients such as Claude Code keep.
+        match self.ledger_topup.snapshot() {
+            Some(LedgerTopup::Ready(_)) => base.replacen(
+                LEDGER_TOPUP_BEFORE,
+                &format!(
+                    "{}{LEDGER_TOPUP_BEFORE}",
+                    pay_core::instructions::LEDGER_TOPUP_INSTRUCTIONS
+                ),
+                1,
+            ),
+            Some(LedgerTopup::NeedsEnrollment(_) | LedgerTopup::Missing) | None => base.to_string(),
+        }
     }
 
     #[tool(
@@ -88,7 +126,14 @@ and does not submit the request or payment.
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let scope = self.context.scope(&ctx)?;
-        tools::curl::run(params, ctx.peer, self.session_cache.clone(), scope).await
+        tools::curl::run(
+            params,
+            ctx.peer,
+            self.session_cache.clone(),
+            scope,
+            &self.ledger_topup,
+        )
+        .await
     }
 
     #[tool(
@@ -164,18 +209,29 @@ fees and setup costs. Use this to check available funds before making paid API c
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let scope = self.context.scope(&ctx)?;
-        tools::get_balance::run(params, &scope, self.tool_router.has_route("sell_inference")).await
+        tools::get_balance::run(
+            params,
+            &scope,
+            self.tool_router.has_route("sell_inference"),
+            self.ledger_topup.current().await.as_ref(),
+        )
+        .await
     }
 
     #[tool(
         description = r#"Generate a top-up QR code PNG for the user's Pay account.
 
 Use this when the user asks to top up, fund, add money, deposit stablecoins, or
-create a QR code for adding funds to Pay. The user must choose the top-up method:
+create a QR code for adding funds to Pay. The user chooses the top-up method:
 `mobile_wallet` for a Solana Pay USDC QR code, or `onramp` for a provider QR
-code. When `method` is `onramp`, the user must also specify the provider
-(`coinbase`, `paypal`, or `venmo`). This tool does not spend funds or initiate
-a purchase; it only renders the QR PNG and returns the funding address.
+code. When the server instructions say Ledger top-ups are set up and the
+balance cannot cover the whole task or a paid call, propose `ledger` (a USDC
+transfer from their Ledger) before that call without asking first, unless
+they rejected one in this conversation or one awaits their approval. When
+`method` is `onramp`, the user
+must also specify the provider (`coinbase`, `paypal`, or `venmo`).
+This tool never moves funds: it returns a QR PNG and the funding address, and
+`ledger` only proposes a transfer the user approves on their Ledger.
 "#
     )]
     async fn topup(
@@ -184,7 +240,12 @@ a purchase; it only renders the QR PNG and returns the funding address.
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let scope = self.context.scope(&ctx)?;
-        tools::topup::run(params, &scope).await
+        let ct = ctx.ct;
+        let ledger = match params.method {
+            tools::topup::TopupMethod::Ledger => self.ledger_topup.recheck().await,
+            _ => self.ledger_topup.snapshot(),
+        };
+        tools::topup::run(params, &scope, ledger.as_ref(), move || ct.is_cancelled()).await
     }
 
     #[tool(description = r#"Earn stablecoins by selling this agent's inference.
@@ -267,17 +328,32 @@ impl ServerHandler for PayMcp {
                     .with_title("Pay")
                     .with_website_url("https://pay.sh"),
             )
-            .with_instructions(if self.tool_router.has_route("sell_inference") {
-                pay_core::instructions::INSTRUCTIONS
-            } else {
-                pay_core::instructions::HOSTED_INSTRUCTIONS
-            })
+            .with_instructions(self.instructions())
+    }
+}
+
+/// The Tool Routing line the Ledger top-up line goes before.
+const LEDGER_TOPUP_BEFORE: &str = "- Balance empty or too low for the task:";
+
+/// Ledger top-ups fund mainnet only: a session forced onto another network
+/// neither offers them nor runs `wallet-cli`.
+fn ledger_topup_for(
+    enforced_network: Option<&str>,
+    detect: impl FnOnce() -> Option<LedgerTopup>,
+) -> Option<LedgerTopup> {
+    match enforced_network {
+        Some(network) if network != pay_core::accounts::MAINNET_NETWORK => {
+            tracing::info!(%network, "Ledger top-ups off: they fund mainnet only");
+            None
+        }
+        _ => detect(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wallet_cli::WalletCli;
     use rmcp::ServerHandler;
 
     #[test]
@@ -337,6 +413,76 @@ mod tests {
                     .contains("sell_inference")
             );
         }
+    }
+
+    #[test]
+    fn ledger_topup_instructions_only_when_wallet_cli_was_detected() {
+        let mention = |mcp: &PayMcp| {
+            mcp.get_info()
+                .instructions
+                .unwrap()
+                .to_lowercase()
+                .contains("ledger")
+        };
+        let mut local = PayMcp::with_context(Arc::new(LocalContext::new()));
+        assert!(!mention(&local));
+        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()));
+        assert!(hosted.ledger_topup.snapshot().is_none());
+        assert!(!mention(&hosted));
+
+        // Not set up yet: no Ledger line, `get_balance` suggests the next step.
+        local.ledger_topup = LedgerState::new(Some(LedgerTopup::Missing));
+        assert!(!mention(&local));
+        local.ledger_topup = LedgerState::new(Some(LedgerTopup::NeedsEnrollment(WalletCli::at(
+            "/usr/local/bin/wallet-cli",
+        ))));
+        assert!(!mention(&local));
+
+        local.ledger_topup = LedgerState::new(Some(LedgerTopup::Ready(WalletCli::at(
+            "/usr/local/bin/wallet-cli",
+        ))));
+        let instructions = local.get_info().instructions.unwrap();
+        // Claude Code keeps only the first 4096 characters.
+        let kept: String = instructions.chars().take(4096).collect();
+        assert!(
+            kept.contains("with `method: \"ledger\"` right away"),
+            "{kept}"
+        );
+        assert!(
+            kept.contains("price the whole task (catalog price × every call it needs,\n  counting calls for input the user will send later) and call `get_balance()`."),
+            "{kept}"
+        );
+        assert!(kept.contains("rejected one in this conversation"), "{kept}");
+        assert!(instructions.contains("sell_inference"), "local text kept");
+    }
+
+    #[test]
+    fn ledger_topup_line_has_its_place_in_both_instruction_sets() {
+        for base in [
+            pay_core::instructions::INSTRUCTIONS,
+            pay_core::instructions::HOSTED_INSTRUCTIONS,
+        ] {
+            assert_eq!(base.matches(LEDGER_TOPUP_BEFORE).count(), 1);
+        }
+    }
+
+    #[test]
+    fn ledger_topup_is_off_when_another_network_is_enforced() {
+        for network in ["localnet", "devnet"] {
+            let detected = ledger_topup_for(Some(network), || {
+                panic!("wallet-cli must not run when {network} is enforced")
+            });
+            assert!(detected.is_none());
+        }
+
+        // Control: mainnet, or no enforced network, still detects.
+        let found = || {
+            Some(LedgerTopup::Ready(WalletCli::at(
+                "/usr/local/bin/wallet-cli",
+            )))
+        };
+        assert!(ledger_topup_for(Some("mainnet"), found).is_some());
+        assert!(ledger_topup_for(None, found).is_some());
     }
 
     #[test]

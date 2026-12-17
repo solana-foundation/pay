@@ -6,6 +6,7 @@ pub mod permissions;
 pub mod policy;
 mod server;
 mod tools;
+mod wallet_cli;
 
 pub use auth::ElicitationAuth;
 pub use context::{ApprovalHold, ApprovalPolicy, CallScope, LocalContext, LocalFiles, PayContext};
@@ -46,6 +47,7 @@ pub async fn run_server(opts: &McpOptions) -> Result<(), String> {
     let stdin_forwarder = tokio::spawn(forward_compatible_stdio(tokio::io::stdin(), feeder));
     let context = LocalContext::new().with_permissions(opts.permissions.clone());
     let service = PayMcp::with_context(std::sync::Arc::new(context))
+        .with_detected_ledger_topup()
         .serve((server_input, tokio::io::stdout()))
         .await
         .inspect_err(|e| {
