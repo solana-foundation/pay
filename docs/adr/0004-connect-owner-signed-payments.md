@@ -109,11 +109,14 @@ Through the MCP connector:
    and names the link.
 6. The accepted signature also files the payment in the wallet's activity
    (`approval::history`): the app, pay's summary and the transfers read from
-   the transaction, kept 29 days (so data received from an agent is kept under 30), at most 200 per wallet, the oldest
-   dropped first. `GET /api/payments` lists them for the signed-in owner.
-   A record means the owner approved; settlement happens at the payee
-   afterwards and is not tracked here. Failing to file it never fails the
-   signature.
+   the transaction, kept 29 days (so data received from an agent is kept
+   under 30), at most 200 per wallet, the oldest dropped first. `GET
+   /api/payments` lists them for the signed-in owner. Every start runs
+   `history::apply_retention` in the background, which re-files each record
+   under the current retention and deletes those past it, so a shorter
+   retention also applies to records written before it. A record means the
+   owner approved; settlement happens at the payee afterwards and is not
+   tracked here. Failing to file it never fails the signature.
 
 Through the CLI: `POST /v1/wallets/{wallet}/sign-transaction` answers `202`
 with the approval's id and page. The CLI prints the link and polls

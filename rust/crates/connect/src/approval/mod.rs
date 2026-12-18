@@ -660,6 +660,34 @@ mod tests {
         assert!(approvals.paid(&wallet).await.unwrap().is_empty());
     }
 
+    /// Store a payment record as the 90-day retention did: expiry and index
+    /// score 90 days after its approval.
+    async fn write_ninety_day_record(kv: &Kv, approval: &Approval, id: &str, approved_at_ms: u64) {
+        let until = approved_at_ms + millis(Duration::from_secs(90 * 24 * 60 * 60));
+        let paid = history::Paid {
+            id: id.to_string(),
+            wallet: approval.wallet.clone(),
+            app: approval.app.clone(),
+            summary: approval.summary.clone(),
+            amount_usd_minor: approval.amount_usd_minor,
+            payments: approval.payments.clone(),
+            approved_at_ms,
+        };
+        kv.write(&format!("paid:{id}"), &paid, until).await.unwrap();
+        kv.backend()
+            .zset_admit(ZsetAdmit {
+                key: &format!("paid-index:{}", approval.wallet),
+                member: id,
+                score: until,
+                live_after: kv.now(),
+                cap: history::HISTORY_PER_WALLET,
+                when_full: WhenFull::EvictLowest,
+                expires_at: until,
+            })
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn a_record_kept_under_a_longer_retention_is_dropped_past_the_current_one() {
         let (clock_fn, clock) = manual_clock();
@@ -668,31 +696,7 @@ mod tests {
         let owner = owner(15);
         let wallet = owner.wallet.to_string();
         let (approval, _) = created(&approvals, &owner.wallet).await;
-        // Written as the 90-day retention did: expiry and index score 90 days out.
-        let now = kv.now();
-        let ninety_days = now + millis(Duration::from_secs(90 * 24 * 60 * 60));
-        let old = history::Paid {
-            id: "old".to_string(),
-            wallet: wallet.clone(),
-            app: approval.app.clone(),
-            summary: approval.summary.clone(),
-            amount_usd_minor: approval.amount_usd_minor,
-            payments: approval.payments.clone(),
-            approved_at_ms: now,
-        };
-        kv.write("paid:old", &old, ninety_days).await.unwrap();
-        kv.backend()
-            .zset_admit(ZsetAdmit {
-                key: &format!("paid-index:{wallet}"),
-                member: "old",
-                score: ninety_days,
-                live_after: now,
-                cap: history::HISTORY_PER_WALLET,
-                when_full: WhenFull::EvictLowest,
-                expires_at: ninety_days,
-            })
-            .await
-            .unwrap();
+        write_ninety_day_record(&kv, &approval, "old", kv.now()).await;
         assert_eq!(approvals.paid(&wallet).await.unwrap().len(), 1);
 
         // Past the current retention it is neither listed nor kept.
@@ -703,6 +707,87 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_retention_pass_shortens_records_no_one_reads() {
+        let (clock_fn, clock) = manual_clock();
+        let kv = Kv::memory_with_clock(clock_fn);
+        let approvals = Approvals::new(kv.clone());
+        let owner = owner(16);
+        let (approval, _) = created(&approvals, &owner.wallet).await;
+        let now = kv.now();
+        let past_retention = now - millis(history::HISTORY_RETENTION) - 1_000;
+        write_ninety_day_record(&kv, &approval, "stale", past_retention).await;
+        write_ninety_day_record(&kv, &approval, "recent", now).await;
+
+        let pass = history::apply_retention(&kv).await.unwrap();
+        assert_eq!(
+            pass,
+            history::RetentionPass {
+                records: 2,
+                deleted: 1
+            }
+        );
+        assert!(
+            kv.read::<history::Paid>("paid:stale")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Without anyone listing the wallet, the recent record now expires
+        // with the current retention, not 90 days out.
+        clock.fetch_add(millis(history::HISTORY_RETENTION) + 1_000, Ordering::SeqCst);
+        assert!(
+            kv.read::<history::Paid>("paid:recent")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Running it again is harmless.
+        assert_eq!(history::apply_retention(&kv).await.unwrap().records, 0);
+    }
+
+    #[tokio::test]
+    async fn a_full_history_mixing_retentions_evicts_the_oldest_payment() {
+        let (clock_fn, clock) = manual_clock();
+        let kv = Kv::memory_with_clock(clock_fn);
+        let approvals = Approvals::new(kv.clone());
+        let owner = owner(17);
+        let wallet = owner.wallet.to_string();
+        let (approval, _) = created(&approvals, &owner.wallet).await;
+        let start = kv.now();
+        // The index is full of 90-day records, the oldest first...
+        for index in 0..history::HISTORY_PER_WALLET - 1 {
+            write_ninety_day_record(&kv, &approval, &format!("old{index}"), start + index as u64)
+                .await;
+        }
+        clock.fetch_add(1_000, Ordering::SeqCst);
+        // ...and one newer payment filed under the current retention.
+        let mut newer = approval.clone();
+        newer.id = "newer".to_string();
+        history::record(&kv, &newer, kv.now()).await.unwrap();
+
+        history::apply_retention(&kv).await.unwrap();
+        clock.fetch_add(1_000, Ordering::SeqCst);
+        let mut newest = approval.clone();
+        newest.id = "newest".to_string();
+        history::record(&kv, &newest, kv.now()).await.unwrap();
+
+        let ids: Vec<String> = approvals
+            .paid(&wallet)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(ids.len(), history::HISTORY_PER_WALLET);
+        assert_eq!(&ids[..2], ["newest", "newer"], "the newer payment is kept");
+        assert!(
+            !ids.contains(&"old0".to_string()),
+            "the oldest payment is evicted"
         );
     }
 
