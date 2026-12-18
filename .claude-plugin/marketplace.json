@@ -9,7 +9,7 @@
   "plugins": [
     {
       "name": "pay",
-      "source": "./agent-plugins/pay",
+      "source": "./agent-plugins/claude",
       "description": "Discover priced APIs and pay per request (HTTP 402, x402, MPP) through the hosted Pay MCP server, with the pay workflow skill bundled.",
       "version": "0.2.0"
     }

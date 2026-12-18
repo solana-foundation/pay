@@ -42,13 +42,23 @@ portal would refuse fails the build instead:
 
 | Output | Kept in | Consumed by |
 | --- | --- | --- |
-| `.claude-plugin/marketplace.json`, `agent-plugins/pay/.claude-plugin/plugin.json`, `agent-plugins/pay/.mcp.json` | git (checked for drift by `just lint` and CI) | Claude Code (`/plugin install pay --marketplace solana-foundation/pay`), Anthropic's plugin directory |
+| `.claude-plugin/marketplace.json` and the Claude plugin folder `agent-plugins/claude/` (`.claude-plugin/plugin.json`, `.claude-plugin/icon.png`, `.mcp.json`, `README.md`, a copy of `skills/`) | git (checked for drift by `just lint` and CI) | Claude Code (`/plugin install pay --marketplace solana-foundation/pay`), Anthropic's plugin directory (plugin path `agent-plugins/claude`) |
 | `agent-plugins/pay/mcp_config.json` | git, and in the agent-plugin ZIP | Antigravity without its Agent Plugins flag |
 | `pay-agent-plugin-<v>.zip` | release asset | Antigravity, Hermes |
 | `pay-chatgpt-<v>.zip` | release asset | ChatGPT upload |
 | `pay-gemini-extension-<v>.zip` | release asset | Gemini CLI |
 | `server.json` | release asset, published | MCP Registry as `io.github.solana-foundation/pay` |
 | `SUBMISSIONS.md` | release asset | Claude directory, Google Connected Apps and Muse portals, filled by hand |
+
+**Claude gets its own folder.** Claude's plugin directory reads every
+manifest in the folder it is pointed at: with the Agent Plugins
+`plugin.json` beside `.claude-plugin/plugin.json`, it reported that
+manifest's fields as unrecognised. `agent-plugins/claude/` holds only
+Claude's files, all generated: the manifest, the icon where the directory
+looks for it (`.claude-plugin/icon.png`), `.mcp.json`, a README whose
+disclosure is the host-neutral part of `agent-plugins/pay/README.md`, and
+a byte-for-byte copy of the skill. The drift check compares bytes, so the
+copies cannot diverge from the source.
 
 ZIPs are reproducible: fixed entry order and timestamps, `SHA256SUMS` beside
 them.
@@ -190,7 +200,7 @@ Researched 2026-12-16 from each vendor's documentation; links are the sources.
   spends, publishes or writes.
 - `just connectors dist /tmp/a && just connectors dist /tmp/b` gives identical
   `SHA256SUMS`.
-- `claude plugin validate --strict --profile directory agent-plugins/pay` and
+- `claude plugin validate --strict --profile directory agent-plugins/claude` and
   `claude plugin validate --strict .` pass.
 - Hermes's own loader (`hermes_cli/agent_plugins.py`, `load_agent_plugin`)
   loads `agent-plugins/pay` with the `pay` server, the `pay` skill and no

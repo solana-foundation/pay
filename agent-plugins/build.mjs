@@ -11,8 +11,11 @@
 //   node agent-plugins/build.mjs dist <dir>   build release artifacts into <dir>
 //
 // Committed (git is how Claude Code marketplaces publish):
-//   .claude-plugin/marketplace.json, agent-plugins/pay/.claude-plugin/plugin.json,
-//   agent-plugins/pay/.mcp.json, agent-plugins/pay/mcp_config.json (Antigravity)
+//   .claude-plugin/marketplace.json, agent-plugins/pay/mcp_config.json (Antigravity),
+//   and the Claude plugin in agent-plugins/claude: .claude-plugin/plugin.json and
+//   icon.png, .mcp.json, README.md and a copy of skills/. It is its own folder so
+//   Claude's plugin directory sees only Claude's manifest, not the Agent Plugins
+//   one beside it.
 // Artifacts (see docs/adr/0005-connector-distribution.md for where each goes):
 //   pay-agent-plugin-<v>.zip, pay-chatgpt-<v>.zip, pay-gemini-extension-<v>.zip, server.json,
 //   SUBMISSIONS.md, SHA256SUMS
@@ -28,6 +31,9 @@ import { fileURLToPath } from "node:url";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_DIR_RELATIVE = "agent-plugins/pay";
 const PLUGIN_DIR = path.join(REPO_ROOT, PLUGIN_DIR_RELATIVE);
+const CLAUDE_DIR_RELATIVE = "agent-plugins/claude";
+// Where Claude's plugin directory looks for a listing icon.
+const CLAUDE_ICON = ".claude-plugin/icon.png";
 
 // Files that make up the portable package. README.md stays out of the ZIP:
 // OpenAI's validator lists the files it accepts and a README is not one.
@@ -183,12 +189,20 @@ function assertLogo(file) {
 // ── Derived formats ─────────────────────────────────────────────────────
 
 // Returns [repo-relative path, content] for every committed derived file.
+// Content is a string, or a Buffer for a file copied byte for byte.
 function derivedFiles(source) {
+  const claude = (relative) => `${CLAUDE_DIR_RELATIVE}/${relative}`;
+  const skills = packageFiles()
+    .filter((relative) => relative.startsWith("skills/"))
+    .map((relative) => [claude(relative), fs.readFileSync(path.join(PLUGIN_DIR, relative))]);
   return [
     [".claude-plugin/marketplace.json", json(claudeMarketplace(source))],
-    [`${PLUGIN_DIR_RELATIVE}/.claude-plugin/plugin.json`, json(claudePlugin(source))],
-    [`${PLUGIN_DIR_RELATIVE}/.mcp.json`, json(claudeMcp(source))],
     [`${PLUGIN_DIR_RELATIVE}/mcp_config.json`, json(antigravityMcp(source))],
+    [claude(".claude-plugin/plugin.json"), json(claudePlugin(source))],
+    [claude(CLAUDE_ICON), fs.readFileSync(path.join(PLUGIN_DIR, source.listing.logo))],
+    [claude(".mcp.json"), json(claudeMcp(source))],
+    [claude("README.md"), claudeReadme(source)],
+    ...skills,
   ];
 }
 
@@ -200,7 +214,7 @@ function claudeMarketplace({ plugin }) {
     owner: { name: plugin.author.name, url: plugin.author.url },
     plugins: [{
       name: plugin.name,
-      source: `./${PLUGIN_DIR_RELATIVE}`,
+      source: `./${CLAUDE_DIR_RELATIVE}`,
       description: plugin.description,
       version: plugin.version,
     }],
@@ -218,12 +232,51 @@ function claudePlugin({ plugin, listing }) {
     repository: plugin.repository,
     license: plugin.license,
     keywords: plugin.keywords,
-    icon: listing.logo,
+    icon: `./${CLAUDE_ICON}`,
     documentationUrl: plugin.homepage,
     supportUrl: listing.supportURL,
     privacyPolicyUrl: listing.privacyPolicyURL,
     termsOfServiceUrl: listing.termsOfServiceURL,
   };
+}
+
+// The directory shows the README as the listing description: the plugin's
+// description, how to install it, and the source README's disclosure, which
+// is kept in one place (agent-plugins/pay/README.md).
+function claudeReadme({ plugin, listing, server }) {
+  const sourceReadme = fs.readFileSync(path.join(PLUGIN_DIR, "README.md"), "utf8");
+  // Only the part that holds for every host: Hermes's own notes follow it.
+  const disclosure = section(sourceReadme, "## What to know before installing", "\n### ")
+    .trimEnd()
+    // The listing page is not on GitHub: relative links into the repository would break.
+    .replaceAll("](../../", `](${plugin.repository}/blob/main/`);
+  return `# ${listing.displayName}
+
+${plugin.description}
+
+The plugin connects Claude Code to Pay's hosted MCP server (\`${server.url}\`)
+and bundles the \`pay\` skill. Sign in to Pay when Claude asks.
+
+## Install
+
+\`\`\`
+/plugin install ${plugin.name} --marketplace solana-foundation/${plugin.name}
+\`\`\`
+
+${disclosure}
+
+Source and other AI hosts: ${plugin.repository}/tree/main/${PLUGIN_DIR_RELATIVE}
+`;
+}
+
+// The Markdown section starting at `heading`, up to the first `end` marker
+// (by default the next heading of the same level). Its absence is a broken
+// source README, so it fails the build.
+function section(markdown, heading, end = "\n## ") {
+  const start = markdown.indexOf(`${heading}\n`);
+  assert.ok(start >= 0, `README.md has no "${heading}" section`);
+  const next = markdown.indexOf(end, start + heading.length);
+  return markdown.slice(start, next < 0 ? undefined : next + 1);
 }
 
 // Claude Code reads `http` for streamable HTTP; an entry without `type` is
@@ -286,7 +339,10 @@ function registryServer({ plugin, server }) {
 
 function checkDerived(derived) {
   const stale = derived
-    .filter(([relative, content]) => readOptional(path.join(REPO_ROOT, relative)) !== content)
+    .filter(([relative, content]) => {
+      const committed = readOptional(path.join(REPO_ROOT, relative));
+      return committed === null || !committed.equals(Buffer.from(content));
+    })
     .map(([relative]) => relative);
   if (stale.length > 0) {
     console.error(`stale derived files (run \`just connectors sync\`):\n  ${stale.join("\n  ")}`);
@@ -437,7 +493,7 @@ function readJson(file) {
 // A missing file reads as null so `check` reports it as stale.
 function readOptional(file) {
   try {
-    return fs.readFileSync(file, "utf8");
+    return fs.readFileSync(file);
   } catch (error) {
     if (error.code === "ENOENT") return null;
     throw error;
