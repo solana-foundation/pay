@@ -465,14 +465,11 @@ fn select_candidate_by_balance<'a>(
         warn!(error = %e, "Could not auto-fund wallet via Surfpool before challenge selection");
     }
 
-    let balances = match rt.block_on(crate::client::balance::get_spendable_stablecoin_balances(
+    let lookup = rt.block_on(crate::client::balance::get_spendable_stablecoin_balances(
         &rpc_url, &pubkey,
-    )) {
-        Ok(balances) => balances,
-        Err(e) => {
-            warn!(error = %e, %rpc_url, %pubkey, "Could not fetch balances for MPP challenge selection");
-            return Ok(Some(cheapest));
-        }
+    ));
+    let Some(balances) = known_balances(lookup, &rpc_url, &pubkey) else {
+        return Ok(Some(cheapest));
     };
 
     if let Some(index) = select_candidate_index_for_balances(candidates, &balances) {
@@ -572,14 +569,11 @@ pub fn choose_payment(
         warn!(error = %e, "Could not auto-fund wallet via Surfpool before payment selection");
     }
 
-    let balances = match rt.block_on(crate::client::balance::get_spendable_stablecoin_balances(
+    let lookup = rt.block_on(crate::client::balance::get_spendable_stablecoin_balances(
         &rpc_url, &pubkey,
-    )) {
-        Ok(balances) => balances,
-        Err(e) => {
-            warn!(error = %e, %rpc_url, %pubkey, "Could not fetch balances for payment selection");
-            return Ok(legacy_first_mpp());
-        }
+    ));
+    let Some(balances) = known_balances(lookup, &rpc_url, &pubkey) else {
+        return Ok(legacy_first_mpp());
     };
 
     // The wallet's spendable stablecoins become the (mint, network, available)
@@ -622,6 +616,33 @@ pub fn choose_payment(
             }),
         )),
         Err(e) => Err(Error::PaymentRejected(e.to_string())),
+    }
+}
+
+/// The wallet's balances to choose a payment by, or `None` when they are
+/// unknown: the lookup failed, or it answered without the token list because
+/// neither pay-api nor the RPC fallback could read it (`tokens_unavailable`,
+/// with `tokens` empty). Unknown is not zero: callers fall back to the
+/// cheapest offer rather than refuse a wallet that may well be funded.
+fn known_balances(
+    lookup: crate::Result<crate::client::balance::AccountBalances>,
+    rpc_url: &str,
+    pubkey: &str,
+) -> Option<crate::client::balance::AccountBalances> {
+    match lookup {
+        Ok(balances) if balances.tokens_unavailable => {
+            debug_assert!(
+                balances.tokens.is_empty(),
+                "an unavailable token list carries no tokens"
+            );
+            warn!(%rpc_url, %pubkey, "Token balances unavailable; choosing a payment without them");
+            None
+        }
+        Ok(balances) => Some(balances),
+        Err(e) => {
+            warn!(error = %e, %rpc_url, %pubkey, "Could not fetch balances for payment selection");
+            None
+        }
     }
 }
 
@@ -1413,6 +1434,29 @@ mod tests {
 
         let selected = select_candidate_index_for_balances(&candidates, &balances).unwrap();
         assert_eq!(candidates[selected].currency, "USDT");
+    }
+
+    #[test]
+    fn unavailable_token_balances_are_unknown_not_zero() {
+        let unavailable = crate::client::balance::AccountBalances {
+            tokens_unavailable: true,
+            ..funded(&[])
+        };
+        assert!(known_balances(Ok(unavailable), "rpc", "payer").is_none());
+        assert!(known_balances(Err(Error::Mpp("pay-api down".into())), "rpc", "payer").is_none());
+    }
+
+    #[test]
+    fn an_empty_wallet_is_a_known_balance() {
+        // A wallet read as holding nothing is still refused: only an unread
+        // token list falls back to the cheapest offer.
+        let empty = known_balances(Ok(funded(&[])), "rpc", "payer").expect("known");
+        let challenges = vec![challenge_for_currency("USDC", "1000000")];
+        let candidates = decoded_charge_candidates(&challenges, None).unwrap();
+        assert_eq!(
+            select_candidate_index_for_balances(&candidates, &empty),
+            None
+        );
     }
 
     fn funded(tokens: &[(&str, u64)]) -> crate::client::balance::AccountBalances {
