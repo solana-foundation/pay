@@ -196,7 +196,10 @@ pub static HOSTS: &[HostProfile] = &[
         id: "chatgpt",
         display_name: "ChatGPT",
         tool_scope: ToolScope::ProductOnly,
-        client_names: &["ChatGPT", "OpenAI", "Codex"],
+        // Not "Codex": Codex CLI registers under that name with a loopback
+        // callback. Codex through ChatGPT is recognised by ChatGPT's own
+        // callbacks below.
+        client_names: &["ChatGPT", "OpenAI"],
         redirects: &[
             Redirect::Exact("https://chatgpt.com/connector_platform_oauth_redirect"),
             Redirect::Prefix("https://chatgpt.com/connector/oauth/"),
@@ -553,6 +556,19 @@ mod tests {
     /// Hosts whose directory reviews the connector and refuses a
     /// general-purpose tool.
     const DIRECTORY_REVIEWED: &[&str] = &["claude", "claude-code", "chatgpt"];
+
+    /// Codex CLI registers as "Codex" with a loopback callback and keeps
+    /// general access; the same name with ChatGPT's callback is ChatGPT.
+    #[test]
+    fn codex_is_chatgpt_only_with_chatgpt_callbacks() {
+        let loopback = "http://127.0.0.1:53682/auth/callback";
+        let chatgpt = "https://chatgpt.com/connector_platform_oauth_redirect";
+        assert_eq!(identify(Some("Codex"), &uris(&[loopback])).id, "codex");
+        assert_eq!(identify(Some("Codex CLI"), &uris(&[loopback])).id, "codex");
+        assert_eq!(identify(Some("Codex"), &uris(&[chatgpt])).id, "chatgpt");
+        assert_eq!(identify(None, &uris(&[chatgpt])).id, "chatgpt");
+        assert_eq!(identify(Some("ChatGPT"), &uris(&[chatgpt])).id, "chatgpt");
+    }
 
     #[test]
     fn only_directory_reviewed_hosts_keep_tools_within_pay() {
