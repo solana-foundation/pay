@@ -87,7 +87,13 @@ async fn a_catalog_only_caller_is_listed_a_catalog_only_curl() {
 
     assert_eq!(open.title.as_deref(), Some("Call an API through Pay"));
     let description = open.description.as_deref().unwrap_or_default();
-    assert!(description.contains("for any URL that\nreturns HTTP 402"));
+    assert!(description.contains("for any URL that returns HTTP 402"));
+    // Hosted: neither caller is offered a file body the server refuses.
+    for curl in [&scoped, &open] {
+        let properties = curl.input_schema["properties"].as_object().unwrap();
+        assert!(properties.contains_key("url"));
+        assert!(!properties.contains_key("body_file"));
+    }
 
     // Only curl's words differ: the same tools, schemas and hints.
     assert_eq!(scoped.input_schema, open.input_schema);

@@ -102,7 +102,7 @@ pub struct Params {
     #[schemars(description = "HTTP method. Defaults to GET.")]
     pub method: Option<String>,
     #[schemars(
-        description = "Request headers as key-value pairs (e.g. {\"Authorization\": \"Bearer token\"})"
+        description = "Request headers as key-value pairs (e.g. {\"Accept\": \"application/json\"}). Pay adds payment credentials itself."
     )]
     pub headers: Option<std::collections::HashMap<String, String>>,
     #[schemars(

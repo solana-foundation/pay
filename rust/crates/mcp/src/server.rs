@@ -23,6 +23,17 @@ pub struct PayMcp {
     catalog_outbound: OutboundPolicy,
     /// Paid calls that answered early with an approval link.
     detached: Arc<Detached>,
+    /// Where this server runs, which decides how `curl` is listed.
+    hosting: Hosting,
+}
+
+/// Where a server runs: on the user's machine, or as mcp.pay.sh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hosting {
+    /// `pay mcp`: it can read the user's files (`body_file`).
+    Local,
+    /// mcp.pay.sh: no files, so `curl` lists no `body_file`.
+    Hosted,
 }
 
 /// Tools the hosted connector never lists or dispatches.
@@ -41,19 +52,28 @@ impl Default for PayMcp {
 /// `curl`'s title for a caller whose `curl` only calls catalog APIs.
 const CATALOG_CURL_TITLE: &str = "Call a Pay catalog API";
 
-/// `curl`'s description for a caller whose `curl` only calls catalog APIs
-/// ([`CurlReach::PayCatalogOnly`]), so the listing says what the tool can
-/// and cannot do. Such callers are hosted: no `body_file`, owner approval.
-const CATALOG_CURL_DESCRIPTION: &str = r#"Call an API from Pay's catalog, paying when it answers HTTP 402 Payment Required.
+/// How a hosted `curl` reaches APIs, for a caller whose `curl` only calls
+/// catalog APIs ([`CurlReach::PayCatalogOnly`]), so the listing says what the
+/// tool can and cannot do.
+const CATALOG_CURL_REACH: &str = r#"Call an API from Pay's catalog, paying when it answers HTTP 402 Payment Required.
 
 This tool only calls APIs listed in Pay's catalog: the URL must be on the host
 of a catalog provider, as returned by `search_catalog` or `get_catalog_entry`.
 It cannot fetch arbitrary web addresses; any other URL is refused before
 anything is sent or paid. Find a provider with `search_catalog` first, then
 copy the endpoint `url` it returns exactly; do not replace it with an upstream
-API host.
+API host."#;
 
-When the API answers 402, Pay prepares the MPP, x402, or SIWX credential, asks
+/// How a hosted `curl` reaches APIs for every other caller.
+const HOSTED_CURL_REACH: &str = r#"Make an HTTP request through Pay, paying when it answers HTTP 402 Payment Required.
+
+Use it for Pay gateway URLs and for any URL that returns HTTP 402. Copy URLs
+returned by `search_catalog` or `get_catalog_entry` exactly; do not replace
+them with upstream API hosts."#;
+
+/// What a hosted `curl` does once it has a URL: the owner approves, and the
+/// body is inline (a hosted server cannot read the user's files).
+const HOSTED_CURL_PAYMENT: &str = r#"When the API answers 402, Pay prepares the MPP, x402, or SIWX credential, asks
 the wallet's owner to approve the payment, then retries the request with the
 proof. The wallet only needs supported stablecoins such as USDC; Pay's fee
 payers cover network fees.
@@ -67,34 +87,58 @@ returns a clear validation error instead of submitting the request or payment.
 
 impl PayMcp {
     /// The tools listed to a caller whose `curl` has `reach`: the router's
-    /// tools, with `curl` described as it behaves for that caller.
+    /// tools, with `curl` described as it behaves on this server for that
+    /// caller.
     fn listed_tools(&self, reach: CurlReach) -> Vec<rmcp::model::Tool> {
         let mut tools = self.tool_router.list_all();
-        match reach {
-            CurlReach::AnyUrl => {}
-            CurlReach::PayCatalogOnly => {
-                let mut curls = tools.iter_mut().filter(|tool| tool.name == "curl");
-                let curl = curls.next().expect("curl is always routed");
-                assert!(curls.next().is_none(), "one tool is named curl");
-                describe_catalog_curl(curl);
+        let curl_reach = match (self.hosting, reach) {
+            (Hosting::Local, CurlReach::AnyUrl) => return tools,
+            (Hosting::Local, CurlReach::PayCatalogOnly) => {
+                unreachable!("a local server's curl reaches any URL")
             }
+            (Hosting::Hosted, CurlReach::AnyUrl) => HOSTED_CURL_REACH,
+            (Hosting::Hosted, CurlReach::PayCatalogOnly) => CATALOG_CURL_REACH,
+        };
+        let mut curls = tools.iter_mut().filter(|tool| tool.name == "curl");
+        let curl = curls.next().expect("curl is always routed");
+        assert!(curls.next().is_none(), "one tool is named curl");
+        describe_hosted_curl(curl, curl_reach);
+        if reach == CurlReach::PayCatalogOnly {
+            retitle(curl, CATALOG_CURL_TITLE);
         }
         tools
     }
 }
 
-/// Describe `curl` as a catalog-only tool. Its hints stay as they are: it
-/// still spends money (destructive, not idempotent), and its world stays
-/// open, since catalog APIs are third parties' services outside Pay.
-fn describe_catalog_curl(curl: &mut rmcp::model::Tool) {
+/// Describe `curl` as a hosted server runs it: `reach` and the owner's
+/// approval, and no `body_file` in its schema, since a hosted server refuses
+/// it. Its hints stay as they are: it still spends money (destructive, not
+/// idempotent), and its world stays open, since the APIs it pays are third
+/// parties' services outside Pay.
+fn describe_hosted_curl(curl: &mut rmcp::model::Tool, reach: &str) {
     assert_eq!(curl.name, "curl");
-    curl.title = Some(CATALOG_CURL_TITLE.to_string());
-    curl.description = Some(CATALOG_CURL_DESCRIPTION.into());
-    let hints = curl
+    curl.description = Some(format!("{reach}\n\n{HOSTED_CURL_PAYMENT}").into());
+    let mut schema = (*curl.input_schema).clone();
+    let properties = schema
+        .get_mut("properties")
+        .and_then(|properties| properties.as_object_mut())
+        .expect("curl's schema has properties");
+    assert!(
+        properties.remove("body_file").is_some(),
+        "curl declares body_file"
+    );
+    assert!(properties.contains_key("url"), "curl still takes a url");
+    curl.input_schema = Arc::new(schema);
+}
+
+/// Give `tool` one title, in its listing and its hints.
+fn retitle(tool: &mut rmcp::model::Tool, title: &str) {
+    tool.title = Some(title.to_string());
+    let hints = tool
         .annotations
         .as_mut()
-        .expect("curl declares its annotations");
-    hints.title = Some(CATALOG_CURL_TITLE.to_string());
+        .expect("listed tools declare their annotations");
+    hints.title = Some(title.to_string());
 }
 
 #[tool_router]
@@ -113,6 +157,7 @@ impl PayMcp {
             context,
             catalog_outbound: OutboundPolicy::Unrestricted,
             detached: Arc::new(Detached::default()),
+            hosting: Hosting::Local,
         };
         for tool in HOSTED_ONLY_TOOLS {
             server.tool_router.disable_route(*tool);
@@ -139,6 +184,7 @@ impl PayMcp {
             server.tool_router.enable_route(tool);
         }
         server.catalog_outbound = OutboundPolicy::PublicInternetOnly;
+        server.hosting = Hosting::Hosted;
         server
     }
 
@@ -681,40 +727,69 @@ mod tests {
     }
 
     #[test]
-    fn only_catalog_only_callers_see_a_different_curl() {
+    fn a_local_server_lists_what_its_router_declares() {
         let local = PayMcp::new();
-        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default());
-        // Everyone else is listed exactly what the router declares.
         assert_eq!(
             local.listed_tools(CurlReach::AnyUrl),
             local.tool_router.list_all()
         );
-        assert_eq!(
-            hosted.listed_tools(CurlReach::AnyUrl),
-            hosted.tool_router.list_all()
+        let curl = local
+            .tool_router
+            .list_all()
+            .into_iter()
+            .find(|tool| tool.name == "curl")
+            .expect("curl is listed");
+        let schema = serde_json::Value::Object((*curl.input_schema).clone());
+        assert!(
+            schema["properties"]["body_file"].is_object(),
+            "local curl reads files"
         );
+    }
 
+    /// A hosted server lists `curl` as it runs there: no `body_file`, which
+    /// it refuses, and no local command; and only for catalog-only callers
+    /// a catalog title and reach. Every other tool is as declared.
+    #[test]
+    fn a_hosted_server_lists_curl_as_it_runs_there() {
+        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default());
         let declared = hosted.tool_router.list_all();
-        let scoped = hosted.listed_tools(CurlReach::PayCatalogOnly);
-        assert_eq!(scoped.len(), declared.len());
-        for (scoped, declared) in scoped.iter().zip(&declared) {
-            assert_eq!(scoped.name, declared.name);
-            if scoped.name != "curl" {
-                assert_eq!(scoped, declared, "{}", scoped.name);
-                continue;
+        for reach in [CurlReach::AnyUrl, CurlReach::PayCatalogOnly] {
+            let listed = hosted.listed_tools(reach);
+            assert_eq!(listed.len(), declared.len());
+            // What the client receives, so nothing is checked that the wire
+            // would not carry.
+            let wire = serde_json::to_string(&listed).expect("tools serialize");
+            for local_only in ["body_file", "pay fetch", "Bearer"] {
+                assert!(!wire.contains(local_only), "{reach:?}: {local_only}");
             }
-            assert_eq!(scoped.title.as_deref(), Some(CATALOG_CURL_TITLE));
-            let description = scoped.description.as_deref().unwrap_or_default();
-            assert!(description.contains("only calls APIs listed in Pay's catalog"));
-            assert!(description.contains("cannot fetch arbitrary web addresses"));
-            assert!(description.contains("search_catalog"));
-            assert!(!description.contains("body_file"), "hosted has no files");
-            assert_eq!(scoped.input_schema, declared.input_schema);
-            // The hints keep their meaning; only the title follows.
-            let mut hints = scoped.annotations.clone().expect("curl has hints");
-            assert_eq!(hints.title.as_deref(), Some(CATALOG_CURL_TITLE));
-            hints.title = declared.annotations.as_ref().and_then(|h| h.title.clone());
-            assert_eq!(Some(hints), declared.annotations);
+            for (listed, declared) in listed.iter().zip(&declared) {
+                assert_eq!(listed.name, declared.name);
+                if listed.name != "curl" {
+                    assert_eq!(listed, declared, "{}", listed.name);
+                    continue;
+                }
+                let schema = serde_json::Value::Object((*listed.input_schema).clone());
+                assert!(schema["properties"]["url"].is_object());
+                assert!(schema["properties"]["body"].is_object());
+                let description = listed.description.as_deref().unwrap_or_default();
+                assert!(description.contains("asks\nthe wallet's owner to approve"));
+                let catalog_only = description.contains("only calls APIs listed in Pay's catalog");
+                assert_eq!(
+                    catalog_only,
+                    reach == CurlReach::PayCatalogOnly,
+                    "{reach:?}"
+                );
+                let title = match reach {
+                    CurlReach::AnyUrl => declared.title.as_deref(),
+                    CurlReach::PayCatalogOnly => Some(CATALOG_CURL_TITLE),
+                };
+                assert_eq!(listed.title.as_deref(), title);
+                // The hints keep their meaning; only the title follows.
+                let mut hints = listed.annotations.clone().expect("curl has hints");
+                assert_eq!(hints.title.as_deref(), title);
+                hints.title = declared.annotations.as_ref().and_then(|h| h.title.clone());
+                assert_eq!(Some(hints), declared.annotations);
+            }
         }
     }
 
