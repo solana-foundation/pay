@@ -65,6 +65,12 @@ except its "CLI fallback" section. The plugin always brings the MCP server,
 so the fallback never applies, and the directory's scan reads its terminal
 commands as download-and-run. The drift check compares bytes.
 
+**Claude has its own copy.** `extensions["com.anthropic"]` in
+`plugin.json` holds Claude's description and README overview. They present
+Pay as something Claude can now do, pay when an API answers HTTP 402, with
+the catalog as a closing line. The shared description, which leads with the
+catalog, still serves the other hosts. The build fails without the block.
+
 ZIPs are reproducible: fixed entry order and timestamps, `SHA256SUMS` beside
 them.
 

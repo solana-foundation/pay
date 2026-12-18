@@ -127,9 +127,14 @@ function loadSource() {
   const server = mcp.mcpServers[serverNames[0]];
   const listing = plugin.extensions?.["com.openai"]?.interface;
   const review = plugin.extensions?.["com.openai"]?.review;
+  // Claude's own copy: Pay as something Claude can now do (pay when an API
+  // answers 402), where the shared description leads with the catalog.
+  const claude = plugin.extensions?.["com.anthropic"];
   assert.ok(listing, "plugin.json lacks extensions.com.openai.interface");
   assert.ok(review, "plugin.json lacks extensions.com.openai.review");
-  const source = { plugin, server, serverName: serverNames[0], listing, review };
+  assert.ok(claude?.description, "plugin.json lacks extensions.com.anthropic.description");
+  assert.ok(Array.isArray(claude?.overview) && claude.overview.length > 0, "plugin.json lacks extensions.com.anthropic.overview");
+  const source = { plugin, server, serverName: serverNames[0], listing, review, claude };
   validateSource(source);
   return source;
 }
@@ -143,7 +148,7 @@ function validateMcpV1(mcp) {
   }
 }
 
-function validateSource({ plugin, server, listing, review }) {
+function validateSource({ plugin, server, listing, review, claude }) {
   assert.match(plugin.name, /^[a-z0-9]+(-[a-z0-9]+)*$/, "name must be kebab-case");
   assert.match(plugin.version, /^\d+\.\d+\.\d+$/, "version must be MAJOR.MINOR.PATCH");
   assert.equal(server.type, "streamable-http", "the hosted connector is streamable HTTP");
@@ -155,6 +160,7 @@ function validateSource({ plugin, server, listing, review }) {
   assertChars(listing.shortDescription, SHORT_DESCRIPTION_CHARS_MAX, "shortDescription");
   assertChars(listing.longDescription, LONG_DESCRIPTION_CHARS_MAX, "longDescription");
   assertChars(plugin.description, REGISTRY_DESCRIPTION_CHARS_MAX * 2, "description");
+  assertChars(claude.description, REGISTRY_DESCRIPTION_CHARS_MAX * 2, "com.anthropic.description");
   assert.ok(OPENAI_CATEGORIES.has(listing.category), `unknown category: ${listing.category}`);
   assert.ok(listing.defaultPrompt.length <= DEFAULT_PROMPTS_MAX, "too many defaultPrompt entries");
   listing.defaultPrompt.forEach((p, i) => assertChars(p, DEFAULT_PROMPT_CHARS_MAX, `defaultPrompt[${i}]`));
@@ -210,7 +216,7 @@ function derivedFiles(source) {
   ];
 }
 
-function claudeMarketplace({ plugin }) {
+function claudeMarketplace({ plugin, claude }) {
   return {
     $schema: "https://json.schemastore.org/claude-code-marketplace.json",
     name: plugin.name,
@@ -219,7 +225,7 @@ function claudeMarketplace({ plugin }) {
     plugins: [{
       name: plugin.name,
       source: `./${CLAUDE_DIR_RELATIVE}`,
-      description: plugin.description,
+      description: claude.description,
       version: plugin.version,
     }],
   };
@@ -229,12 +235,12 @@ function claudeMarketplace({ plugin }) {
 // fields (icon and the documentation, support, privacy and terms URLs) are
 // each a lint warning, since released Claude Code builds ignore them. The
 // directory finds the icon at CLAUDE_ICON and the links in the README.
-function claudePlugin({ plugin, listing }) {
+function claudePlugin({ plugin, listing, claude }) {
   return {
     name: plugin.name,
     displayName: listing.displayName,
     version: plugin.version,
-    description: plugin.description,
+    description: claude.description,
     author: plugin.author,
     homepage: plugin.homepage,
     repository: plugin.repository,
@@ -258,7 +264,7 @@ function claudeSkillFile(relative) {
 // The directory shows the README as the listing description: the plugin's
 // description, how to install it, and the source README's disclosure, which
 // is kept in one place (agent-plugins/pay/README.md).
-function claudeReadme({ plugin, listing, server }) {
+function claudeReadme({ plugin, listing, server, claude }) {
   const sourceReadme = fs.readFileSync(path.join(PLUGIN_DIR, "README.md"), "utf8");
   // Only the part that holds for every host: Hermes's own notes follow it.
   const disclosure = section(sourceReadme, "## What to know before installing", "\n### ")
@@ -267,10 +273,10 @@ function claudeReadme({ plugin, listing, server }) {
     .replaceAll("](../../", `](${plugin.repository}/blob/main/`);
   return `# ${listing.displayName}
 
-${plugin.description}
+${claude.overview.join("\n\n")}
 
-The plugin connects Claude Code to Pay's hosted MCP server (\`${server.url}\`)
-and bundles the \`pay\` skill. Sign in to Pay when Claude asks.
+The plugin connects Claude to Pay's hosted MCP server (\`${server.url}\`)
+and bundles the \`pay\` skill. Sign in to Pay the first time Claude asks.
 
 ## Install
 

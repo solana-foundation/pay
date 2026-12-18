@@ -1,9 +1,11 @@
 # Pay
 
-Discover priced APIs and pay per request (HTTP 402, x402, MPP) through the hosted Pay MCP server, with the pay workflow skill bundled.
+When Claude calls an API that asks for payment (HTTP 402, x402 or MPP), Pay takes care of it: it prepares the exact payment, you approve it with your passkey on connect.pay.sh, and Claude gets the API's response. There is no API key to create and no account or subscription with the provider.
 
-The plugin connects Claude Code to Pay's hosted MCP server (`https://mcp.pay.sh/connect`)
-and bundles the `pay` skill. Sign in to Pay when Claude asks.
+Pay also keeps a catalog of paid APIs, for when you want Claude to find one.
+
+The plugin connects Claude to Pay's hosted MCP server (`https://mcp.pay.sh/connect`)
+and bundles the `pay` skill. Sign in to Pay the first time Claude asks.
 
 ## Install
 
