@@ -1,7 +1,7 @@
 # ADR 0005: Distributing the hosted connector to AI hosts
 
 Status: accepted · Living design
-Updated: 2026-12-16
+Updated: 2026-12-18
 
 ## Scope and concepts
 
@@ -204,11 +204,14 @@ Before any directory submission is worth making:
   `https://solana.com/privacy` and `https://solana.com/tos`. solana.com answers
   scripts with Vercel's bot checkpoint (429), so the release job fails only on
   a missing or broken page (404, 410, 5xx, no answer) and warns otherwise.
-  Pay collects no personal data (everything it handles is public on-chain);
-  the portals' data-category answer is: none collected; public wallet
-  addresses and transactions; sign-in by Privy, which holds the email; hashed
-  OAuth tokens and the sign-in-to-wallet binding in pay-connect
-  ([ADR 0003](0003-connect-durable-state-and-revocation.md)).
+  The portals' data-category answers must list what the hosted service
+  actually handles, not only on-chain data: sign-in by Privy, which holds the
+  email; in pay-connect, the Privy user id, the account-to-wallet binding
+  (provider, Privy wallet id, address, spending policy), hashed OAuth tokens
+  ([ADR 0003](0003-connect-durable-state-and-revocation.md)), and each
+  wallet's approved payments for 90 days, with the app that asked
+  ([ADR 0004](0004-connect-owner-signed-payments.md)); and the public wallet
+  addresses and transactions on Solana.
 - **Tool annotations:** no tool in `rust/crates/mcp/src/server.rs` declares a
   `title`, `readOnlyHint` or `destructiveHint`. ChatGPT, Claude and Google
   review them.
