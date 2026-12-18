@@ -29,11 +29,11 @@
     "com.openai": {
       "interface": {
         "displayName": "pay.sh",
-        "shortDescription": "Pay for APIs, with approval",
-        "longDescription": "pay.sh lets ChatGPT pay for an API call when the API asks for payment (HTTP 402, x402 or MPP), so it can use paid APIs without API keys, accounts or subscriptions. ChatGPT tells you which API it will call and its price; you approve the payment with your passkey on connect.pay.sh, after seeing the amount and recipient, and ChatGPT gets the API's response. Payments are made in USDC, a dollar stablecoin, from your pay.sh wallet, and pay.sh holds no key that can spend from it. In ChatGPT, pay.sh only calls APIs from its catalog. pay.sh is a public good from the Solana Foundation and charges no fee: you pay only the API's price.",
+        "shortDescription": "Paid APIs, on demand",
+        "longDescription": "pay.sh gives ChatGPT the paid APIs it needs to get real work done: live web search, company and people data, translation, reading scanned documents, maps and places, image generation and more. Ask in plain words and ChatGPT picks the right API from the pay.sh catalog and brings back the result. There are no API keys to create and no provider accounts to open. ChatGPT never pays on its own: every payment waits for your approval.",
         "developerName": "Solana Foundation",
         "category": "Developer Tools",
-        "capabilities": ["Pay for API calls with your approval", "Find the API for a task", "Check and top up your balance"],
+        "capabilities": ["Use paid APIs without API keys", "Find the right API for a task", "Approve every payment yourself"],
         "websiteURL": "https://pay.sh",
         "supportURL": "https://github.com/solana-foundation/pay/issues",
         "privacyPolicyURL": "https://pay.sh/privacy",
