@@ -46,11 +46,15 @@ the server URL `https://mcp.pay.sh/connect` and sign in when asked:
 
 Download `pay-agent-plugin-<version>.zip` (Antigravity) or
 `pay-gemini-extension-<version>.zip` (Gemini CLI) from the
-[latest `connectors-v*` release](https://github.com/solana-foundation/pay/releases),
-unzip it, and install the directory:
+[latest `connectors-v*` release](https://github.com/solana-foundation/pay/releases).
+The archives keep their files at the root, so unzip each into its own
+directory, then install that directory:
 
 ```bash
+unzip pay-agent-plugin-<version>.zip -d pay-agent-plugin
 agy plugin install ./pay-agent-plugin
+
+unzip pay-gemini-extension-<version>.zip -d pay-gemini-extension
 gemini extensions install ./pay-gemini-extension
 ```
 
