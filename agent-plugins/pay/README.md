@@ -117,21 +117,25 @@ server. Both plugins can be installed side by side.
   payment left unsigned also waits on connect.pay.sh's home page, and the call
   gives up after about 50 seconds, naming the link. Under cron and other
   unattended runs nobody can sign, so paid calls fail and nothing is spent.
+- **Network calls.** Tool calls go to `mcp.pay.sh`, and paid requests reach
+  the catalog provider you choose through the Pay gateway.
+- **Remote tool set.** The tools are served by the hosted MCP server at runtime
+  and are not covered by the pinned commit.
+- **No telemetry** is sent by the plugin.
+
+### Hermes specifics
+
 - **Hermes and approval links.** Hermes releases that decline MCP URL
   elicitations refuse every hosted payment this way; catalog tools still
   work. Use a Hermes release that shows URL elicitations, or the
   [`pay-cli`](../pay-cli/README.md) plugin, to pay from Hermes.
-- **Network calls.** Tool calls go to `mcp.pay.sh`, and paid requests reach
-  the catalog provider you choose through the Pay gateway.
-- **Remote tool set.** The tools are served by the hosted MCP server at runtime
-  and are not covered by the pinned commit. The plugin marks the server
-  `untrusted`, so Hermes asks before each write-capable call while the plugin's
-  own server entry is in use.
+- **Untrusted server.** The plugin marks the server `untrusted`, so Hermes
+  asks before each write-capable call while the plugin's own server entry is
+  in use.
 - **Shared account.** Chats that share a Hermes profile share its Pay account.
   Use a personal profile.
 - **Credentials.** OAuth tokens are stored by Hermes's MCP client in your
   Hermes home. The plugin reads no credential files.
-- **No telemetry** is sent by the plugin.
 
 ## License
 

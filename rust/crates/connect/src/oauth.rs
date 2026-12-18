@@ -1653,8 +1653,9 @@ pub(crate) async fn session_is_live(
 /// Verifies the token, then binds the user's Solana wallet on first
 /// sight. The wallet is the one the page created in the browser:
 /// pay-connect creates none. A user without one is answered
-/// `wallet_required`, and a wallet that lists any signer besides its owner
-/// `signer_must_be_removed`; the page fixes either and approves again.
+/// `wallet_required`, a wallet that lists any signer besides its owner
+/// `signer_must_be_removed`, and an account with no email or phone
+/// `contact_required`; the page fixes each and approves again.
 #[cfg(feature = "privy")]
 pub(crate) async fn approve_with_privy(
     state: &AppState,
@@ -1682,12 +1683,17 @@ pub(crate) async fn approve_with_privy(
         tracing::warn!(error = %e, "privy wallet lookup failed");
         ApiError::new(StatusCode::BAD_GATEWAY, "provider_error", e.to_string())
     };
-    // Every sign-in rechecks the user's wallet at Privy: a binding is only
-    // as current as the provider says it is.
-    let mut current = privy
-        .solana_wallet(&identity.user_id)
+    // Every sign-in rechecks the user at Privy: a binding is only as
+    // current as the provider says it is.
+    let account = privy
+        .account(&identity.user_id)
         .await
         .map_err(provider_error)?;
+    let mut current = account.wallet;
+    // An account Privy let sign up with only a passkey has no email or phone
+    // to reach its owner, and connects nothing until it adds one; the page
+    // links one and approves again. Checked after a stale binding is
+    // invalidated, so a wallet moved away never stays bound behind it.
     if let Some(existing) = state.tenants().get(&subject).await? {
         let unchanged = current.as_ref().is_some_and(|wallet| {
             wallet.id == existing.wallet_id
@@ -1695,6 +1701,9 @@ pub(crate) async fn approve_with_privy(
                 && wallet.owner_is_sole_signer
         });
         if unchanged {
+            if !account.has_contact {
+                return Err(contact_required());
+            }
             seed_spend(state, &existing).await;
             return Ok(PrivyApproval {
                 subject,
@@ -1702,6 +1711,9 @@ pub(crate) async fn approve_with_privy(
             });
         }
         invalidate_wallet_binding(state, &existing).await?;
+    }
+    if !account.has_contact {
+        return Err(contact_required());
     }
     let _claim = state
         .tenants()
@@ -1745,10 +1757,15 @@ pub(crate) async fn approve_with_privy(
         // The provider may have moved the wallet while we waited on it and
         // on its history: bind only what it still confirms is this user's.
         let confirmed = privy
-            .solana_wallet(&identity.user_id)
+            .account(&identity.user_id)
             .await
             .map_err(provider_error)?;
-        if confirmed.as_ref() != Some(&wallet) {
+        // The contact check holds at binding time too: it may have been
+        // removed while we waited.
+        if !confirmed.has_contact {
+            return Err(contact_required());
+        }
+        if confirmed.wallet.as_ref() != Some(&wallet) {
             tracing::warn!(%subject, wallet = %wallet.id, "privy wallet changed during provisioning");
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
@@ -1771,6 +1788,18 @@ pub(crate) async fn approve_with_privy(
         subject,
         session: identity.session,
     })
+}
+
+/// The answer to an account with neither an email nor a phone: the page links
+/// one and approves again.
+#[cfg(feature = "privy")]
+fn contact_required() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "contact_required",
+        "Add an email address or a phone number to your account on connect.pay.sh, then approve \
+         again.",
+    )
 }
 
 /// Count what the wallet already spent today before it can sign here.
@@ -4245,6 +4274,73 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_passkey_only_account_adds_an_email_before_it_connects() {
+            let (app, state, fake, mock) = privy_app().await;
+            mock.passkey_only.lock().unwrap().insert(USER.to_string());
+            let client_id = register_grok(&app).await;
+            let request_id = start_authorization(&app, &client_id, None).await;
+            let token = fake.token_for(USER);
+            let subject = crate::privy::subject_for_user(USER);
+
+            let refused = post_json_with(
+                &app,
+                &approve_path(&request_id),
+                json!({}),
+                None,
+                Some(&token),
+            )
+            .await;
+            assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+            assert_eq!(refused.json()["error"], "contact_required");
+            // Nothing is bound for an account that cannot be reached.
+            assert!(state.tenants().get(&subject).await.unwrap().is_none());
+
+            // The page links an email; the same request then goes through.
+            mock.passkey_only.lock().unwrap().remove(USER);
+            let approved = post_json_with(
+                &app,
+                &approve_path(&request_id),
+                json!({}),
+                None,
+                Some(&token),
+            )
+            .await;
+            assert_eq!(approved.status, StatusCode::OK, "{}", approved.body);
+            assert!(state.tenants().get(&subject).await.unwrap().is_some());
+
+            // An account bound before it lost its contact is refused too.
+            mock.passkey_only.lock().unwrap().insert(USER.to_string());
+            let again = start_authorization(&app, &client_id, None).await;
+            let refused_again =
+                post_json_with(&app, &approve_path(&again), json!({}), None, Some(&token)).await;
+            assert_eq!(refused_again.json()["error"], "contact_required");
+        }
+
+        #[tokio::test]
+        async fn a_contact_removed_while_the_wallet_is_prepared_binds_nothing() {
+            let (app, state, fake, mock) = privy_app().await;
+            // The first read sees the email; the confirming read, after the
+            // wallet history is seeded, finds it removed.
+            *mock.contact_reads.lock().unwrap() = Some(1);
+            let client_id = register_grok(&app).await;
+            let request_id = start_authorization(&app, &client_id, None).await;
+            let token = fake.token_for(USER);
+
+            let refused = post_json_with(
+                &app,
+                &approve_path(&request_id),
+                json!({}),
+                None,
+                Some(&token),
+            )
+            .await;
+            assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+            assert_eq!(refused.json()["error"], "contact_required");
+            let subject = crate::privy::subject_for_user(USER);
+            assert!(state.tenants().get(&subject).await.unwrap().is_none());
+        }
+
+        #[tokio::test]
         async fn a_privy_user_approves_gets_a_wallet_and_the_host_can_pay() {
             let (app, state, fake, mock) = privy_app().await;
             let client_id = register_grok(&app).await;
@@ -4625,6 +4721,61 @@ mod tests {
             assert_eq!(
                 oauth.authenticate(&fresh).await.unwrap().unwrap().id,
                 subject
+            );
+        }
+
+        /// A wallet moved to another user is unbound even when the account
+        /// also lost its contact: the contact refusal does not skip it.
+        #[tokio::test]
+        async fn a_reassigned_wallet_is_unbound_even_without_a_contact() {
+            let (app, state, fake, mock) = privy_app().await;
+            let client_id = register_grok(&app).await;
+            let token = fake.token_for(USER);
+            let (access, _) = privy_tokens(&app, &client_id, &token).await;
+            let subject = crate::privy::subject_for_user(USER);
+            let cli_token = issue_cli_token(&state, &subject).await;
+
+            // Privy moves the wallet away, and the account has no contact.
+            {
+                let mut wallets = mock.wallets.lock().unwrap();
+                let entry = wallets.remove(USER).unwrap();
+                wallets.insert("did:privy:someone_else".to_string(), entry);
+            }
+            mock.browser_creates_wallets
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            mock.passkey_only.lock().unwrap().insert(USER.to_string());
+            let request_id = start_authorization(&app, &client_id, None).await;
+            let refused = post_json_with(
+                &app,
+                &approve_path(&request_id),
+                json!({}),
+                None,
+                Some(&token),
+            )
+            .await;
+            assert_eq!(
+                refused.json()["error"],
+                "contact_required",
+                "{}",
+                refused.body
+            );
+
+            let oauth = state.oauth().unwrap();
+            assert!(
+                oauth.authenticate(&access).await.unwrap().is_none(),
+                "stale bearer revoked"
+            );
+            assert!(
+                state
+                    .cli()
+                    .authenticate(&cli_token)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                state.tenants().get(&subject).await.unwrap().is_none(),
+                "binding gone"
             );
         }
 
@@ -5821,6 +5972,9 @@ mod tests {
             Err(down())
         }
         async fn zset_remove(&self, _: &str, _: &str) -> Result<(), StoreError> {
+            Err(down())
+        }
+        async fn zset_rescore(&self, _: &str, _: &str, _: u64) -> Result<bool, StoreError> {
             Err(down())
         }
         async fn within_rate(&self, _: &str, _: u64, _: u64) -> Result<bool, StoreError> {

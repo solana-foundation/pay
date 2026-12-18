@@ -153,6 +153,10 @@ pub trait Backend: Send + Sync {
         limit: usize,
     ) -> Result<Vec<String>, StoreError>;
     async fn zset_remove(&self, key: &str, member: &str) -> Result<(), StoreError>;
+    /// Change `member`'s score only while it is in the set; true when it was.
+    /// One step: it never adds a member and never frees a slot, so a member
+    /// another writer removed stays removed.
+    async fn zset_rescore(&self, key: &str, member: &str, score: u64) -> Result<bool, StoreError>;
     /// Count one event in a fixed window; true while the window holds at
     /// most `max` events, including this one.
     async fn within_rate(&self, key: &str, window_ms: u64, max: u64) -> Result<bool, StoreError>;

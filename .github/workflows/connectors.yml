@@ -83,7 +83,7 @@ jobs:
 
       - name: Validate the Claude Code plugin and marketplace
         run: |
-          npx --yes "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" plugin validate --strict --profile directory agent-plugins/pay
+          npx --yes "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" plugin validate --strict --profile directory agent-plugins/claude
           npx --yes "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" plugin validate --strict .
 
       - uses: actions/upload-artifact@v4

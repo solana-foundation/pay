@@ -285,6 +285,24 @@ impl Backend for MemoryBackend {
         })
     }
 
+    async fn zset_rescore(&self, key: &str, member: &str, score: u64) -> Result<bool, StoreError> {
+        self.with(|slots| {
+            let Some(slot) = slots.live(key) else {
+                return Ok(false);
+            };
+            let Value::Zset(members) = &mut slot.value else {
+                return Err(wrong_type(key));
+            };
+            match members.get_mut(member) {
+                Some(current) => {
+                    *current = score;
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        })
+    }
+
     async fn within_rate(&self, key: &str, window_ms: u64, max: u64) -> Result<bool, StoreError> {
         self.with(|slots| {
             let window_ends = slots.now.saturating_add(window_ms);

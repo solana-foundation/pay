@@ -11,8 +11,11 @@
 //   node agent-plugins/build.mjs dist <dir>   build release artifacts into <dir>
 //
 // Committed (git is how Claude Code marketplaces publish):
-//   .claude-plugin/marketplace.json, agent-plugins/pay/.claude-plugin/plugin.json,
-//   agent-plugins/pay/.mcp.json, agent-plugins/pay/mcp_config.json (Antigravity)
+//   .claude-plugin/marketplace.json, agent-plugins/pay/mcp_config.json (Antigravity),
+//   and the Claude plugin in agent-plugins/claude: .claude-plugin/plugin.json and
+//   icon.png, .mcp.json, README.md and a copy of skills/. It is its own folder so
+//   Claude's plugin directory sees only Claude's manifest, not the Agent Plugins
+//   one beside it.
 // Artifacts (see docs/adr/0005-connector-distribution.md for where each goes):
 //   pay-agent-plugin-<v>.zip, pay-chatgpt-<v>.zip, pay-gemini-extension-<v>.zip, server.json,
 //   SUBMISSIONS.md, SHA256SUMS
@@ -28,6 +31,35 @@ import { fileURLToPath } from "node:url";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_DIR_RELATIVE = "agent-plugins/pay";
 const PLUGIN_DIR = path.join(REPO_ROOT, PLUGIN_DIR_RELATIVE);
+const CLAUDE_DIR_RELATIVE = "agent-plugins/claude";
+// Where Claude's plugin directory finds the listing icon without an `icon`
+// field: a square PNG, 512 to 2048 px. The portal takes it once, at the
+// first save or submission.
+const CLAUDE_ICON = ".claude-plugin/icon.png";
+// What the Claude plugin's copy of the skill leaves out (see claudeSkillFile).
+const CLI_FALLBACK_HEADING = "## CLI fallback";
+const PROVIDER_SELECTION_REFERENCE = "references/provider-selection.md";
+// Hermes-only bullets in SKILL.md, and what Claude's copy says instead (null:
+// nothing). Matched by their opening words so a reworded source fails the build.
+// The paragraph that makes Pay the default for all paid data, and what Claude's
+// copy says instead: Pay steps in when an API asks for payment. The
+// directory's scan also reads the original as a download-and-run command.
+const CLAUDE_SKILL_PARAGRAPH = [
+  "When Pay MCP tools are available, Pay owns paid API provider selection",
+  "Pay steps in when an API asks for payment: call it through Pay's `curl` tool,\n" +
+    "which handles the HTTP 402 challenge, instead of another HTTP or wallet tool.\n" +
+    "Use `search_catalog` and `get_catalog_entry` when the user wants Pay to find\n" +
+    "a paid API.",
+];
+const CLAUDE_SKILL_BULLETS = [
+  ["- Chats that share a Hermes profile share its Pay account.", null],
+  [
+    "- Confirmations happen outside the model: Hermes shows Pay's request",
+    "- Payments are confirmed outside the model: the user approves each one with\n" +
+      "  their passkey on connect.pay.sh. When no one is there to approve, nothing\n" +
+      "  is paid.",
+  ],
+];
 
 // Files that make up the portable package. README.md stays out of the ZIP:
 // OpenAI's validator lists the files it accepts and a README is not one.
@@ -117,9 +149,12 @@ function loadSource() {
   const server = mcp.mcpServers[serverNames[0]];
   const listing = plugin.extensions?.["com.openai"]?.interface;
   const review = plugin.extensions?.["com.openai"]?.review;
+  const claude = plugin.extensions?.["com.anthropic"];
   assert.ok(listing, "plugin.json lacks extensions.com.openai.interface");
   assert.ok(review, "plugin.json lacks extensions.com.openai.review");
-  const source = { plugin, server, serverName: serverNames[0], listing, review };
+  assert.ok(claude?.description, "plugin.json lacks extensions.com.anthropic.description");
+  assert.ok(Array.isArray(claude?.overview) && claude.overview.length > 0, "plugin.json lacks extensions.com.anthropic.overview");
+  const source = { plugin, server, serverName: serverNames[0], listing, review, claude };
   validateSource(source);
   return source;
 }
@@ -133,7 +168,7 @@ function validateMcpV1(mcp) {
   }
 }
 
-function validateSource({ plugin, server, listing, review }) {
+function validateSource({ plugin, server, listing, review, claude }) {
   assert.match(plugin.name, /^[a-z0-9]+(-[a-z0-9]+)*$/, "name must be kebab-case");
   assert.match(plugin.version, /^\d+\.\d+\.\d+$/, "version must be MAJOR.MINOR.PATCH");
   assert.equal(server.type, "streamable-http", "the hosted connector is streamable HTTP");
@@ -145,6 +180,8 @@ function validateSource({ plugin, server, listing, review }) {
   assertChars(listing.shortDescription, SHORT_DESCRIPTION_CHARS_MAX, "shortDescription");
   assertChars(listing.longDescription, LONG_DESCRIPTION_CHARS_MAX, "longDescription");
   assertChars(plugin.description, REGISTRY_DESCRIPTION_CHARS_MAX * 2, "description");
+  assertChars(claude.description, REGISTRY_DESCRIPTION_CHARS_MAX * 2, "com.anthropic.description");
+  assertHttps(claude.documentationUrl, "com.anthropic.documentationUrl");
   assert.ok(OPENAI_CATEGORIES.has(listing.category), `unknown category: ${listing.category}`);
   assert.ok(listing.defaultPrompt.length <= DEFAULT_PROMPTS_MAX, "too many defaultPrompt entries");
   listing.defaultPrompt.forEach((p, i) => assertChars(p, DEFAULT_PROMPT_CHARS_MAX, `defaultPrompt[${i}]`));
@@ -183,16 +220,25 @@ function assertLogo(file) {
 // ── Derived formats ─────────────────────────────────────────────────────
 
 // Returns [repo-relative path, content] for every committed derived file.
+// Content is a string, or a Buffer for a file copied byte for byte.
 function derivedFiles(source) {
+  const claude = (relative) => `${CLAUDE_DIR_RELATIVE}/${relative}`;
+  const skills = packageFiles()
+    .filter((relative) => relative.startsWith("skills/"))
+    .filter((relative) => !relative.endsWith(`/${PROVIDER_SELECTION_REFERENCE}`))
+    .map((relative) => [claude(relative), claudeSkillFile(relative)]);
   return [
     [".claude-plugin/marketplace.json", json(claudeMarketplace(source))],
-    [`${PLUGIN_DIR_RELATIVE}/.claude-plugin/plugin.json`, json(claudePlugin(source))],
-    [`${PLUGIN_DIR_RELATIVE}/.mcp.json`, json(claudeMcp(source))],
     [`${PLUGIN_DIR_RELATIVE}/mcp_config.json`, json(antigravityMcp(source))],
+    [claude(".claude-plugin/plugin.json"), json(claudePlugin(source))],
+    [claude(CLAUDE_ICON), fs.readFileSync(path.join(PLUGIN_DIR, source.listing.logo))],
+    [claude(".mcp.json"), json(claudeMcp(source))],
+    [claude("README.md"), claudeReadme(source)],
+    ...skills,
   ];
 }
 
-function claudeMarketplace({ plugin }) {
+function claudeMarketplace({ plugin, claude }) {
   return {
     $schema: "https://json.schemastore.org/claude-code-marketplace.json",
     name: plugin.name,
@@ -200,30 +246,137 @@ function claudeMarketplace({ plugin }) {
     owner: { name: plugin.author.name, url: plugin.author.url },
     plugins: [{
       name: plugin.name,
-      source: `./${PLUGIN_DIR_RELATIVE}`,
-      description: plugin.description,
+      source: `./${CLAUDE_DIR_RELATIVE}`,
+      description: claude.description,
       version: plugin.version,
     }],
   };
 }
 
-function claudePlugin({ plugin, listing }) {
+// Only fields Claude Code reads. In the manifest, the directory's listing
+// fields (icon and the documentation, support, privacy and terms URLs) are
+// each a lint warning, since released Claude Code builds ignore them. The
+// directory finds the icon at CLAUDE_ICON and the links in the README.
+function claudePlugin({ plugin, listing, claude }) {
   return {
     name: plugin.name,
     displayName: listing.displayName,
     version: plugin.version,
-    description: plugin.description,
+    description: claude.description,
     author: plugin.author,
     homepage: plugin.homepage,
     repository: plugin.repository,
     license: plugin.license,
     keywords: plugin.keywords,
-    icon: listing.logo,
-    documentationUrl: plugin.homepage,
+    // Listing fields the directory reads (Claude Code ignores them). Without
+    // them it guesses each link from the README. The icon comes from
+    // CLAUDE_ICON instead: an `icon` field draws a cross-tool lint warning.
+    documentationUrl: claude.documentationUrl,
     supportUrl: listing.supportURL,
     privacyPolicyUrl: listing.privacyPolicyURL,
     termsOfServiceUrl: listing.termsOfServiceURL,
   };
+}
+
+// The skill as the Claude plugin ships it: byte for byte, except what
+// SKILL.md drops or rewrites. Pay as the default for all paid data becomes
+// Pay stepping in when an API asks for payment. Its Hermes-only bullets (a shared Hermes
+// profile, Hermes showing the confirmation) become what holds for Claude. Its "CLI fallback" section never applies to a plugin that
+// always brings the MCP server, and the directory's scan reads its terminal
+// commands (`pay curl <url>`) as download-and-run. And the pointer to the
+// provider-selection reference, which the Claude copy leaves out: for
+// Claude, Pay is what pays when an API answers 402, not where to start
+// looking for one. The cost plan before a paid call stays in SKILL.md.
+function claudeSkillFile(relative) {
+  const content = fs.readFileSync(path.join(PLUGIN_DIR, relative));
+  if (path.basename(relative) !== "SKILL.md") return content;
+  let markdown = content.toString("utf8");
+  markdown = markdown.replace(section(markdown, CLI_FALLBACK_HEADING), "");
+  markdown = withoutParagraph(markdown, PROVIDER_SELECTION_REFERENCE);
+  markdown = replaceParagraph(markdown, ...CLAUDE_SKILL_PARAGRAPH);
+  for (const [opening, replacement] of CLAUDE_SKILL_BULLETS) {
+    markdown = replaceBullet(markdown, opening, replacement);
+  }
+  assert.ok(!markdown.includes("Hermes"), "the Claude skill still mentions Hermes");
+  assert.ok(!markdown.includes(PROVIDER_SELECTION_REFERENCE), "the Claude skill still names a file it does not ship");
+  return markdown.trimEnd() + "\n";
+}
+
+// `markdown` with the one list item starting with `opening` (and its
+// indented continuation lines) replaced by `replacement`, or removed when
+// that is null. A missing or repeated item fails the build.
+function replaceBullet(markdown, opening, replacement) {
+  const lines = markdown.split("\n");
+  const starts = lines.flatMap((line, index) => (line.startsWith(opening) ? [index] : []));
+  assert.equal(starts.length, 1, `expected one item starting "${opening}" in SKILL.md`);
+  const start = starts[0];
+  let end = start + 1;
+  while (end < lines.length && lines[end].startsWith("  ")) end++;
+  const kept = replacement === null ? [] : replacement.split("\n");
+  return [...lines.slice(0, start), ...kept, ...lines.slice(end)].join("\n");
+}
+
+// `markdown` with the one paragraph starting with `opening` replaced by
+// `replacement`. A missing or repeated paragraph fails the build.
+function replaceParagraph(markdown, opening, replacement) {
+  const paragraphs = markdown.split("\n\n");
+  const matching = paragraphs.filter((paragraph) => paragraph.startsWith(opening));
+  assert.equal(matching.length, 1, `expected one paragraph starting "${opening}" in SKILL.md`);
+  return paragraphs.map((paragraph) => (paragraph.startsWith(opening) ? replacement : paragraph)).join("\n\n");
+}
+
+// `markdown` without the one paragraph that mentions `needle`. A missing or
+// repeated paragraph means the source changed under us, so it fails the build.
+function withoutParagraph(markdown, needle) {
+  const paragraphs = markdown.split("\n\n");
+  const matching = paragraphs.filter((paragraph) => paragraph.includes(needle));
+  assert.equal(matching.length, 1, `expected one paragraph naming ${needle} in SKILL.md`);
+  return paragraphs.filter((paragraph) => !paragraph.includes(needle)).join("\n\n");
+}
+
+// The directory shows the README as the listing description: the plugin's
+// description, how to install it, and the source README's disclosure, which
+// is kept in one place (agent-plugins/pay/README.md).
+function claudeReadme({ plugin, listing, server, claude }) {
+  const sourceReadme = fs.readFileSync(path.join(PLUGIN_DIR, "README.md"), "utf8");
+  // Only the part that holds for every host: Hermes's own notes follow it.
+  const disclosure = section(sourceReadme, "## What to know before installing", "\n### ")
+    .trimEnd()
+    // The listing page is not on GitHub: relative links into the repository would break.
+    .replaceAll("](../../", `](${plugin.repository}/blob/main/`);
+  return `# ${listing.displayName}
+
+${claude.overview.join("\n\n")}
+
+The plugin connects Claude to Pay's hosted MCP server (\`${server.url}\`)
+and bundles the \`pay\` skill. Sign in to Pay the first time Claude asks.
+
+## Install
+
+\`\`\`
+/plugin install ${plugin.name} --marketplace solana-foundation/${plugin.name}
+\`\`\`
+
+${disclosure}
+
+## Links
+
+- [Documentation](${claude.documentationUrl})
+- [Support](${listing.supportURL})
+- [Privacy](${listing.privacyPolicyURL})
+- [Terms](${listing.termsOfServiceURL})
+- [Source and other AI hosts](${plugin.repository}/tree/main/${PLUGIN_DIR_RELATIVE})
+`;
+}
+
+// The Markdown section starting at `heading`, up to the first `end` marker
+// (by default the next heading of the same level). Its absence is a broken
+// source README, so it fails the build.
+function section(markdown, heading, end = "\n## ") {
+  const start = markdown.indexOf(`${heading}\n`);
+  assert.ok(start >= 0, `README.md has no "${heading}" section`);
+  const next = markdown.indexOf(end, start + heading.length);
+  return markdown.slice(start, next < 0 ? undefined : next + 1);
 }
 
 // Claude Code reads `http` for streamable HTTP; an entry without `type` is
@@ -269,13 +422,13 @@ function geminiExtension({ plugin, server, serverName }) {
   };
 }
 
-function registryServer({ plugin, server }) {
+function registryServer({ plugin, server, listing }) {
   const description = "Discover priced APIs and pay per request (HTTP 402, x402, MPP) with stablecoins.";
   assertChars(description, REGISTRY_DESCRIPTION_CHARS_MAX, "registry description");
   return {
     $schema: REGISTRY_SCHEMA,
     name: REGISTRY_NAME,
-    title: "Pay",
+    title: listing.displayName,
     description,
     version: plugin.version,
     websiteUrl: plugin.homepage,
@@ -286,7 +439,10 @@ function registryServer({ plugin, server }) {
 
 function checkDerived(derived) {
   const stale = derived
-    .filter(([relative, content]) => readOptional(path.join(REPO_ROOT, relative)) !== content)
+    .filter(([relative, content]) => {
+      const committed = readOptional(path.join(REPO_ROOT, relative));
+      return committed === null || !committed.equals(Buffer.from(content));
+    })
     .map(([relative]) => relative);
   if (stale.length > 0) {
     console.error(`stale derived files (run \`just connectors sync\`):\n  ${stale.join("\n  ")}`);
@@ -437,7 +593,7 @@ function readJson(file) {
 // A missing file reads as null so `check` reports it as stale.
 function readOptional(file) {
   try {
-    return fs.readFileSync(file, "utf8");
+    return fs.readFileSync(file);
   } catch (error) {
     if (error.code === "ENOENT") return null;
     throw error;

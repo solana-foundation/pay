@@ -42,13 +42,38 @@ portal would refuse fails the build instead:
 
 | Output | Kept in | Consumed by |
 | --- | --- | --- |
-| `.claude-plugin/marketplace.json`, `agent-plugins/pay/.claude-plugin/plugin.json`, `agent-plugins/pay/.mcp.json` | git (checked for drift by `just lint` and CI) | Claude Code (`/plugin install pay --marketplace solana-foundation/pay`), Anthropic's plugin directory |
+| `.claude-plugin/marketplace.json` and the Claude plugin folder `agent-plugins/claude/` (`.claude-plugin/plugin.json`, `.claude-plugin/icon.png`, `.mcp.json`, `README.md`, the skill without its CLI fallback or provider-selection reference) | git (checked for drift by `just lint` and CI) | Claude Code (`/plugin install pay --marketplace solana-foundation/pay`), Anthropic's plugin directory (plugin path `agent-plugins/claude`) |
 | `agent-plugins/pay/mcp_config.json` | git, and in the agent-plugin ZIP | Antigravity without its Agent Plugins flag |
 | `pay-agent-plugin-<v>.zip` | release asset | Antigravity, Hermes |
 | `pay-chatgpt-<v>.zip` | release asset | ChatGPT upload |
 | `pay-gemini-extension-<v>.zip` | release asset | Gemini CLI |
 | `server.json` | release asset, published | MCP Registry as `io.github.solana-foundation/pay` |
 | `SUBMISSIONS.md` | release asset | Claude directory, Google Connected Apps and Muse portals, filled by hand |
+
+**Claude gets its own folder, with no warnings.** Claude's plugin directory
+reads every manifest in the folder it is pointed at, and lints the listing
+fields Claude Code itself ignores (`icon`, `documentationUrl`, `supportUrl`,
+`privacyPolicyUrl`, `termsOfServiceUrl`) as unknown keys.
+`agent-plugins/claude/` therefore holds only Claude's files, all generated:
+a manifest with only the fields Claude Code reads; the icon at
+`.claude-plugin/icon.png`, where the directory finds it without a field (a
+square PNG of 512 to 2048 px, taken once at the first save); `.mcp.json`; a
+README whose disclosure is the host-neutral part of
+`agent-plugins/pay/README.md` and whose Links section gives the
+documentation, support, privacy and terms URLs; and the skill, byte for byte
+except two cuts. Its "CLI fallback" section goes: the plugin always brings
+the MCP server, so the fallback never applies, and the directory's scan reads
+its terminal commands as download-and-run. And the provider-selection
+reference goes, with the paragraph pointing at it: for Claude, Pay is what
+pays when an API answers 402, not where to start looking for a provider. The
+cost plan before a paid call stays in `SKILL.md`. The drift check compares
+bytes, and the build fails if either cut no longer matches the source.
+
+**Claude has its own copy.** `extensions["com.anthropic"]` in
+`plugin.json` holds Claude's description and README overview. They present
+Pay as something Claude can now do, pay when an API answers HTTP 402, with
+the catalog as a closing line. The shared description, which leads with the
+catalog, still serves the other hosts. The build fails without the block.
 
 ZIPs are reproducible: fixed entry order and timestamps, `SHA256SUMS` beside
 them.
@@ -190,7 +215,7 @@ Researched 2026-12-16 from each vendor's documentation; links are the sources.
   spends, publishes or writes.
 - `just connectors dist /tmp/a && just connectors dist /tmp/b` gives identical
   `SHA256SUMS`.
-- `claude plugin validate --strict --profile directory agent-plugins/pay` and
+- `claude plugin validate --strict --profile directory agent-plugins/claude` and
   `claude plugin validate --strict .` pass.
 - Hermes's own loader (`hermes_cli/agent_plugins.py`, `load_agent_plugin`)
   loads `agent-plugins/pay` with the `pay` server, the `pay` skill and no
@@ -207,16 +232,21 @@ Before any directory submission is worth making:
   money or crypto, or wraps third-party APIs, without an exception. The
   Solana Foundation is asking each for a written exception (from 2026-12-16);
   record any conditions attached to a grant here.
-- **Listing URLs:** the listing uses the Solana Foundation's
-  `https://solana.com/privacy` and `https://solana.com/tos`. solana.com answers
-  scripts with Vercel's bot checkpoint (429), so the release job fails only on
-  a missing or broken page (404, 410, 5xx, no answer) and warns otherwise.
+- **Listing URLs:** the listing names `https://pay.sh/privacy` and
+  `https://pay.sh/terms`. pay.sh redirects both, temporarily, to the Solana
+  Foundation's privacy policy and terms (`pay-web-ui`, `apps/web/next.config.ts`).
+  By their own text those documents cover www.solana.com, not a payments
+  service, so pay.sh-specific text from the Foundation's legal team should
+  replace the redirects before a directory review relies on them. Until then
+  the redirects end at solana.com, which answers scripts with Vercel's bot
+  checkpoint (429), so the release job fails only on a missing or broken page
+  (404, 410, 5xx, no answer) and warns otherwise.
   The portals' data-category answers must list what the hosted service
   actually handles, not only on-chain data: sign-in by Privy, which holds the
   email; in pay-connect, the Privy user id, the account-to-wallet binding
   (provider, Privy wallet id, address, spending policy), hashed OAuth tokens
   ([ADR 0003](0003-connect-durable-state-and-revocation.md)), and each
-  wallet's approved payments for 90 days, with the app that asked
+  wallet's approved payments for 29 days, with the app that asked
   ([ADR 0004](0004-connect-owner-signed-payments.md)); and the public wallet
   addresses and transactions on Solana.
 - **OAuth details for ChatGPT:** the authorization server metadata does not

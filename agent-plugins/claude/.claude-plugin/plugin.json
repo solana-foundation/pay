@@ -1,8 +1,8 @@
 {
   "name": "pay",
-  "displayName": "Pay",
-  "version": "0.2.0",
-  "description": "Discover priced APIs and pay per request (HTTP 402, x402, MPP) through the hosted Pay MCP server, with the pay workflow skill bundled.",
+  "displayName": "pay.sh",
+  "version": "0.2.1",
+  "description": "Lets Claude pay for APIs that answer HTTP 402 (x402 or MPP). You approve each payment with your passkey. No API keys, no provider accounts. Pay.sh is a public good and charges no fee.",
   "author": {
     "name": "Solana Foundation",
     "url": "https://pay.sh"
@@ -21,9 +21,8 @@
     "solana",
     "mcp"
   ],
-  "icon": "./assets/logo.png",
-  "documentationUrl": "https://pay.sh",
+  "documentationUrl": "https://pay.sh/docs/using-pay/ai-agents",
   "supportUrl": "https://github.com/solana-foundation/pay/issues",
-  "privacyPolicyUrl": "https://solana.com/privacy",
-  "termsOfServiceUrl": "https://solana.com/tos"
+  "privacyPolicyUrl": "https://pay.sh/privacy",
+  "termsOfServiceUrl": "https://pay.sh/terms"
 }

@@ -52,6 +52,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             state.grants().mark_durable_since(now_secs).await?;
             info!("state store connected");
             let kv = state.grants().kv().clone();
+            // In the background, at every start: records written under a
+            // longer retention are brought under the current one.
+            let history_kv = kv.clone();
+            tokio::spawn(async move {
+                match pay_connect::approval::history::apply_retention(&history_kv).await {
+                    Ok(pass) => info!(
+                        records = pass.records,
+                        deleted = pass.deleted,
+                        "payment history retention applied"
+                    ),
+                    Err(error) => tracing::error!(
+                        %error,
+                        "applying payment history retention stopped early; the next start retries"
+                    ),
+                }
+            });
             if kv.is_rotating() {
                 // In the background: the pass reads every record, and the
                 // service is correct meanwhile because it opens records
