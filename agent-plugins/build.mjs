@@ -299,8 +299,7 @@ function checkDerived(derived) {
 function buildDist(source, outDir) {
   const { version } = source.plugin;
   const files = packageFiles();
-  fs.rmSync(outDir, { recursive: true, force: true });
-  fs.mkdirSync(outDir, { recursive: true });
+  prepareOutDir(outDir);
 
   const agentPlugin = files.map((relative) => [relative, fs.readFileSync(path.join(PLUGIN_DIR, relative))]);
   // ChatGPT gets its own mcp.json and none of the other hosts' files.
@@ -322,6 +321,22 @@ function buildDist(source, outDir) {
   const sums = artifacts.map((file) => `${sha256(file)}  ${path.basename(file)}`).join("\n");
   writeFile(path.join(outDir, "SHA256SUMS"), `${sums}\n`);
   console.log(`built ${artifacts.length} artifacts for pay ${version} in ${outDir}`);
+}
+
+// Creates `outDir`, which must be missing or empty: dist never deletes
+// anything, so a mistyped path (the repository, a home directory) loses
+// nothing. Inside the plugin it would package its own output, so that is
+// refused too.
+function prepareOutDir(outDir) {
+  const insidePlugin = path.relative(PLUGIN_DIR, outDir);
+  if (insidePlugin === "" || !insidePlugin.startsWith("..")) {
+    usage(`dist cannot write inside the plugin's source (${PLUGIN_DIR})`);
+  }
+  if (fs.existsSync(outDir)) {
+    if (!fs.statSync(outDir).isDirectory()) usage(`dist output ${outDir} is not a directory`);
+    if (fs.readdirSync(outDir).length > 0) usage(`dist output ${outDir} must be empty or not exist yet`);
+  }
+  fs.mkdirSync(outDir, { recursive: true });
 }
 
 // Lists the package's files, sorted, bounded in count and size.
