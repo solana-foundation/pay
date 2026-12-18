@@ -4316,8 +4316,7 @@ mod tests {
             let (app, state, fake, mock) = privy_app().await;
             // The first read sees the email; the confirming read, after the
             // wallet history is seeded, finds it removed.
-            mock.contact_reads
-                .store(1, std::sync::atomic::Ordering::SeqCst);
+            *mock.contact_reads.lock().unwrap() = Some(1);
             let client_id = register_grok(&app).await;
             let request_id = start_authorization(&app, &client_id, None).await;
             let token = fake.token_for(USER);
