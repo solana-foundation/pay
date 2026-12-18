@@ -199,6 +199,8 @@ and does not submit the request or payment.
         annotations(
             title = "Get a payment's result",
             read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
             open_world_hint = false
         ),
         description = r#"Get the response of a paid request that is waiting for the user's approval.
@@ -234,6 +236,8 @@ request's response, or why the payment did not happen."#
         annotations(
             title = "Search Pay APIs",
             read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
             open_world_hint = false
         ),
         description = r#"Search paid API services for a user task and return ranked candidates with endpoint context.
@@ -262,6 +266,8 @@ clearly matches the task; otherwise inspect one likely provider with
         annotations(
             title = "List Pay APIs",
             read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
             open_world_hint = false
         ),
         description = r#"List all available Pay APIs/skills.
@@ -290,6 +296,8 @@ APIs/skills.
         annotations(
             title = "Get a Pay API",
             read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
             open_world_hint = false
         ),
         description = r#"Get full details for a specific API service by its fqn.
@@ -312,6 +320,8 @@ not enough to make a precise paid-call plan.
         annotations(
             title = "Get the Pay balance",
             read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
             open_world_hint = false
         ),
         description = r#"Get wallet and credit balances for the active pay account.
@@ -336,6 +346,8 @@ fees and setup costs. Use this to check available funds before making paid API c
         annotations(
             title = "Show a top-up QR code",
             read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
             open_world_hint = false
         ),
         description = r#"Generate a top-up QR code PNG for the user's Pay account.
@@ -606,18 +618,33 @@ mod tests {
                 .as_ref()
                 .unwrap_or_else(|| panic!("{name} has annotations"));
             assert_eq!(hints.title.as_deref(), Some(title), "{name}: one title");
+            // ChatGPT's review wants all three as explicit booleans, even
+            // where the MCP spec's defaults would say the same.
             let read_only = hints
                 .read_only_hint
                 .unwrap_or_else(|| panic!("{name} says if it is read-only"));
+            let destructive = hints
+                .destructive_hint
+                .unwrap_or_else(|| panic!("{name} says if it is destructive"));
             assert!(
                 hints.open_world_hint.is_some(),
                 "{name} says if its world is open"
             );
+            assert!(
+                hints.idempotent_hint.is_some(),
+                "{name} says if it is idempotent"
+            );
+            // What the portals read: the hints as direct keys on the wire.
+            let wire = serde_json::to_value(hints).expect("hints serialize");
+            for key in ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] {
+                assert!(wire[key].is_boolean(), "{name}: {key} is a boolean");
+            }
             if CHANGES_THINGS.contains(&name) {
                 assert!(!read_only, "{name} is not read-only");
-                assert_eq!(hints.destructive_hint, Some(true), "{name} is destructive");
+                assert!(destructive, "{name} is destructive");
             } else {
                 assert!(read_only, "{name} is read-only");
+                assert!(!destructive, "{name} is not destructive");
             }
         }
         // Spending money reaches beyond Pay: it calls the API being paid.
