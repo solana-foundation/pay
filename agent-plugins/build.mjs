@@ -36,8 +36,9 @@ const CLAUDE_DIR_RELATIVE = "agent-plugins/claude";
 // field: a square PNG, 512 to 2048 px. The portal takes it once, at the
 // first save or submission.
 const CLAUDE_ICON = ".claude-plugin/icon.png";
-// The skill section the Claude plugin's copy leaves out (see claudeSkillFile).
+// What the Claude plugin's copy of the skill leaves out (see claudeSkillFile).
 const CLI_FALLBACK_HEADING = "## CLI fallback";
+const PROVIDER_SELECTION_REFERENCE = "references/provider-selection.md";
 
 // Files that make up the portable package. README.md stays out of the ZIP:
 // OpenAI's validator lists the files it accepts and a README is not one.
@@ -204,6 +205,7 @@ function derivedFiles(source) {
   const claude = (relative) => `${CLAUDE_DIR_RELATIVE}/${relative}`;
   const skills = packageFiles()
     .filter((relative) => relative.startsWith("skills/"))
+    .filter((relative) => !relative.endsWith(`/${PROVIDER_SELECTION_REFERENCE}`))
     .map((relative) => [claude(relative), claudeSkillFile(relative)]);
   return [
     [".claude-plugin/marketplace.json", json(claudeMarketplace(source))],
@@ -249,16 +251,30 @@ function claudePlugin({ plugin, listing, claude }) {
   };
 }
 
-// The skill as the Claude plugin ships it: byte for byte, except that the
-// main SKILL.md drops its "CLI fallback" section. The plugin always brings
-// the MCP server, so the fallback never applies there, and the directory's
-// scan reads its terminal commands (`pay curl <url>`) as download-and-run.
+// The skill as the Claude plugin ships it: byte for byte, except two things
+// SKILL.md drops. Its "CLI fallback" section never applies to a plugin that
+// always brings the MCP server, and the directory's scan reads its terminal
+// commands (`pay curl <url>`) as download-and-run. And the pointer to the
+// provider-selection reference, which the Claude copy leaves out: for
+// Claude, Pay is what pays when an API answers 402, not where to start
+// looking for one. The cost plan before a paid call stays in SKILL.md.
 function claudeSkillFile(relative) {
   const content = fs.readFileSync(path.join(PLUGIN_DIR, relative));
   if (path.basename(relative) !== "SKILL.md") return content;
-  const markdown = content.toString("utf8");
-  const fallback = section(markdown, CLI_FALLBACK_HEADING);
-  return markdown.replace(fallback, "").trimEnd() + "\n";
+  let markdown = content.toString("utf8");
+  markdown = markdown.replace(section(markdown, CLI_FALLBACK_HEADING), "");
+  markdown = withoutParagraph(markdown, PROVIDER_SELECTION_REFERENCE);
+  assert.ok(!markdown.includes(PROVIDER_SELECTION_REFERENCE), "the Claude skill still names a file it does not ship");
+  return markdown.trimEnd() + "\n";
+}
+
+// `markdown` without the one paragraph that mentions `needle`. A missing or
+// repeated paragraph means the source changed under us, so it fails the build.
+function withoutParagraph(markdown, needle) {
+  const paragraphs = markdown.split("\n\n");
+  const matching = paragraphs.filter((paragraph) => paragraph.includes(needle));
+  assert.equal(matching.length, 1, `expected one paragraph naming ${needle} in SKILL.md`);
+  return paragraphs.filter((paragraph) => !paragraph.includes(needle)).join("\n\n");
 }
 
 // The directory shows the README as the listing description: the plugin's

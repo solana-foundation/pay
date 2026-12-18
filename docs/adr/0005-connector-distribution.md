@@ -42,7 +42,7 @@ portal would refuse fails the build instead:
 
 | Output | Kept in | Consumed by |
 | --- | --- | --- |
-| `.claude-plugin/marketplace.json` and the Claude plugin folder `agent-plugins/claude/` (`.claude-plugin/plugin.json`, `.claude-plugin/icon.png`, `.mcp.json`, `README.md`, the skill without its CLI fallback) | git (checked for drift by `just lint` and CI) | Claude Code (`/plugin install pay --marketplace solana-foundation/pay`), Anthropic's plugin directory (plugin path `agent-plugins/claude`) |
+| `.claude-plugin/marketplace.json` and the Claude plugin folder `agent-plugins/claude/` (`.claude-plugin/plugin.json`, `.claude-plugin/icon.png`, `.mcp.json`, `README.md`, the skill without its CLI fallback or provider-selection reference) | git (checked for drift by `just lint` and CI) | Claude Code (`/plugin install pay --marketplace solana-foundation/pay`), Anthropic's plugin directory (plugin path `agent-plugins/claude`) |
 | `agent-plugins/pay/mcp_config.json` | git, and in the agent-plugin ZIP | Antigravity without its Agent Plugins flag |
 | `pay-agent-plugin-<v>.zip` | release asset | Antigravity, Hermes |
 | `pay-chatgpt-<v>.zip` | release asset | ChatGPT upload |
@@ -61,9 +61,13 @@ square PNG of 512 to 2048 px, taken once at the first save); `.mcp.json`; a
 README whose disclosure is the host-neutral part of
 `agent-plugins/pay/README.md` and whose Links section gives the
 documentation, support, privacy and terms URLs; and the skill, byte for byte
-except its "CLI fallback" section. The plugin always brings the MCP server,
-so the fallback never applies, and the directory's scan reads its terminal
-commands as download-and-run. The drift check compares bytes.
+except two cuts. Its "CLI fallback" section goes: the plugin always brings
+the MCP server, so the fallback never applies, and the directory's scan reads
+its terminal commands as download-and-run. And the provider-selection
+reference goes, with the paragraph pointing at it: for Claude, Pay is what
+pays when an API answers 402, not where to start looking for a provider. The
+cost plan before a paid call stays in `SKILL.md`. The drift check compares
+bytes, and the build fails if either cut no longer matches the source.
 
 **Claude has its own copy.** `extensions["com.anthropic"]` in
 `plugin.json` holds Claude's description and README overview. They present

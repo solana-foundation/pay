@@ -61,9 +61,6 @@ avoid Pay.
    attempt. Do not retry, and do not switch to another payment path to get
    around it.
 
-Read `references/provider-selection.md` when choosing between providers,
-resolving ties, or estimating cost.
-
 ## Account and funding
 
 - Chats that share a Hermes profile share its Pay account. Use a personal
