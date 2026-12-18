@@ -63,7 +63,8 @@ pub enum ToolScope {
     /// The directory does not accept a general-purpose tool (fetch any
     /// address, run any code) in a scoped product, so tools stay within
     /// Pay's own product: `curl` only calls APIs in Pay's catalog. Claude's
-    /// directory asked for this when it reviewed the pay.sh plugin.
+    /// directory asked for this when it reviewed the pay.sh plugin, and
+    /// ChatGPT's review asks for each operation to be exposed upfront.
     ProductOnly,
 }
 
@@ -194,7 +195,7 @@ pub static HOSTS: &[HostProfile] = &[
     HostProfile {
         id: "chatgpt",
         display_name: "ChatGPT",
-        tool_scope: ToolScope::General,
+        tool_scope: ToolScope::ProductOnly,
         client_names: &["ChatGPT", "OpenAI", "Codex"],
         redirects: &[
             Redirect::Exact("https://chatgpt.com/connector_platform_oauth_redirect"),
@@ -549,14 +550,19 @@ mod tests {
         );
     }
 
+    /// Hosts whose directory reviews the connector and refuses a
+    /// general-purpose tool.
+    const DIRECTORY_REVIEWED: &[&str] = &["claude", "claude-code", "chatgpt"];
+
     #[test]
-    fn only_claude_hosts_keep_tools_within_pay() {
+    fn only_directory_reviewed_hosts_keep_tools_within_pay() {
         // Claude on the web and desktop, and Claude Code (and Claude Desktop
-        // through mcp-remote): Claude's directory reviews them all.
-        for id in ["claude", "claude-code"] {
+        // through mcp-remote): Claude's directory reviews them all. ChatGPT
+        // (and Codex through it): OpenAI's plugin review.
+        for id in DIRECTORY_REVIEWED {
             assert_eq!(by_id(id).tool_scope, ToolScope::ProductOnly, "{id}");
         }
-        for host in HOSTS.iter().filter(|h| !h.id.starts_with("claude")) {
+        for host in HOSTS.iter().filter(|h| !DIRECTORY_REVIEWED.contains(&h.id)) {
             assert_eq!(host.tool_scope, ToolScope::General, "{}", host.id);
         }
         assert_eq!(GENERIC.tool_scope, ToolScope::General);
