@@ -84,6 +84,14 @@ impl PayMcp {
     }
 
     #[tool(
+        title = "Call an API through Pay",
+        annotations(
+            title = "Call an API through Pay",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        ),
         description = r#"Make an HTTP request through Pay with 402 Payment Required handling.
 
 Use this as the primary HTTP tool for Pay gateway URLs and for any URL that
@@ -128,6 +136,12 @@ and does not submit the request or payment.
     }
 
     #[tool(
+        title = "Get a payment's result",
+        annotations(
+            title = "Get a payment's result",
+            read_only_hint = true,
+            open_world_hint = false
+        ),
         description = r#"Get the response of a paid request that is waiting for the user's approval.
 
 When `curl` answers with an approval link instead of a response, show the user
@@ -157,6 +171,12 @@ request's response, or why the payment did not happen."#
     }
 
     #[tool(
+        title = "Search Pay APIs",
+        annotations(
+            title = "Search Pay APIs",
+            read_only_hint = true,
+            open_world_hint = false
+        ),
         description = r#"Search paid API services for a user task and return ranked candidates with endpoint context.
 
 Use this for actionable Pay-owned tasks after the user asks to do something,
@@ -178,7 +198,14 @@ clearly matches the task; otherwise inspect one likely provider with
         tools::search_catalog::run(params, self.catalog_outbound).await
     }
 
-    #[tool(description = r#"List all available Pay APIs/skills.
+    #[tool(
+        title = "List Pay APIs",
+        annotations(
+            title = "List Pay APIs",
+            read_only_hint = true,
+            open_world_hint = false
+        ),
+        description = r#"List all available Pay APIs/skills.
 
 Use this first for Pay capability and feasibility questions: "can I use Pay to
 X?", "can I order X with Pay?", "does Pay support X?", "what can Pay do?", or
@@ -190,7 +217,8 @@ service list with use cases. For actionable execution after capability is
 established, call `search_catalog` with the user's task. When the user asks what
 Pay can do, present the catalog grouped by category so they can scan available
 APIs/skills.
-"#)]
+"#
+    )]
     async fn list_catalog(
         &self,
         Parameters(params): Parameters<tools::list_catalog::Params>,
@@ -199,6 +227,12 @@ APIs/skills.
     }
 
     #[tool(
+        title = "Get a Pay API",
+        annotations(
+            title = "Get a Pay API",
+            read_only_hint = true,
+            open_world_hint = false
+        ),
         description = r#"Get full details for a specific API service by its fqn.
 
 Returns endpoints (each with a complete `url` for the `curl` tool),
@@ -215,6 +249,12 @@ not enough to make a precise paid-call plan.
     }
 
     #[tool(
+        title = "Get the Pay balance",
+        annotations(
+            title = "Get the Pay balance",
+            read_only_hint = true,
+            open_world_hint = false
+        ),
         description = r#"Get wallet and credit balances for the active pay account.
 
 Returns wallet-owned stablecoins and program-backed USD credits for the
@@ -233,6 +273,12 @@ fees and setup costs. Use this to check available funds before making paid API c
     }
 
     #[tool(
+        title = "Show a top-up QR code",
+        annotations(
+            title = "Show a top-up QR code",
+            read_only_hint = true,
+            open_world_hint = false
+        ),
         description = r#"Generate a top-up QR code PNG for the user's Pay account.
 
 Use this when the user asks to top up, fund, add money, deposit stablecoins, or
@@ -252,7 +298,16 @@ a purchase; it only renders the QR PNG and returns the funding address.
         tools::topup::run(params, &scope).await
     }
 
-    #[tool(description = r#"Earn stablecoins by selling this agent's inference.
+    #[tool(
+        title = "Sell this agent's inference",
+        annotations(
+            title = "Sell this agent's inference",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        ),
+        description = r#"Earn stablecoins by selling this agent's inference.
 
 Creates a paid, OpenAI-compatible endpoint on pay-connect
 (`/endpoints/<id>/v1/chat/completions`) and starts a worker on this machine
@@ -280,7 +335,8 @@ per request earns a small budget in a few dozen requests.
 
 Actions: `create` (default), `status`, `reprice`, `stop`. Local `pay mcp`
 only: a hosted session has no machine to serve from.
-"#)]
+"#
+    )]
     async fn sell_inference(
         &self,
         Parameters(params): Parameters<tools::sell_inference::Params>,
@@ -290,7 +346,16 @@ only: a hosted session has no machine to serve from.
         tools::sell_inference::run(params, Some(ctx.peer), &scope).await
     }
 
-    #[tool(description = r#"Create or validate a pay-skills provider listing.
+    #[tool(
+        title = "Validate a provider listing",
+        annotations(
+            title = "Validate a provider listing",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
+        description = r#"Create or validate a pay-skills provider listing.
 
 Use this when a developer wants to publish a payment-gated API in
 https://github.com/solana-foundation/pay-skills. Pass the complete provider
@@ -306,7 +371,8 @@ entries must not depend on a remote OpenAPI URL.
 
 For detailed authoring guidance, use the Pay skill reference
 `references/monetize-api.md`.
-"#)]
+"#
+    )]
     async fn create_skill(
         &self,
         Parameters(params): Parameters<tools::create_skill::Params>,
@@ -427,6 +493,61 @@ mod tests {
                 .iter()
                 .any(|tool| tool.name == "get_payment_result")
         );
+    }
+
+    /// The marketplace portals review each tool's title and hints, and a
+    /// host may skip its confirmation for a tool that claims to be read-only.
+    #[test]
+    fn every_tool_declares_a_title_and_honest_hints() {
+        // Tools that spend money, publish something, or write a file.
+        const CHANGES_THINGS: &[&str] = &["curl", "sell_inference", "create_skill"];
+        let local = PayMcp::new().tool_router.list_all();
+        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default())
+            .tool_router
+            .list_all();
+        // Local `pay mcp` and mcp.pay.sh list different tools; both are checked.
+        assert!(local.iter().any(|tool| tool.name == "sell_inference"));
+        assert!(hosted.iter().any(|tool| tool.name == "get_payment_result"));
+        assert!(
+            !hosted
+                .iter()
+                .any(|tool| tool.name == "sell_inference" || tool.name == "create_skill"),
+            "mcp.pay.sh has no machine to serve inference from and no files to write"
+        );
+        for tool in local.into_iter().chain(hosted) {
+            let name = tool.name.as_ref();
+            let title = tool.title.as_deref().unwrap_or_default();
+            assert!(!title.is_empty(), "{name} has a title");
+            let hints = tool
+                .annotations
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name} has annotations"));
+            assert_eq!(hints.title.as_deref(), Some(title), "{name}: one title");
+            let read_only = hints
+                .read_only_hint
+                .unwrap_or_else(|| panic!("{name} says if it is read-only"));
+            assert!(
+                hints.open_world_hint.is_some(),
+                "{name} says if its world is open"
+            );
+            if CHANGES_THINGS.contains(&name) {
+                assert!(!read_only, "{name} is not read-only");
+                assert_eq!(hints.destructive_hint, Some(true), "{name} is destructive");
+            } else {
+                assert!(read_only, "{name} is read-only");
+            }
+        }
+        // Spending money reaches beyond Pay: it calls the API being paid.
+        let curl = PayMcp::new()
+            .tool_router
+            .list_all()
+            .into_iter()
+            .find(|tool| tool.name == "curl");
+        let curl_hints = curl
+            .and_then(|tool| tool.annotations)
+            .expect("curl is listed");
+        assert_eq!(curl_hints.open_world_hint, Some(true));
+        assert_eq!(curl_hints.idempotent_hint, Some(false));
     }
 
     #[test]

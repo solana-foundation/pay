@@ -34,6 +34,26 @@ jobs:
           path: typescript/packages/solana-pay/core/coverage/coverage-summary.json
           if-no-files-found: ignore
 
+  # ── Payment debugger (web-ui) ──
+  # Its API funds the sandbox recipient and serves the MPP and x402 demos;
+  # the vitest suite covers both and was not run anywhere before.
+  debugger-test:
+    name: Debugger tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./web-ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+
   # ── Rust lint ──
   rust-check:
     name: Rust lint

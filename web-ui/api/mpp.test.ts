@@ -44,6 +44,13 @@ beforeAll(async () => {
         case "surfnet_setTokenAccount":
           result = null;
           break;
+        // An empty sandbox: funding creates both accounts (see funding.ts).
+        case "getBalance":
+          result = { context: { slot: 314 }, value: 0 };
+          break;
+        case "getTokenAccountsByOwner":
+          result = { context: { slot: 314 }, value: [] };
+          break;
         case "getLatestBlockhash":
           result = {
             context: { slot: 314 },

@@ -6,6 +6,7 @@ import { createPayKit, Signer, usd } from "@solana/pay-kit";
 import { paymentMiddleware } from "x402-express";
 import { FlowCorrelation, type LogEntry } from "./correlation.js";
 import type { SSEMessage } from "./types.js";
+import { createFundingGuard, jsonRpc } from "./funding.js";
 
 const RPC_URL = process.env.RPC_URL || "https://402.surfnet.dev:8899";
 const NETWORK = process.env.NETWORK || "localnet";
@@ -97,8 +98,22 @@ async function createApp() {
 
   const recipient = process.env.RECIPIENT || feePayerSigner.pubkey;
 
-  // Bootstrap fee payer on surfnet via cheatcodes (best-effort)
-  await bootstrap(feePayerSigner.pubkey).catch(() => {});
+  // On a surfnet sandbox, keep the fee payer in SOL and the recipient's USDC
+  // token account in place; every payment route waits for it (see funding.ts).
+  // Started now so the first payment rarely waits, but never awaited here: a
+  // slow sandbox must not hold up a cold start.
+  const ensureFunded =
+    NETWORK === "localnet"
+      ? createFundingGuard({
+          rpc: jsonRpc(RPC_URL),
+          target: {
+            feePayer: feePayerSigner.pubkey,
+            recipient,
+            usdcMint: USDC_MINT,
+          },
+        })
+      : async () => {};
+  void ensureFunded();
 
   // ── MPP setup (pay-kit) ──
   // Challenges embed a `confirmed` blockhash and the co-signed transaction is
@@ -123,6 +138,10 @@ async function createApp() {
   // ── Express app ──
   const app = express();
   app.use(express.json());
+  // Before any payment middleware: a payment to an unfunded recipient fails.
+  app.use(["/mpp", "/x402"], (_req, _res, next) => {
+    ensureFunded().then(() => next(), next);
+  });
   app.use(
     cors({
       exposedHeaders: [
@@ -483,34 +502,6 @@ async function createApp() {
 
   cachedApp = app;
   return app;
-}
-
-// ── Surfnet bootstrap ──
-
-async function bootstrap(address: string) {
-  const rpc = (method: string, params: any[]) =>
-    fetch(RPC_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-      signal: AbortSignal.timeout(5000),
-    }).then((r) => r.json() as Promise<any>);
-
-  await rpc("surfnet_setAccount", [
-    address,
-    {
-      lamports: 100_000_000_000,
-      data: "",
-      executable: false,
-      owner: "11111111111111111111111111111111",
-    },
-  ]);
-
-  await rpc("surfnet_setTokenAccount", [
-    address,
-    USDC_MINT,
-    { amount: 1_000_000_000 },
-  ]);
 }
 
 // ── Helpers ──

@@ -177,10 +177,17 @@ Researched 2026-12-16 from each vendor's documentation; links are the sources.
 - `agent-plugins/build.mjs`: derivation, limits, artifacts.
 - `.github/workflows/connectors.yml`: build, validate, release, registry.
 - `Justfile`: `just connectors sync|check|dist <dir>`; `just lint` runs `check`.
+- `rust/crates/mcp/src/server.rs`: each tool's `title` and annotations, which
+  the portals review. They ship with the server, not the packages: `curl`,
+  `sell_inference` and `create_skill` are destructive (they spend, publish or
+  write a file); every other tool, `topup` included, is read-only.
 
 ## Verification
 
 - `just connectors check` fails when a committed derived file is stale.
+- `every_tool_declares_a_title_and_honest_hints` (pay-mcp) fails when a tool,
+  local or hosted, lacks a title or hints, or claims to be read-only while it
+  spends, publishes or writes.
 - `just connectors dist /tmp/a && just connectors dist /tmp/b` gives identical
   `SHA256SUMS`.
 - `claude plugin validate --strict --profile directory agent-plugins/pay` and
@@ -212,9 +219,6 @@ Before any directory submission is worth making:
   wallet's approved payments for 90 days, with the app that asked
   ([ADR 0004](0004-connect-owner-signed-payments.md)); and the public wallet
   addresses and transactions on Solana.
-- **Tool annotations:** no tool in `rust/crates/mcp/src/server.rs` declares a
-  `title`, `readOnlyHint` or `destructiveHint`. ChatGPT, Claude and Google
-  review them.
 - **OAuth details for ChatGPT:** the authorization server metadata does not
   advertise `authorization_response_iss_parameter_supported`; RFC 9207 `iss`
   and the `/.well-known/openai-apps-challenge` token are unverified.
