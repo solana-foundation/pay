@@ -147,6 +147,17 @@ pub struct Wallet {
     pub owner_is_sole_signer: bool,
 }
 
+/// A Privy user as pay-connect sees them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    pub wallet: Option<Wallet>,
+    /// Whether the user has linked an email address or a phone number.
+    /// Privy lets a user sign up with only a passkey; such an account
+    /// cannot be reached about its wallet or its payments, so it cannot
+    /// connect anything until it adds one.
+    pub has_contact: bool,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PrivyError {
     #[error("Privy is unreachable: {0}")]
@@ -529,9 +540,10 @@ impl Privy {
         serde_json::from_str(&text).map_err(|e| PrivyError::Protocol(format!("{what}: {e}")))
     }
 
-    /// The user's embedded Solana wallet, if they have one, with whether
-    /// its owner is the only one who can sign for it.
-    pub async fn solana_wallet(&self, user_id: &str) -> Result<Option<Wallet>, PrivyError> {
+    /// What pay-connect needs to know about a user, from one read: their
+    /// embedded Solana wallet (with whether its owner is the only one who
+    /// can sign for it) and whether they have a way to be reached.
+    pub async fn account(&self, user_id: &str) -> Result<Account, PrivyError> {
         let path = format!("/users/{}", urlencode(user_id));
         let user: UserResponse = Self::read(self.get(&path).send().await?, "user").await?;
         if user.id.as_deref().is_some_and(|id| id != user_id) {
@@ -539,8 +551,12 @@ impl Privy {
                 "user: the response is for another user".to_string(),
             ));
         }
+        let has_contact = has_contact(&user.linked_accounts);
         let Some(linked) = embedded_solana_wallet(&user.linked_accounts) else {
-            return Ok(None);
+            return Ok(Account {
+                wallet: None,
+                has_contact,
+            });
         };
         let id = linked.id.clone().expect("filtered on id");
         let wallet: WalletResponse = Self::read(
@@ -564,7 +580,10 @@ impl Privy {
                 "wallet: the response does not match the user's linked wallet".to_string(),
             ));
         }
-        Ok(Some(self.wallet_from(wallet)))
+        Ok(Account {
+            wallet: Some(self.wallet_from(wallet)),
+            has_contact,
+        })
     }
 
     fn wallet_from(&self, wallet: WalletResponse) -> Wallet {
@@ -961,6 +980,10 @@ struct LinkedAccount {
     id: Option<String>,
     #[serde(default)]
     address: Option<String>,
+    /// A phone account's number: `number` in Privy's server API, with the
+    /// client SDK's spellings accepted too. Email accounts use `address`.
+    #[serde(default, alias = "phoneNumber", alias = "phone_number")]
+    number: Option<String>,
     #[serde(default)]
     chain_type: Option<String>,
     #[serde(default)]
@@ -975,6 +998,21 @@ struct LinkedAccount {
 #[cfg(test)]
 fn embedded_solana_wallet_id(accounts: &[LinkedAccount]) -> Option<String> {
     embedded_solana_wallet(accounts).and_then(|a| a.id.clone())
+}
+
+/// Privy's linked-account types that reach a person. A passkey, a wallet
+/// or an unverified identifier does not.
+const CONTACT_ACCOUNT_TYPES: &[&str] = &["email", "phone"];
+
+fn has_contact(accounts: &[LinkedAccount]) -> bool {
+    accounts.iter().any(|account| {
+        CONTACT_ACCOUNT_TYPES.contains(&account.kind.as_str())
+            && account
+                .address
+                .as_deref()
+                .or(account.number.as_deref())
+                .is_some_and(|value| !value.trim().is_empty())
+    })
 }
 
 fn embedded_solana_wallet(accounts: &[LinkedAccount]) -> Option<&LinkedAccount> {
@@ -1105,6 +1143,8 @@ pub(crate) mod tests {
         /// already has the wallet their browser created at sign-up, owned
         /// by them alone.
         pub browser_creates_wallets: std::sync::atomic::AtomicBool,
+        /// Users who signed up with only a passkey: no email or phone.
+        pub passkey_only: Mutex<std::collections::BTreeSet<String>>,
     }
 
     /// Mock Privy users and wallets API on an ephemeral port.
@@ -1121,13 +1161,18 @@ pub(crate) mod tests {
                 let wallet_id = format!("w_{}", wallets.len() + 1);
                 wallets.insert(id.clone(), (wallet_id, vec![]));
             }
+            let contact = if s.passkey_only.lock().unwrap().contains(&id) {
+                json!({ "type": "passkey", "credential_id": "cred_1" })
+            } else {
+                json!({ "type": "email", "address": "a@b.c" })
+            };
             let accounts = match wallets.get(&id) {
                 Some((wallet_id, _)) => json!([
-                    { "type": "email", "address": "a@b.c" },
+                    contact,
                     { "type": "wallet", "id": wallet_id, "address": ADDRESS, "chain_type": "solana",
                       "wallet_client_type": "privy", "connector_type": "embedded", "wallet_index": 0 }
                 ]),
-                None => json!([{ "type": "email", "address": "a@b.c" }]),
+                None => json!([contact]),
             };
             Json(json!({ "id": id, "linked_accounts": accounts }))
         }
@@ -1557,6 +1602,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_an_email_or_a_phone_reaches_a_person() {
+        let accounts = |value: serde_json::Value| -> Vec<LinkedAccount> {
+            serde_json::from_value(value).unwrap()
+        };
+        assert!(has_contact(&accounts(
+            json!([{ "type": "email", "address": "a@b.c" }])
+        )));
+        assert!(has_contact(&accounts(
+            json!([{ "type": "phone", "number": "+15555550100" }])
+        )));
+        assert!(has_contact(&accounts(
+            json!([{ "type": "phone", "phoneNumber": "+15555550100" }])
+        )));
+        // A passkey, a wallet, or an empty identifier is not a contact.
+        assert!(!has_contact(&accounts(json!([
+            { "type": "passkey", "credential_id": "cred_1" },
+            { "type": "wallet", "address": "abc", "chain_type": "solana" }
+        ]))));
+        assert!(!has_contact(&accounts(
+            json!([{ "type": "email", "address": " " }])
+        )));
+        assert!(!has_contact(&accounts(json!([]))));
+    }
+
+    #[test]
     fn picks_the_first_embedded_solana_wallet() {
         let user: UserResponse = serde_json::from_value(json!({ "linked_accounts": [
             { "type": "wallet", "id": "w_eth", "chain_type": "ethereum", "connector_type": "embedded", "wallet_index": 0 },
@@ -1598,7 +1668,7 @@ pub(crate) mod tests {
         };
         let ok = serve_json(linked(ADDRESS), wallet("w_1", "solana")).await;
         let privy = Privy::new(FakeApp::new(&ok).cfg).unwrap();
-        assert_eq!(privy.solana_wallet(USER).await.unwrap().unwrap().id, "w_1");
+        assert_eq!(privy.account(USER).await.unwrap().wallet.unwrap().id, "w_1");
 
         for (user, wallet) in [
             (linked(ADDRESS), wallet("w_other", "solana")),
@@ -1615,7 +1685,7 @@ pub(crate) mod tests {
             let base = serve_json(user, wallet).await;
             let privy = Privy::new(FakeApp::new(&base).cfg).unwrap();
             assert!(matches!(
-                privy.solana_wallet(USER).await,
+                privy.account(USER).await,
                 Err(PrivyError::Protocol(_))
             ));
         }
@@ -2045,9 +2115,10 @@ pub(crate) mod tests {
             let privy = Privy::new(FakeApp::new(&base).cfg).unwrap();
             assert_eq!(
                 privy
-                    .solana_wallet(USER)
+                    .account(USER)
                     .await
                     .unwrap()
+                    .wallet
                     .unwrap()
                     .owner_is_sole_signer,
                 sole,
@@ -2063,9 +2134,10 @@ pub(crate) mod tests {
         let privy = Privy::new(FakeApp::new(&base).cfg).unwrap();
         assert!(
             privy
-                .solana_wallet(USER)
+                .account(USER)
                 .await
                 .unwrap()
+                .wallet
                 .unwrap()
                 .owner_is_sole_signer
         );
@@ -2079,7 +2151,7 @@ pub(crate) mod tests {
         let base = mock_privy(mock.clone()).await;
         let privy = Privy::new(FakeApp::new(&base).cfg).unwrap();
 
-        assert!(privy.solana_wallet(USER).await.unwrap().is_none());
+        assert!(privy.account(USER).await.unwrap().wallet.is_none());
         assert!(
             mock.created.lock().unwrap().is_empty(),
             "a user without a wallet gets none from pay-connect"
@@ -2090,7 +2162,7 @@ pub(crate) mod tests {
             .lock()
             .unwrap()
             .insert(USER.to_string(), ("w_1".to_string(), vec![]));
-        let found = privy.solana_wallet(USER).await.unwrap().unwrap();
+        let found = privy.account(USER).await.unwrap().wallet.unwrap();
         assert_eq!(found.address, ADDRESS);
         assert!(found.owner_is_sole_signer);
 
@@ -2100,9 +2172,10 @@ pub(crate) mod tests {
             ("w_theirs".to_string(), vec![SIGNER.to_string()]),
         );
         let theirs = privy
-            .solana_wallet("did:privy:other")
+            .account("did:privy:other")
             .await
             .unwrap()
+            .wallet
             .unwrap();
         assert!(!theirs.owner_is_sole_signer);
 
