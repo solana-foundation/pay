@@ -10,7 +10,7 @@
     {
       "name": "pay",
       "source": "./agent-plugins/claude",
-      "description": "Lets Claude pay for APIs that answer HTTP 402 (x402 or MPP). You approve each payment with your passkey. No API keys, accounts or subscriptions with the provider.",
+      "description": "Lets Claude pay for APIs that answer HTTP 402 (x402 or MPP). You approve each payment with your passkey. No API keys, no provider accounts. Pay.sh is a public good and charges no fee.",
       "version": "0.2.0"
     }
   ]
