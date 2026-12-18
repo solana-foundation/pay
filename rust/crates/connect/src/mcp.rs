@@ -460,7 +460,7 @@ pub(crate) mod tests {
     pub(crate) const INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#;
     pub(crate) const INITIALIZED: &str =
         r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
-    const TOOLS_LIST: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+    pub(crate) const TOOLS_LIST: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
 
     fn app() -> Router {
         app_with_tenants(Arc::default())

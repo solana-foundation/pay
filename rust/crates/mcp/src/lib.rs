@@ -1,6 +1,7 @@
 //! MCP server for pay — exposes HTTP tools with 402 payment support.
 
 mod auth;
+mod catalog_reach;
 pub mod context;
 pub mod detached;
 pub mod permissions;
@@ -10,8 +11,8 @@ mod tools;
 
 pub use auth::ElicitationAuth;
 pub use context::{
-    ApprovalHold, ApprovalPolicy, CallScope, EarlyAnswer, LocalContext, LocalFiles, PayContext,
-    PendingApproval,
+    ApprovalHold, ApprovalPolicy, CallScope, CurlReach, EarlyAnswer, LocalContext, LocalFiles,
+    PayContext, PendingApproval,
 };
 pub use permissions::{ApprovedRecipients, McpPermissions, PermissionConfig};
 

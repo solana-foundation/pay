@@ -20,7 +20,7 @@ use hmac::{Hmac, Mac};
 use pay_core::accounts::{Account, AccountsFile, AccountsStore, BackendKind, MAINNET_NETWORK};
 use pay_core::keystore::{AuthIntent, USD_MINOR_UNITS_PER_DOLLAR};
 use pay_core::remote::{CredentialSource, MemoryCredentials};
-use pay_mcp::context::{CallScope, PayContext};
+use pay_mcp::context::{CallScope, CurlReach, PayContext};
 use pay_mcp::policy::{MemoryLedger, PolicyGate, Reserved, SpendLedger, SpendPolicy};
 use rmcp::service::{RequestContext, RoleServer};
 use serde::{Deserialize, Serialize};
@@ -1084,6 +1084,9 @@ pub enum ResolvedTenant {
     },
     NoWallet {
         message: String,
+        /// The connection the request came through, so its tools are
+        /// listed as they behave for that host even before a wallet exists.
+        app: crate::approval::App,
     },
 }
 
@@ -1135,12 +1138,12 @@ impl CloudContext {
     /// Load `tenant`'s binding, with its spend counted, or the message for
     /// a subject that has none.
     pub async fn resolve(&self, tenant: &Tenant) -> Result<ResolvedTenant, StoreError> {
+        let app = self.app_of(tenant).await?;
         if let Some(record) = self
             .registry
             .load_for_payment(&tenant.id, self.history.as_ref())
             .await?
         {
-            let app = self.app_of(tenant).await?;
             return Ok(ResolvedTenant::Bound { record, app });
         }
         let message = match &self.link_page {
@@ -1156,7 +1159,7 @@ impl CloudContext {
                   connect.pay.sh, then try again."
                 .to_string(),
         };
-        Ok(ResolvedTenant::NoWallet { message })
+        Ok(ResolvedTenant::NoWallet { message, app })
     }
 }
 
@@ -1168,20 +1171,50 @@ fn resolved_of(call: &RequestContext<RoleServer>) -> Option<ResolvedTenant> {
         .cloned()
 }
 
+/// Which URLs `curl` may request for calls through `app`: Pay's catalog
+/// only, for a host whose connector directory asks tools to stay within
+/// the product (Claude's).
+fn curl_reach_of(app: &crate::approval::App) -> CurlReach {
+    match crate::hosts::by_id(&app.host).tool_scope {
+        crate::hosts::ToolScope::General => CurlReach::AnyUrl,
+        crate::hosts::ToolScope::ProductOnly => CurlReach::PayCatalogOnly,
+    }
+}
+
 impl PayContext for CloudContext {
     fn scope(&self, call: &RequestContext<RoleServer>) -> Result<CallScope, rmcp::ErrorData> {
-        let (record, app) = match resolved_of(call) {
-            Some(ResolvedTenant::Bound { record, app }) => (record, app),
-            Some(ResolvedTenant::NoWallet { message }) => {
-                return Err(rmcp::ErrorData::invalid_request(message, None));
+        match resolved_of(call) {
+            Some(ResolvedTenant::Bound { record, app }) => self.scope_for(&record, app),
+            Some(ResolvedTenant::NoWallet { message, .. }) => {
+                Err(rmcp::ErrorData::invalid_request(message, None))
             }
-            None => {
-                return Err(rmcp::ErrorData::invalid_request(
-                    "This call carries no authenticated tenant.".to_string(),
-                    None,
-                ));
+            None => Err(rmcp::ErrorData::invalid_request(
+                "This call carries no authenticated tenant.".to_string(),
+                None,
+            )),
+        }
+    }
+
+    fn curl_reach(&self, call: &RequestContext<RoleServer>) -> CurlReach {
+        match resolved_of(call) {
+            Some(ResolvedTenant::Bound { app, .. } | ResolvedTenant::NoWallet { app, .. }) => {
+                curl_reach_of(&app)
             }
-        };
+            // No tenant was resolved (a server without a resolver): `scope`
+            // refuses every call, so the listing stays as it always was.
+            None => CurlReach::AnyUrl,
+        }
+    }
+}
+
+impl CloudContext {
+    /// The scope of a call `record`'s wallet pays for, through `app`.
+    fn scope_for(
+        &self,
+        record: &TenantRecord,
+        app: crate::approval::App,
+    ) -> Result<CallScope, rmcp::ErrorData> {
+        let curl_reach = curl_reach_of(&app);
         let owner_signing = self.owner_signing.as_ref().ok_or_else(|| {
             rmcp::ErrorData::internal_error(
                 "This server cannot ask wallet owners to approve payments.".to_string(),
@@ -1201,7 +1234,7 @@ impl PayContext for CloudContext {
             pages_url: owner_signing.pages_url.clone(),
             call: this_call.clone(),
         });
-        let accounts = TenantAccounts::owner_signed(&record, signer)
+        let accounts = TenantAccounts::owner_signed(record, signer)
             .map_err(|error| rmcp::ErrorData::internal_error(error.to_string(), None))?;
         Ok(CallScope {
             accounts: Arc::new(accounts),
@@ -1219,10 +1252,13 @@ impl PayContext for CloudContext {
             // The server has no access to the caller's files, and must not
             // leave tenant response artefacts on its own disk.
             local_files: None,
-            // Arbitrary public APIs remain available, but tenant-controlled
-            // requests cannot reach Cloud Run metadata, loopback, or private
-            // services from this privileged process.
+            // Tenant-controlled requests cannot reach Cloud Run metadata,
+            // loopback, or private services from this privileged process,
+            // and redirects stay on the origin requested.
             outbound_policy: pay_core::client::fetch::OutboundPolicy::PublicInternetOnly,
+            // Public APIs remain available, except to a host whose directory
+            // keeps tools within Pay: then only catalog APIs.
+            curl_reach,
         })
     }
 }
@@ -1302,6 +1338,63 @@ mod tests {
         assert_eq!(name_of(Some("fam_other")).await, "Some Agent");
         assert_eq!(name_of(Some("fam_unknown")).await, "A connected app");
         assert_eq!(name_of(None).await, "A connected app");
+    }
+
+    fn app_on(host: &str) -> crate::approval::App {
+        crate::approval::App {
+            name: host.to_string(),
+            host: host.to_string(),
+            kind: crate::grants::GrantKind::McpHost,
+        }
+    }
+
+    /// Claude's directory refuses a general fetch tool, so a Claude call's
+    /// `curl` reaches only catalog APIs; every other host keeps public APIs.
+    #[test]
+    fn only_claude_calls_are_limited_to_the_catalog() {
+        let kv = Kv::memory();
+        let context = CloudContext::new(Arc::new(TenantRegistry::new()), Arc::new(FixedHistory(0)))
+            .with_owner_signing(OwnerSigning {
+                approvals: crate::approval::Approvals::new(kv.clone()),
+                grants: crate::grants::Grants::new(kv),
+                pages_url: "https://connect.test/".to_string(),
+            });
+        let tenant = record("sub_a");
+        for (host, reach) in [
+            ("claude", CurlReach::PayCatalogOnly),
+            ("claude-code", CurlReach::PayCatalogOnly),
+            ("chatgpt", CurlReach::AnyUrl),
+            ("grok", CurlReach::AnyUrl),
+            ("cursor", CurlReach::AnyUrl),
+            ("generic", CurlReach::AnyUrl),
+            ("cli", CurlReach::AnyUrl),
+            ("unknown-host", CurlReach::AnyUrl),
+        ] {
+            assert_eq!(curl_reach_of(&app_on(host)), reach, "{host}");
+            let Ok(scope) = context.scope_for(&tenant, app_on(host)) else {
+                panic!("{host}: a bound tenant has a scope");
+            };
+            assert_eq!(scope.curl_reach, reach, "{host}");
+            // Every hosted call, Claude's included, stays on the public internet.
+            assert_eq!(
+                scope.outbound_policy,
+                pay_core::client::fetch::OutboundPolicy::PublicInternetOnly,
+                "{host}"
+            );
+        }
+    }
+
+    /// A wallet-less request still names its host, so a Claude session is
+    /// listed the catalog-only `curl` before it has a wallet.
+    #[tokio::test]
+    async fn a_wallet_less_request_keeps_its_app() {
+        let context = CloudContext::new(Arc::new(TenantRegistry::new()), Arc::new(FixedHistory(0)));
+        let Ok(ResolvedTenant::NoWallet { app, .. }) =
+            context.resolve(&Tenant::unconnected("sub_1")).await
+        else {
+            panic!("a subject without a binding has no wallet");
+        };
+        assert_eq!(app.host, crate::hosts::GENERIC.id);
     }
 
     /// Let claims released from destructors (a spawned delete) land.
@@ -2108,7 +2201,7 @@ mod tests {
 
     // ── Through /connect ───────────────────────────────────────────────────
 
-    use crate::mcp::tests::{INIT, INITIALIZED, app_with_tenants, mcp_post, sse_json};
+    use crate::mcp::tests::{INIT, INITIALIZED, TOOLS_LIST, app_with_tenants, mcp_post, sse_json};
     use axum::http::StatusCode;
 
     const TOPUP: &str = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"topup","arguments":{"method":"mobile_wallet","amount_usdc":5}}}"#;
@@ -2166,7 +2259,7 @@ mod tests {
             .with_link_page("https://pay.test/connect/");
         let guest = Tenant::unconnected("guest_1");
         let message = |resolved| match resolved {
-            ResolvedTenant::NoWallet { message } => message,
+            ResolvedTenant::NoWallet { message, .. } => message,
             ResolvedTenant::Bound { .. } => panic!("a guest has no wallet"),
         };
         let first = message(context.resolve(&guest).await.unwrap());
@@ -2200,6 +2293,37 @@ mod tests {
         assert_eq!(result["isError"], true, "{body}");
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("not available on this server"), "{text}");
+    }
+
+    /// A host other than Claude (here a static token, so no named host) is
+    /// listed `curl` exactly as declared, with or without a wallet.
+    #[tokio::test]
+    async fn other_hosts_are_listed_the_general_curl() {
+        let registry = Arc::new(TenantRegistry::new());
+        registry
+            .bind(record(&crate::mcp::token_fingerprint("tok-alpha")))
+            .await
+            .unwrap();
+        let app = app_with_tenants(registry);
+        for bearer in ["tok-alpha", "tok-beta"] {
+            let sid = session(&app, bearer).await;
+            let (status, _, body) = mcp_post(&app, Some(bearer), Some(&sid), TOOLS_LIST).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let tools = sse_json(&body)[0]["result"]["tools"].clone();
+            let curl = tools
+                .as_array()
+                .and_then(|tools| tools.iter().find(|tool| tool["name"] == "curl"))
+                .cloned()
+                .unwrap_or_else(|| panic!("{bearer}: curl is listed: {body}"));
+            assert_eq!(curl["title"], "Call an API through Pay", "{bearer}");
+            assert!(
+                !curl["description"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("cannot fetch arbitrary web addresses"),
+                "{bearer}"
+            );
+        }
     }
 
     #[tokio::test]

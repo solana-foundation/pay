@@ -1990,7 +1990,10 @@ where
     choose_unique_best_match(endpoint_matches).or_else(|| choose_unique_best_match(base_matches))
 }
 
-fn service_base_urls(svc: &Service) -> Vec<&str> {
+/// The base URLs a provider's endpoints are built on
+/// ([`build_endpoint_url`]): its production `service_url` and, when it has
+/// one, its sandbox URL.
+pub fn service_base_urls(svc: &Service) -> Vec<&str> {
     let mut urls = Vec::new();
     if !svc.meta.service_url.trim().is_empty() {
         urls.push(svc.meta.service_url.as_str());

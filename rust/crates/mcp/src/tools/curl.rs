@@ -227,6 +227,10 @@ pub async fn run(
     session_cache: Arc<SessionCache>,
     scope: crate::context::CallScope,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
+    // First, before a body file is read or anything is sent or paid.
+    if let Err(refusal) = check_reach(&scope, &params.url).await {
+        return Ok(super::tool_error(refusal.message()));
+    }
     if params.body.is_some() && params.body_file.is_some() {
         return Ok(super::tool_error(
             "Pass either `body` or `body_file`, not both.",
@@ -295,6 +299,25 @@ pub async fn run(
         Ok(response) => Ok(response.into_tool_result(files.as_ref())),
         Err(err) => Ok(pay_error_to_tool_result(err)),
     }
+}
+
+/// Refuse a URL outside the caller's [`crate::context::CurlReach`], using
+/// the cached catalog (refreshed when stale, as `search_catalog` does).
+async fn check_reach(
+    scope: &crate::context::CallScope,
+    url: &str,
+) -> Result<(), crate::catalog_reach::Refusal> {
+    // A catalog origin is admitted for the first request only; the hosted
+    // transport is what keeps redirects on that origin.
+    assert!(
+        scope.curl_reach == crate::context::CurlReach::AnyUrl
+            || scope.outbound_policy == pay_core::client::fetch::OutboundPolicy::PublicInternetOnly,
+        "a catalog-only reach requires the public-only transport"
+    );
+    crate::catalog_reach::check(scope.curl_reach, url, || {
+        pay_core::skills::load_skills_for(pay_core::ClientApp::Mcp)
+    })
+    .await
 }
 
 struct ApprovedBodyFile {
@@ -2213,6 +2236,7 @@ mod tests {
             payment_permissions: None,
             local_files: Some(crate::context::LocalFiles::on_user_machine()),
             outbound_policy: pay_core::client::fetch::OutboundPolicy::Unrestricted,
+            curl_reach: crate::context::CurlReach::AnyUrl,
         };
         let result = do_paid_fetch(
             "GET",
