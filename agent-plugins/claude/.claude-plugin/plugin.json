@@ -20,5 +20,6 @@
     "usdc",
     "solana",
     "mcp"
-  ]
+  ],
+  "privacyPolicyUrl": "https://pay.sh/privacy"
 }

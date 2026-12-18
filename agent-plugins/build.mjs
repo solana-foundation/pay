@@ -267,6 +267,10 @@ function claudePlugin({ plugin, listing, claude }) {
     repository: plugin.repository,
     license: plugin.license,
     keywords: plugin.keywords,
+    // The one listing field the directory asks for by name; the others
+    // (icon, documentation, support, terms) come from the icon file and the
+    // README's Links section.
+    privacyPolicyUrl: listing.privacyPolicyURL,
   };
 }
 
