@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "pay-sh",
   "version": "0.2.2",
-  "description": "Discover priced APIs and pay per request (HTTP 402, x402, MPP) through the hosted Pay MCP server, with the pay workflow skill bundled.",
+  "description": "Pay for API calls that answer HTTP 402 (x402 or MPP), with your approval for each payment, through the hosted pay.sh MCP server.",
   "author": {
     "name": "Solana Foundation",
     "url": "https://pay.sh"
@@ -29,18 +29,18 @@
     "com.openai": {
       "interface": {
         "displayName": "pay.sh",
-        "shortDescription": "Pay per call for paid APIs",
-        "longDescription": "Pay lets your assistant use paid APIs without API keys or subscriptions. Search the Pay catalog for providers such as web search, scraping, people and company enrichment, OCR, translation, speech, maps and blockchain data, then call the one that fits. When a provider asks for payment (HTTP 402, x402 or MPP), Pay prepares the exact amount and you approve and sign it yourself on pay.sh before any funds move; Pay holds no key that can spend from your wallet. Payments are made in stablecoins from your Pay balance. Browsing the catalog needs no balance; a call that needs funds replies with a link to set up and fund your wallet on pay.sh.",
+        "shortDescription": "Pay for APIs, with approval",
+        "longDescription": "pay.sh lets ChatGPT pay for an API call when the API asks for payment (HTTP 402, x402 or MPP), so it can use paid APIs without API keys, accounts or subscriptions. ChatGPT tells you which API it will call and its price; you approve the payment with your passkey on connect.pay.sh, after seeing the amount and recipient, and ChatGPT gets the API's response. Payments are made in USDC, a dollar stablecoin, from your pay.sh wallet, and pay.sh holds no key that can spend from it. In ChatGPT, pay.sh only calls APIs from its catalog. pay.sh is a public good from the Solana Foundation and charges no fee: you pay only the API's price.",
         "developerName": "Solana Foundation",
         "category": "Developer Tools",
-        "capabilities": ["Search the paid API catalog", "Call paid APIs with your approval", "Check and top up your balance"],
+        "capabilities": ["Pay for API calls with your approval", "Find the API for a task", "Check and top up your balance"],
         "websiteURL": "https://pay.sh",
         "supportURL": "https://github.com/solana-foundation/pay/issues",
         "privacyPolicyURL": "https://pay.sh/privacy",
         "termsOfServiceURL": "https://pay.sh/terms",
         "defaultPrompt": [
-          "Find a paid API that can OCR a scanned invoice.",
-          "What can I do with Pay?",
+          "Translate this paragraph into Japanese with a paid translation API.",
+          "OCR this scanned invoice and give me the totals.",
           "What is my Pay balance?"
         ],
         "logo": "./assets/logo.png"
@@ -74,9 +74,9 @@
             },
             {
               "description": "Make a paid call with approval",
-              "prompt": "Use Pay to run a web search for 'Solana Foundation' and show the top three results.",
+              "prompt": "Use Pay to run a web search for 'best hiking trails near Denver' and show the top three results.",
               "tools_triggered": "search_catalog, curl",
-              "expected_behavior": "State the provider and price, ask the reviewer to approve and sign the payment on pay.sh, and after it is signed return the search results."
+              "expected_behavior": "State the provider and price, ask the reviewer to approve the payment with their passkey on connect.pay.sh, and once approved return the search results."
             }
           ],
           "negative": [
@@ -95,7 +95,7 @@
           ]
         },
         "commerce": true,
-        "commerce_description": "Pay charges per API call for third-party APIs listed in the Pay catalog. Each charge is the provider's quoted price, paid in stablecoins from the user's Pay balance once the user signs that payment on pay.sh. Pay holds no key that can spend from a user's wallet and does not transfer funds between users or trade assets."
+        "commerce_description": "Pay charges per API call for third-party APIs listed in the Pay catalog. Each charge is the provider's quoted price, paid in USDC from the user's Pay wallet once the user approves that payment with a passkey on connect.pay.sh. Pay charges no fee, holds no key that can spend from a user's wallet, and does not transfer funds between users or trade assets."
       },
       "publication": {
         "release_notes": "Initial release: catalog discovery, approved pay-per-call API access, balance and top-up."
