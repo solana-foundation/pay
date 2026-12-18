@@ -181,17 +181,61 @@ pub fn endpoint_challenge_binding_secret(secret: &str, endpoint_id: &str) -> Str
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
 }
 
-/// The per-request price a voucher must pay: the authenticated challenge
-/// amount, never the static session config amount.
 /// Keep a simulation refusal distinguishable from a transient failure: the
-/// first means this open can never land, the second may clear on retry.
+/// first means this open can never land, the second may clear on retry. A
+/// simulation can itself fail transiently (an RPC node behind the client's
+/// blockhash, a full block), so only the other simulation errors are
+/// reported as a refusal.
 fn session_open_error(error: pay_kit::mpp::Error) -> Error {
     match error {
-        pay_kit::mpp::Error::SimulationFailed(_) => Error::SessionOpenRejected(error.to_string()),
+        pay_kit::mpp::Error::SimulationFailed(ref message)
+            if !simulation_error_is_transient(message) =>
+        {
+            Error::SessionOpenRejected(error.to_string())
+        }
         other => Error::Mpp(format!("Session open failed: {other}")),
     }
 }
 
+/// Solana `TransactionError` variants a simulation can report while the same
+/// signed transaction may still land: the RPC node has not seen the
+/// blockhash yet, an account is locked by another transaction in flight, or
+/// the block or the cluster has no room right now. Every other error (an
+/// instruction failing, as for insufficient funds) repeats on retry.
+const TRANSIENT_SIMULATION_ERRORS: &[&str] = &[
+    "BlockhashNotFound",
+    "AccountInUse",
+    "ClusterMaintenance",
+    "WouldExceedMaxBlockCostLimit",
+    "WouldExceedMaxAccountCostLimit",
+    "WouldExceedAccountDataBlockLimit",
+    "WouldExceedAccountDataTotalLimit",
+];
+
+/// Whether pay-kit's simulation failure `message` names a transient
+/// `TransactionError`. pay-kit formats it as `... failed simulation: <err>`,
+/// with the RPC's error JSON: a string for a unit variant
+/// (`"BlockhashNotFound"`), an object for one with data
+/// (`{"InstructionError":[0,{"Custom":1}]}`). An unparseable message is
+/// treated as a refusal, which is what it was before this distinction.
+fn simulation_error_is_transient(message: &str) -> bool {
+    let Some((_, reason)) = message.rsplit_once("failed simulation: ") else {
+        return false;
+    };
+    let name = match serde_json::from_str::<serde_json::Value>(reason.trim()) {
+        Ok(serde_json::Value::String(name)) => name,
+        Ok(serde_json::Value::Object(map)) if map.len() == 1 => map
+            .into_iter()
+            .next()
+            .map(|(name, _)| name)
+            .unwrap_or_default(),
+        _ => return false,
+    };
+    TRANSIENT_SIMULATION_ERRORS.contains(&name.as_str())
+}
+
+/// The per-request price a voucher must pay: the authenticated challenge
+/// amount, never the static session config amount.
 fn voucher_request_amount(request: &SessionRequest) -> Result<u64> {
     match request.amount.parse::<u64>() {
         Ok(amount) if amount > 0 => Ok(amount),
@@ -3947,6 +3991,48 @@ mod tests {
 
         let transient = super::session_open_error(pay_kit::mpp::Error::Rpc("timeout".into()));
         assert!(matches!(transient, crate::Error::Mpp(_)));
+    }
+
+    /// pay-kit's wording for a failed open simulation.
+    fn simulation_failure(reason: &str) -> pay_kit::mpp::Error {
+        pay_kit::mpp::Error::SimulationFailed(format!(
+            "open submission failed: transaction 5sig failed simulation: {reason}"
+        ))
+    }
+
+    #[test]
+    fn a_lagging_rpc_simulation_stays_retryable() {
+        for reason in [
+            r#""BlockhashNotFound""#,
+            r#""AccountInUse""#,
+            r#""WouldExceedMaxBlockCostLimit""#,
+        ] {
+            let error = super::session_open_error(simulation_failure(reason));
+            assert!(matches!(error, crate::Error::Mpp(_)), "{reason}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_rejected_open_simulation_is_a_refusal() {
+        for reason in [
+            r#"{"InstructionError":[1,{"Custom":1}]}"#,
+            r#""InsufficientFundsForFee""#,
+            r#""AccountNotFound""#,
+            // Not the shape pay-kit writes: refused, as before.
+            "something else",
+            r#"{"BlockhashNotFound":1,"Extra":2}"#,
+        ] {
+            let error = super::session_open_error(simulation_failure(reason));
+            assert!(
+                matches!(error, crate::Error::SessionOpenRejected(_)),
+                "{reason}: {error}"
+            );
+        }
+        // No `failed simulation:` marker at all.
+        let bare = super::session_open_error(pay_kit::mpp::Error::SimulationFailed(
+            "BlockhashNotFound".into(),
+        ));
+        assert!(matches!(bare, crate::Error::SessionOpenRejected(_)));
     }
 
     use super::*;
