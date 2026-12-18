@@ -34,8 +34,8 @@
         "capabilities": ["Search the paid API catalog", "Call paid APIs with your approval", "Check and top up your balance"],
         "websiteURL": "https://pay.sh",
         "supportURL": "https://github.com/solana-foundation/pay/issues",
-        "privacyPolicyURL": "https://solana.com/privacy",
-        "termsOfServiceURL": "https://solana.com/tos",
+        "privacyPolicyURL": "https://pay.sh/privacy",
+        "termsOfServiceURL": "https://pay.sh/terms",
         "defaultPrompt": [
           "Find a paid API that can OCR a scanned invoice.",
           "What can I do with Pay?",

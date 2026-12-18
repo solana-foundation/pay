@@ -37,6 +37,6 @@ and bundles the `pay` skill. Sign in to Pay the first time Claude asks.
 
 - [Documentation](https://pay.sh)
 - [Support](https://github.com/solana-foundation/pay/issues)
-- [Privacy](https://solana.com/privacy)
-- [Terms](https://solana.com/tos)
+- [Privacy](https://pay.sh/privacy)
+- [Terms](https://pay.sh/terms)
 - [Source and other AI hosts](https://github.com/solana-foundation/pay/tree/main/agent-plugins/pay)

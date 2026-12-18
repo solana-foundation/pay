@@ -232,10 +232,15 @@ Before any directory submission is worth making:
   money or crypto, or wraps third-party APIs, without an exception. The
   Solana Foundation is asking each for a written exception (from 2026-12-16);
   record any conditions attached to a grant here.
-- **Listing URLs:** the listing uses the Solana Foundation's
-  `https://solana.com/privacy` and `https://solana.com/tos`. solana.com answers
-  scripts with Vercel's bot checkpoint (429), so the release job fails only on
-  a missing or broken page (404, 410, 5xx, no answer) and warns otherwise.
+- **Listing URLs:** the listing names `https://pay.sh/privacy` and
+  `https://pay.sh/terms`. pay.sh redirects both, temporarily, to the Solana
+  Foundation's privacy policy and terms (`pay-web-ui`, `apps/web/next.config.ts`).
+  By their own text those documents cover www.solana.com, not a payments
+  service, so pay.sh-specific text from the Foundation's legal team should
+  replace the redirects before a directory review relies on them. Until then
+  the redirects end at solana.com, which answers scripts with Vercel's bot
+  checkpoint (429), so the release job fails only on a missing or broken page
+  (404, 410, 5xx, no answer) and warns otherwise.
   The portals' data-category answers must list what the hosted service
   actually handles, not only on-chain data: sign-in by Privy, which holds the
   email; in pay-connect, the Privy user id, the account-to-wallet binding
