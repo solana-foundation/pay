@@ -13,7 +13,7 @@ and bundles the `pay` skill. Sign in to Pay the first time Claude asks.
 
 ```
 /plugin marketplace add solana-foundation/pay
-/plugin install pay-sh@pay-sh
+/plugin install pay-sh@pay
 ```
 
 ## What to know before installing

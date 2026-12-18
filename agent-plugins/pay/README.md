@@ -27,7 +27,7 @@ any other, and the build enforces it.
 
 ```
 /plugin marketplace add solana-foundation/pay
-/plugin install pay-sh@pay-sh
+/plugin install pay-sh@pay
 ```
 
 ## Install in Claude, ChatGPT, Gemini, Grok or Muse
@@ -61,11 +61,11 @@ gemini extensions install ./pay-gemini-extension
 
 ## Install in Hermes Agent
 
-From the Hermes plugin catalog:
+From the Hermes plugin catalog, which still lists the plugin as `pay`:
 
 ```bash
-hermes plugins install pay-sh
-hermes plugins enable pay-sh
+hermes plugins install pay
+hermes plugins enable pay
 ```
 
 Or directly from this repository:

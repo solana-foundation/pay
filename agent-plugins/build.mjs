@@ -32,6 +32,11 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 const PLUGIN_DIR_RELATIVE = "agent-plugins/pay";
 const PLUGIN_DIR = path.join(REPO_ROOT, PLUGIN_DIR_RELATIVE);
 const CLAUDE_DIR_RELATIVE = "agent-plugins/claude";
+// The Claude marketplace keeps the id it shipped with, so `pay@pay`
+// installs keep resolving; the plugin inside it was renamed from `pay`
+// (too generic for the directories) and `renames` carries installs over.
+const CLAUDE_MARKETPLACE_NAME = "pay";
+const CLAUDE_PLUGIN_FORMER_NAMES = ["pay"];
 // Where Claude's plugin directory finds the listing icon without an `icon`
 // field: a square PNG, 512 to 2048 px. The portal takes it once, at the
 // first save or submission.
@@ -246,7 +251,7 @@ function derivedFiles(source) {
 function claudeMarketplace({ plugin, claude }) {
   return {
     $schema: "https://json.schemastore.org/claude-code-marketplace.json",
-    name: plugin.name,
+    name: CLAUDE_MARKETPLACE_NAME,
     description: "The official Pay plugins: paid API access over HTTP 402, x402 and MPP.",
     owner: { name: plugin.author.name, url: plugin.author.url },
     plugins: [{
@@ -255,6 +260,7 @@ function claudeMarketplace({ plugin, claude }) {
       description: claude.description,
       version: plugin.version,
     }],
+    renames: Object.fromEntries(CLAUDE_PLUGIN_FORMER_NAMES.map((former) => [former, plugin.name])),
   };
 }
 
@@ -383,7 +389,7 @@ and bundles the \`pay\` skill. Sign in to Pay the first time Claude asks.
 
 \`\`\`
 /plugin marketplace add ${githubSlug(plugin.repository)}
-/plugin install ${plugin.name}@${plugin.name}
+/plugin install ${plugin.name}@${CLAUDE_MARKETPLACE_NAME}
 \`\`\`
 
 ${disclosure}

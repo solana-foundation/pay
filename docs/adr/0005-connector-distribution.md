@@ -42,7 +42,7 @@ portal would refuse fails the build instead:
 
 | Output | Kept in | Consumed by |
 | --- | --- | --- |
-| `.claude-plugin/marketplace.json` and the Claude plugin folder `agent-plugins/claude/` (`.claude-plugin/plugin.json`, `.claude-plugin/icon.png`, `.mcp.json`, `README.md`, the skill without its CLI fallback or provider-selection reference) | git (checked for drift by `just lint` and CI) | Claude Code (`/plugin marketplace add solana-foundation/pay`, then `/plugin install pay-sh@pay-sh`), Anthropic's plugin directory (plugin path `agent-plugins/claude`) |
+| `.claude-plugin/marketplace.json` and the Claude plugin folder `agent-plugins/claude/` (`.claude-plugin/plugin.json`, `.claude-plugin/icon.png`, `.mcp.json`, `README.md`, the skill without its CLI fallback or provider-selection reference) | git (checked for drift by `just lint` and CI) | Claude Code (`/plugin marketplace add solana-foundation/pay`, then `/plugin install pay-sh@pay`), Anthropic's plugin directory (plugin path `agent-plugins/claude`) |
 | `agent-plugins/pay/mcp_config.json` | git, and in the agent-plugin ZIP | Antigravity without its Agent Plugins flag |
 | `pay-agent-plugin-<v>.zip` | release asset | Antigravity, Hermes |
 | `pay-chatgpt-<v>.zip` | release asset | ChatGPT upload |
@@ -125,7 +125,15 @@ Researched 2026-12-16 from each vendor's documentation; links are the sources.
   `https://chatgpt.com/connector/oauth/{id}` (already in `hosts.rs`).
 - **Plugin name:** the portal refused `pay` as too generic to distinguish,
   so the manifest `name` (kebab-case, shared by every host) is `pay-sh`;
-  the display name stays "pay.sh".
+  the display name stays "pay.sh". The Claude marketplace keeps its id
+  `pay`, and its `renames` entry maps `pay` to `pay-sh`, so existing
+  `pay@pay` installs move to the new name. The Hermes catalog still lists
+  `pay` until its entry is updated.
+- **Skill:** the ChatGPT package ships the same neutral copy of the skill
+  as the Claude plugin (no Hermes notes, no CLI fallback, no
+  provider-selection reference, no wording that steers the model to Pay
+  over other tools, which the plugin guidelines §3.4 flag). `build.mjs
+  check`, run in CI, builds the ChatGPT package and fails on that wording.
 - **Exposed operations:** the 2026-12-18 review flagged `curl` and the
   catalog tools as appearing to "execute operations that are not individually
   exposed", the same concern as Claude's general-purpose finding. ChatGPT
