@@ -20,6 +20,45 @@ pub trait PayContext: Send + Sync {
     /// Everything this call needs to act for its caller. Errors when the
     /// call carries no usable identity.
     fn scope(&self, call: &RequestContext<RoleServer>) -> Result<CallScope, rmcp::ErrorData>;
+
+    /// Which URLs `curl` may request for the caller of `call`: the same
+    /// answer [`Self::scope`] puts in [`CallScope::curl_reach`], also asked
+    /// for a `tools/list`, so the tool is described as it behaves.
+    fn curl_reach(&self, call: &RequestContext<RoleServer>) -> CurlReach;
+
+    /// Which tools `call`'s caller is listed and may call. Asked for every
+    /// `initialize`, `tools/list` and `tools/call`.
+    fn tool_surface(&self, call: &RequestContext<RoleServer>) -> ToolSurface;
+}
+
+/// The tools a caller is offered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolSurface {
+    /// The router's tools, `curl` reaching what [`CurlReach`] admits.
+    Router,
+    /// For hosts whose connector directory wants each operation exposed
+    /// upfront as its own tool (ChatGPT's): a named tool per curated paid
+    /// API (`named_apis.rs`) in place of `curl` and the catalog tools, plus
+    /// the balance, top-up and payment-result tools. Such a caller's
+    /// [`CurlReach`] is [`CurlReach::PayCatalogOnly`], which the named tools'
+    /// requests pass through as well.
+    NamedApis,
+}
+
+/// Which URLs `curl` may request for a caller, within its
+/// [`CallScope::outbound_policy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CurlReach {
+    /// Any URL the outbound policy admits.
+    AnyUrl,
+    /// Only URLs on the origin of an API in Pay's catalog (see
+    /// `catalog_reach.rs`). For hosts whose connector directory does
+    /// not accept a general-purpose fetch tool in a scoped product: Claude's.
+    /// Relies on the hosted transport following only same-origin redirects,
+    /// so it requires [`OutboundPolicy::PublicInternetOnly`].
+    ///
+    /// [`OutboundPolicy::PublicInternetOnly`]: pay_core::client::fetch::OutboundPolicy::PublicInternetOnly
+    PayCatalogOnly,
 }
 
 /// One call's view of the world.
@@ -42,6 +81,8 @@ pub struct CallScope {
     /// Network destinations `curl` may reach. Hosted contexts must use the
     /// public-only policy; local contexts retain localhost/dev access.
     pub outbound_policy: pay_core::client::fetch::OutboundPolicy,
+    /// Which URLs `curl` may request within `outbound_policy`.
+    pub curl_reach: CurlReach,
 }
 
 impl CallScope {
@@ -279,7 +320,17 @@ impl PayContext for LocalContext {
             payment_permissions: self.permissions.clone(),
             local_files: Some(LocalFiles::on_user_machine()),
             outbound_policy: pay_core::client::fetch::OutboundPolicy::Unrestricted,
+            curl_reach: CurlReach::AnyUrl,
         })
+    }
+
+    fn curl_reach(&self, _call: &RequestContext<RoleServer>) -> CurlReach {
+        // The user's own machine, outside any host's connector directory.
+        CurlReach::AnyUrl
+    }
+
+    fn tool_surface(&self, _call: &RequestContext<RoleServer>) -> ToolSurface {
+        ToolSurface::Router
     }
 }
 
@@ -298,6 +349,7 @@ mod tests {
             payment_permissions: None,
             local_files: Some(LocalFiles::on_user_machine()),
             outbound_policy: pay_core::client::fetch::OutboundPolicy::Unrestricted,
+            curl_reach: CurlReach::AnyUrl,
         };
         assert_eq!(
             scope.rpc_url("mainnet"),

@@ -55,10 +55,29 @@ pub struct Quirks {
     pub completes_oauth: bool,
 }
 
+/// What a host's connector directory lets this connector's tools reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolScope {
+    /// No requirement beyond the connector's own safety rules.
+    General,
+    /// The directory does not accept a general-purpose tool (fetch any
+    /// address, run any code) in a scoped product, so tools stay within
+    /// Pay's own product: `curl` only calls APIs in Pay's catalog. Claude's
+    /// directory asked for this when it reviewed the pay.sh plugin.
+    ProductOnly,
+    /// Each operation the model can run is its own tool, exposed upfront:
+    /// one tool per curated paid API instead of `curl` and the catalog
+    /// tools. ChatGPT's review asked for this; the named tools' requests
+    /// are also held to Pay's catalog, as under [`Self::ProductOnly`].
+    NamedApisOnly,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostProfile {
     pub id: &'static str,
     pub display_name: &'static str,
+    /// What this host's connector directory lets the tools reach.
+    pub tool_scope: ToolScope,
     /// `client_name` values the host registers under.
     client_names: &'static [&'static str],
     /// Callbacks that identify this host.
@@ -113,6 +132,7 @@ pub static HOSTS: &[HostProfile] = &[
     HostProfile {
         id: "grok",
         display_name: "Grok",
+        tool_scope: ToolScope::General,
         client_names: &["Grok"],
         redirects: &[
             Redirect::Exact("https://grok.com/connectors-oauth-exchange-code/"),
@@ -136,6 +156,7 @@ pub static HOSTS: &[HostProfile] = &[
     HostProfile {
         id: "grok-bot",
         display_name: "Grok Bot",
+        tool_scope: ToolScope::General,
         client_names: &[],
         redirects: &[Redirect::Exact(CURSOR_CLOUD_CALLBACK)],
         also_accepts: &[Redirect::Scheme("cursor")],
@@ -150,6 +171,7 @@ pub static HOSTS: &[HostProfile] = &[
     HostProfile {
         id: "muse",
         display_name: "Muse",
+        tool_scope: ToolScope::General,
         client_names: &["Muse"],
         redirects: &[Redirect::Exact(
             "https://agent.meta.ai/api/hatch/oauth/callback",
@@ -164,6 +186,7 @@ pub static HOSTS: &[HostProfile] = &[
     HostProfile {
         id: "claude",
         display_name: "Claude",
+        tool_scope: ToolScope::ProductOnly,
         client_names: &["Claude", "claude.ai", "Claude Web"],
         redirects: &[Redirect::Exact("https://claude.ai/api/mcp/auth_callback")],
         also_accepts: &[],
@@ -176,7 +199,11 @@ pub static HOSTS: &[HostProfile] = &[
     HostProfile {
         id: "chatgpt",
         display_name: "ChatGPT",
-        client_names: &["ChatGPT", "OpenAI", "Codex"],
+        tool_scope: ToolScope::NamedApisOnly,
+        // Not "Codex": Codex CLI registers under that name with a loopback
+        // callback. Codex through ChatGPT is recognised by ChatGPT's own
+        // callbacks below.
+        client_names: &["ChatGPT", "OpenAI"],
         redirects: &[
             Redirect::Exact("https://chatgpt.com/connector_platform_oauth_redirect"),
             Redirect::Prefix("https://chatgpt.com/connector/oauth/"),
@@ -191,6 +218,7 @@ pub static HOSTS: &[HostProfile] = &[
     HostProfile {
         id: "cursor",
         display_name: "Cursor",
+        tool_scope: ToolScope::General,
         client_names: &["Cursor", "Cursor Agents"],
         redirects: &[
             Redirect::Exact(CURSOR_CLOUD_CALLBACK),
@@ -206,6 +234,7 @@ pub static HOSTS: &[HostProfile] = &[
     HostProfile {
         id: "claude-code",
         display_name: "Claude Code",
+        tool_scope: ToolScope::ProductOnly,
         client_names: &["Claude Code", "claude-code"],
         redirects: &[
             Redirect::Loopback { path: "/callback" },
@@ -224,6 +253,7 @@ pub static HOSTS: &[HostProfile] = &[
     HostProfile {
         id: "codex",
         display_name: "Codex CLI",
+        tool_scope: ToolScope::General,
         client_names: &["Codex CLI", "codex"],
         redirects: &[Redirect::Loopback {
             path: "/auth/callback",
@@ -241,6 +271,7 @@ pub static HOSTS: &[HostProfile] = &[
 pub static GENERIC: HostProfile = HostProfile {
     id: "generic",
     display_name: "An MCP client",
+    tool_scope: ToolScope::General,
     client_names: &[],
     redirects: &[],
     also_accepts: &[],
@@ -524,6 +555,47 @@ mod tests {
             identify(Some("Muse"), &uris(&["https://attacker.example/cb"])).id,
             "generic"
         );
+    }
+
+    /// Hosts whose directory reviews the connector and refuses a
+    /// general-purpose tool, and what each requires.
+    const DIRECTORY_REVIEWED: &[(&str, ToolScope)] = &[
+        ("claude", ToolScope::ProductOnly),
+        ("claude-code", ToolScope::ProductOnly),
+        ("chatgpt", ToolScope::NamedApisOnly),
+    ];
+
+    /// Codex CLI registers as "Codex" with a loopback callback and keeps
+    /// general access; the same name with ChatGPT's callback is ChatGPT.
+    #[test]
+    fn codex_is_chatgpt_only_with_chatgpt_callbacks() {
+        let loopback = "http://127.0.0.1:53682/auth/callback";
+        let chatgpt = "https://chatgpt.com/connector_platform_oauth_redirect";
+        assert_eq!(identify(Some("Codex"), &uris(&[loopback])).id, "codex");
+        assert_eq!(identify(Some("Codex CLI"), &uris(&[loopback])).id, "codex");
+        assert_eq!(identify(Some("Codex"), &uris(&[chatgpt])).id, "chatgpt");
+        assert_eq!(identify(None, &uris(&[chatgpt])).id, "chatgpt");
+        assert_eq!(identify(Some("ChatGPT"), &uris(&[chatgpt])).id, "chatgpt");
+    }
+
+    #[test]
+    fn only_directory_reviewed_hosts_keep_tools_within_pay() {
+        // Claude on the web and desktop, and Claude Code (and Claude Desktop
+        // through mcp-remote): Claude's directory reviews them all. ChatGPT
+        // (and Codex through it): OpenAI's plugin review.
+        for (id, scope) in DIRECTORY_REVIEWED {
+            assert_eq!(by_id(id).tool_scope, *scope, "{id}");
+        }
+        let reviewed = |id: &str| {
+            DIRECTORY_REVIEWED
+                .iter()
+                .any(|(reviewed, _)| *reviewed == id)
+        };
+        for host in HOSTS.iter().filter(|h| !reviewed(h.id)) {
+            assert_eq!(host.tool_scope, ToolScope::General, "{}", host.id);
+        }
+        assert_eq!(GENERIC.tool_scope, ToolScope::General);
+        assert_eq!(by_id("cli").tool_scope, ToolScope::General);
     }
 
     #[test]

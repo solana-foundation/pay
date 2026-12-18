@@ -42,7 +42,7 @@ portal would refuse fails the build instead:
 
 | Output | Kept in | Consumed by |
 | --- | --- | --- |
-| `.claude-plugin/marketplace.json` and the Claude plugin folder `agent-plugins/claude/` (`.claude-plugin/plugin.json`, `.claude-plugin/icon.png`, `.mcp.json`, `README.md`, the skill without its CLI fallback or provider-selection reference) | git (checked for drift by `just lint` and CI) | Claude Code (`/plugin install pay --marketplace solana-foundation/pay`), Anthropic's plugin directory (plugin path `agent-plugins/claude`) |
+| `.claude-plugin/marketplace.json` and the Claude plugin folder `agent-plugins/claude/` (`.claude-plugin/plugin.json`, `.claude-plugin/icon.png`, `.mcp.json`, `README.md`, the skill without its CLI fallback or provider-selection reference) | git (checked for drift by `just lint` and CI) | Claude Code (`/plugin marketplace add solana-foundation/pay`, then `/plugin install pay-sh@pay`), Anthropic's plugin directory (plugin path `agent-plugins/claude`) |
 | `agent-plugins/pay/mcp_config.json` | git, and in the agent-plugin ZIP | Antigravity without its Agent Plugins flag |
 | `pay-agent-plugin-<v>.zip` | release asset | Antigravity, Hermes |
 | `pay-chatgpt-<v>.zip` | release asset | ChatGPT upload |
@@ -118,9 +118,43 @@ Researched 2026-12-16 from each vendor's documentation; links are the sources.
   token audience, RFC 9207 `iss` in the authorization response, and a
   domain-verification token at `/.well-known/openai-apps-challenge`. Tool
   annotations (`readOnlyHint`, `destructiveHint`, `openWorldHint`) are scanned
-  and checked by reviewers. Callbacks:
+  and checked by reviewers, and must be explicit booleans on every tool even
+  where the MCP default says the same; every tool also states
+  `idempotentHint`. Callbacks:
   `https://chatgpt.com/connector_platform_oauth_redirect` and
   `https://chatgpt.com/connector/oauth/{id}` (already in `hosts.rs`).
+- **Plugin name:** the portal refused `pay` as too generic to distinguish,
+  so the manifest `name` (kebab-case, shared by every host) is `pay-sh`;
+  the display name stays "pay.sh". The Claude marketplace keeps its id
+  `pay`, and its `renames` entry maps `pay` to `pay-sh`, so existing
+  `pay@pay` installs move to the new name. The Hermes catalog still lists
+  `pay` until its entry is updated.
+- **Skill:** the ChatGPT package ships the same neutral copy of the skill
+  as the Claude plugin (no Hermes notes, no CLI fallback, no
+  provider-selection reference, no wording that steers the model to Pay
+  over other tools, which the plugin guidelines §3.4 flag). `build.mjs
+  check`, run in CI, builds the ChatGPT package and fails on that wording.
+- **Exposed operations:** the 2026-12-18 reviews flagged `curl` and the
+  catalog tools as executing "operations that are not individually
+  exposed", even with `curl` limited to the catalog. ChatGPT sessions
+  (`ToolScope::NamedApisOnly` in `hosts.rs`, `ToolSurface::NamedApis` in
+  `context.rs`) are therefore listed one tool per curated paid API instead
+  of `curl` and the catalog tools (`rust/crates/mcp/src/named_apis.rs`):
+  `web_search` and `read_webpage` (Exa), `translate_text`, `find_places`,
+  `read_image_text` and `validate_address` (Pay's Google gateways), plus
+  `get_payment_result`, `get_balance` and `topup`. The catalog has 818
+  endpoints across 76 providers, too many to list one by one, so the set is
+  curated: synchronous APIs with documented request shapes. Each tool has a
+  typed, bounded input schema and the hints of a paid call (destructive, not
+  idempotent, open world), builds the request `curl` would send, and pays
+  through `curl`'s own code with `CurlReach::PayCatalogOnly`, so its URL is
+  still checked against the catalog. `call_tool` refuses every other tool
+  for such a caller, and `initialize` sends it its own instructions
+  (`instructions-named-apis.md`) naming only its tools. The ChatGPT package
+  ships its own skill (`agent-plugins/pay/chatgpt/`), and `build.mjs check`
+  fails if that skill or a review test case names a tool ChatGPT is not
+  listed. Adding a tool means a `NamedApi` variant, a catalog endpoint that
+  answers 402 to an unpaid probe, and an entry in `CHATGPT_TOOLS`.
 - **Policy:** [plugin guidelines](https://developers.openai.com/plugins/plugin-guidelines)
   §5.1 allows commerce only for physical goods, and §5.2 prohibits "execution
   of money transfers, crypto transfers". As written, a pay-per-call plugin
@@ -139,6 +173,20 @@ Researched 2026-12-16 from each vendor's documentation; links are the sources.
   after the first submission, pushes to `main` are picked up and re-scanned
   automatically ([plugins](https://claude.com/docs/plugins/submit)).
 - **Claude Code marketplace:** this repository, live on merge.
+- **No general-purpose tool.** The plugin review refused one general tool in
+  a scoped product (fetch any address, run any code), so for Claude
+  sessions `curl` only calls APIs in Pay's catalog. The host profiles
+  `claude` and `claude-code` (`hosts.rs`) carry `ToolScope::ProductOnly`;
+  `CloudContext` turns that into `CurlReach::PayCatalogOnly`, and `curl`
+  refuses, before reading a body, sending or paying, any URL whose origin
+  (scheme, host, port, matched exactly, never by suffix) is not a catalog
+  provider's `service_url` or `sandbox_service_url`; IP literals are refused,
+  and a catalog that cannot be loaded admits nothing. Redirects need no
+  check: hosted `curl` follows only same-origin ones. `tools/list` for those
+  sessions retitles `curl` "Call a Pay catalog API" and says it cannot fetch
+  arbitrary addresses; its hints stay (destructive, open world: catalog APIs
+  are third parties). Every other host, and local `pay mcp`, is unchanged.
+  The Claude overview in `plugin.json` says the same.
 - **Desktop extensions (MCPB):** local servers only and no longer accepted in
   the directory; not used.
 - **Policy:** the [directory policy](https://support.claude.com/en/articles/13145358-anthropic-software-directory-policy)
@@ -206,13 +254,24 @@ Researched 2026-12-16 from each vendor's documentation; links are the sources.
   the portals review. They ship with the server, not the packages: `curl`,
   `sell_inference` and `create_skill` are destructive (they spend, publish or
   write a file); every other tool, `topup` included, is read-only.
+  `PayMcp::list_tools` rewords `curl` for a caller whose reach is Pay's
+  catalog (`PayContext::curl_reach`); the router stays the one tool set.
+- `rust/crates/mcp/src/catalog_reach.rs`: which URLs a catalog-only `curl`
+  admits. `rust/crates/connect/src/hosts.rs` (`ToolScope`) and
+  `tenants.rs` (`curl_reach_of`): which hosts are catalog-only.
 
 ## Verification
 
 - `just connectors check` fails when a committed derived file is stale.
 - `every_tool_declares_a_title_and_honest_hints` (pay-mcp) fails when a tool,
   local or hosted, lacks a title or hints, or claims to be read-only while it
-  spends, publishes or writes.
+  spends, publishes or writes; it also checks the catalog-only listing.
+- `catalog_reach` tests (pay-mcp) pin the host matching: exact origins,
+  look-alike suffixes, other ports and schemes, IP literals, an unloadable
+  or empty catalog. `catalog_reach_e2e` lists and calls `curl` over MCP as a
+  catalog-only caller: the scoped description, and a refusal with no
+  connection made. `only_claude_calls_are_limited_to_the_catalog`
+  (pay-connect) checks which hosts get the restriction.
 - `just connectors dist /tmp/a && just connectors dist /tmp/b` gives identical
   `SHA256SUMS`.
 - `claude plugin validate --strict --profile directory agent-plugins/claude` and
