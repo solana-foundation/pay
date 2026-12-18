@@ -1,7 +1,7 @@
 {
   "name": "pay",
   "displayName": "pay.sh",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Lets Claude pay for APIs that answer HTTP 402 (x402 or MPP). You approve each payment with your passkey. No API keys, no provider accounts. Pay.sh is a public good and charges no fee.",
   "author": {
     "name": "Solana Foundation",

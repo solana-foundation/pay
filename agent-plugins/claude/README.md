@@ -4,7 +4,7 @@ When Claude calls an API that asks for payment (HTTP 402, x402 or MPP), Pay take
 
 Pay.sh is a public good: you pay only the API's price, with no fee on top, and Pay covers the Solana network fee.
 
-Pay also keeps a catalog of paid APIs, for when you want Claude to find one.
+Pay keeps a catalog of paid APIs, and in Claude its payment tool only calls APIs in that catalog: it cannot fetch arbitrary addresses.
 
 The plugin connects Claude to Pay's hosted MCP server (`https://mcp.pay.sh/connect`)
 and bundles the `pay` skill. Sign in to Pay the first time Claude asks.
