@@ -337,6 +337,13 @@ function withoutParagraph(markdown, needle) {
 // The directory shows the README as the listing description: the plugin's
 // description, how to install it, and the source README's disclosure, which
 // is kept in one place (agent-plugins/pay/README.md).
+// `owner/repo` from the repository URL, as `/plugin marketplace add` takes it.
+function githubSlug(repository) {
+  const match = /^https:\/\/github\.com\/([^/]+\/[^/]+)$/.exec(repository);
+  assert.ok(match, `repository is a GitHub URL: ${repository}`);
+  return match[1];
+}
+
 function claudeReadme({ plugin, listing, server, claude }) {
   const sourceReadme = fs.readFileSync(path.join(PLUGIN_DIR, "README.md"), "utf8");
   // Only the part that holds for every host: Hermes's own notes follow it.
@@ -354,7 +361,8 @@ and bundles the \`pay\` skill. Sign in to Pay the first time Claude asks.
 ## Install
 
 \`\`\`
-/plugin install ${plugin.name} --marketplace solana-foundation/${plugin.name}
+/plugin marketplace add ${githubSlug(plugin.repository)}
+/plugin install ${plugin.name}@${plugin.name}
 \`\`\`
 
 ${disclosure}

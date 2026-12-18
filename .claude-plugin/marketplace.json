@@ -1,6 +1,6 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
-  "name": "pay",
+  "name": "pay-sh",
   "description": "The official Pay plugins: paid API access over HTTP 402, x402 and MPP.",
   "owner": {
     "name": "Solana Foundation",
@@ -8,7 +8,7 @@
   },
   "plugins": [
     {
-      "name": "pay",
+      "name": "pay-sh",
       "source": "./agent-plugins/claude",
       "description": "Lets Claude pay for APIs that answer HTTP 402 (x402 or MPP). You approve each payment with your passkey. No API keys, no provider accounts. Pay.sh is a public good and charges no fee.",
       "version": "0.2.2"

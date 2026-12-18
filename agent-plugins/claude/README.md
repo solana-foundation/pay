@@ -12,7 +12,8 @@ and bundles the `pay` skill. Sign in to Pay the first time Claude asks.
 ## Install
 
 ```
-/plugin install pay --marketplace solana-foundation/pay
+/plugin marketplace add solana-foundation/pay
+/plugin install pay-sh@pay-sh
 ```
 
 ## What to know before installing

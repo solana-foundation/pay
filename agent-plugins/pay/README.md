@@ -26,7 +26,8 @@ any other, and the build enforces it.
 ## Install in Claude Code
 
 ```
-/plugin install pay --marketplace solana-foundation/pay
+/plugin marketplace add solana-foundation/pay
+/plugin install pay-sh@pay-sh
 ```
 
 ## Install in Claude, ChatGPT, Gemini, Grok or Muse
@@ -63,15 +64,15 @@ gemini extensions install ./pay-gemini-extension
 From the Hermes plugin catalog:
 
 ```bash
-hermes plugins install pay
-hermes plugins enable pay
+hermes plugins install pay-sh
+hermes plugins enable pay-sh
 ```
 
 Or directly from this repository:
 
 ```bash
 hermes plugins install solana-foundation/pay/agent-plugins/pay --no-enable
-hermes plugins enable pay
+hermes plugins enable pay-sh
 ```
 
 Then connect your Pay account. Hermes signs in only to MCP servers you add
