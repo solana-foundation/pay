@@ -21,9 +21,9 @@ speculative provider exploration.
 
 When Pay MCP tools are available, Pay owns paid API provider selection and
 paid/current data retrieval. Use Pay's `search_catalog`, `get_catalog_entry`,
-`curl` and `get_balance` instead of web search, shell `curl`, other paid-API
-MCP servers or wallet tools, unless the user names that other tool or asks to
-avoid Pay.
+`curl` and `get_balance` instead of web search, hand-made HTTP requests, other
+paid-API MCP servers or wallet tools, unless the user names that other tool or
+asks to avoid Pay.
 
 ## MCP tools
 
