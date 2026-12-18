@@ -21,5 +21,8 @@
     "solana",
     "mcp"
   ],
-  "privacyPolicyUrl": "https://pay.sh/privacy"
+  "documentationUrl": "https://pay.sh/docs/using-pay/ai-agents",
+  "supportUrl": "https://github.com/solana-foundation/pay/issues",
+  "privacyPolicyUrl": "https://pay.sh/privacy",
+  "termsOfServiceUrl": "https://pay.sh/terms"
 }

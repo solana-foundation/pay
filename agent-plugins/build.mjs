@@ -181,6 +181,7 @@ function validateSource({ plugin, server, listing, review, claude }) {
   assertChars(listing.longDescription, LONG_DESCRIPTION_CHARS_MAX, "longDescription");
   assertChars(plugin.description, REGISTRY_DESCRIPTION_CHARS_MAX * 2, "description");
   assertChars(claude.description, REGISTRY_DESCRIPTION_CHARS_MAX * 2, "com.anthropic.description");
+  assertHttps(claude.documentationUrl, "com.anthropic.documentationUrl");
   assert.ok(OPENAI_CATEGORIES.has(listing.category), `unknown category: ${listing.category}`);
   assert.ok(listing.defaultPrompt.length <= DEFAULT_PROMPTS_MAX, "too many defaultPrompt entries");
   listing.defaultPrompt.forEach((p, i) => assertChars(p, DEFAULT_PROMPT_CHARS_MAX, `defaultPrompt[${i}]`));
@@ -267,10 +268,13 @@ function claudePlugin({ plugin, listing, claude }) {
     repository: plugin.repository,
     license: plugin.license,
     keywords: plugin.keywords,
-    // The one listing field the directory asks for by name; the others
-    // (icon, documentation, support, terms) come from the icon file and the
-    // README's Links section.
+    // Listing fields the directory reads (Claude Code ignores them). Without
+    // them it guesses each link from the README. The icon comes from
+    // CLAUDE_ICON instead: an `icon` field draws a cross-tool lint warning.
+    documentationUrl: claude.documentationUrl,
+    supportUrl: listing.supportURL,
     privacyPolicyUrl: listing.privacyPolicyURL,
+    termsOfServiceUrl: listing.termsOfServiceURL,
   };
 }
 
@@ -357,7 +361,7 @@ ${disclosure}
 
 ## Links
 
-- [Documentation](${plugin.homepage})
+- [Documentation](${claude.documentationUrl})
 - [Support](${listing.supportURL})
 - [Privacy](${listing.privacyPolicyURL})
 - [Terms](${listing.termsOfServiceURL})

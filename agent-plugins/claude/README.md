@@ -35,7 +35,7 @@ and bundles the `pay` skill. Sign in to Pay the first time Claude asks.
 
 ## Links
 
-- [Documentation](https://pay.sh)
+- [Documentation](https://pay.sh/docs/using-pay/ai-agents)
 - [Support](https://github.com/solana-foundation/pay/issues)
 - [Privacy](https://pay.sh/privacy)
 - [Terms](https://pay.sh/terms)
