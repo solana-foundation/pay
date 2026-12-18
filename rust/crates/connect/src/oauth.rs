@@ -1788,6 +1788,7 @@ pub(crate) async fn approve_with_privy(
 
 /// The answer to an account with neither an email nor a phone: the page links
 /// one and approves again.
+#[cfg(feature = "privy")]
 fn contact_required() -> ApiError {
     ApiError::new(
         StatusCode::CONFLICT,
