@@ -10,7 +10,9 @@ Never answer "Can pay do X" from memory; check `list_catalog`.
 - Task needs a provider: call `search_catalog({query})` with the user's real
   task, not just a category or provider name.
 - Known provider FQN: call `get_catalog_entry({fqn})`.
-- Known Pay gateway URL, or any URL that returns HTTP 402: call `curl`.
+- Known Pay gateway URL, or any URL that returns HTTP 402: call `curl`. In
+  some apps (Claude among them) `curl` only calls APIs in Pay's catalog; find
+  the provider with `search_catalog` first.
 - Large or binary local request body: pass `body_file` to MCP `curl`. Its path
   must be inside a filesystem root declared by the MCP client; Pay elicits
   explicit approval naming the file, size, method, and destination before it
