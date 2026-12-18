@@ -751,6 +751,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_retention_pass_never_brings_back_an_evicted_entry() {
+        let (clock_fn, _) = manual_clock();
+        let kv = Kv::memory_with_clock(clock_fn);
+        let approvals = Approvals::new(kv.clone());
+        let owner = owner(18);
+        let wallet = owner.wallet.to_string();
+        let (approval, _) = created(&approvals, &owner.wallet).await;
+        let start = kv.now();
+        for index in 0..history::HISTORY_PER_WALLET {
+            write_ninety_day_record(&kv, &approval, &format!("old{index}"), start + index as u64)
+                .await;
+        }
+        // Another writer evicts old0 from the full index; its record is not
+        // yet deleted when the pass reads it.
+        kv.backend()
+            .zset_remove(&format!("paid-index:{wallet}"), "old0")
+            .await
+            .unwrap();
+        let mut newest = approval.clone();
+        newest.id = "newest".to_string();
+        history::record(&kv, &newest, kv.now()).await.unwrap();
+
+        history::apply_retention(&kv).await.unwrap();
+        let ids: Vec<String> = approvals
+            .paid(&wallet)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(ids.len(), history::HISTORY_PER_WALLET);
+        assert!(
+            ids.contains(&"newest".to_string()),
+            "the newer payment keeps its slot"
+        );
+        assert!(
+            !ids.contains(&"old0".to_string()),
+            "the evicted entry stays evicted"
+        );
+    }
+
+    #[tokio::test]
     async fn a_full_history_mixing_retentions_evicts_the_oldest_payment() {
         let (clock_fn, clock) = manual_clock();
         let kv = Kv::memory_with_clock(clock_fn);

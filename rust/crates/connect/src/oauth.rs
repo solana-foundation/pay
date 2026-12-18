@@ -5974,6 +5974,9 @@ mod tests {
         async fn zset_remove(&self, _: &str, _: &str) -> Result<(), StoreError> {
             Err(down())
         }
+        async fn zset_rescore(&self, _: &str, _: &str, _: u64) -> Result<bool, StoreError> {
+            Err(down())
+        }
         async fn within_rate(&self, _: &str, _: u64, _: u64) -> Result<bool, StoreError> {
             Err(down())
         }

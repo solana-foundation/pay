@@ -144,11 +144,19 @@ pub async fn apply_retention(kv: &Kv) -> Result<RetentionPass, StoreError> {
                 forget(kv, &paid.wallet, &paid.id).await?;
                 pass.deleted += 1;
             } else {
-                // Re-score: an index member keeps its old score otherwise.
-                kv.backend()
-                    .zset_remove(&history_index(&paid.wallet), &paid.id)
-                    .await?;
-                file(kv, &paid, now).await?;
+                // Re-rank the entry in place, only while it is still indexed:
+                // removing and re-adding it would free a slot a new payment
+                // could take, then evict that payment, and would bring back
+                // an entry another writer evicted. Only an entry still listed
+                // has its record shortened.
+                let until = expiry(&paid);
+                if kv
+                    .backend()
+                    .zset_rescore(&history_index(&paid.wallet), &paid.id, until)
+                    .await?
+                {
+                    kv.write(key, &paid, until).await?;
+                }
             }
         }
         match page.next {

@@ -48,6 +48,15 @@ end
 return over_cap
 "#;
 
+/// See [`Backend::zset_rescore`]. KEYS[1] the set; ARGV member, score.
+const ZSET_RESCORE: &str = r#"
+if redis.call('ZSCORE', KEYS[1], ARGV[1]) then
+  redis.call('ZADD', KEYS[1], 'XX', ARGV[2], ARGV[1])
+  return 1
+end
+return 0
+"#;
+
 /// See [`Backend::replace`]. KEYS[1] the record; ARGV expected, value.
 const REPLACE: &str = r#"
 if redis.call('GET', KEYS[1]) == ARGV[1] then
@@ -79,6 +88,7 @@ return count
 pub struct RedisBackend {
     connection: ConnectionManager,
     zset_admit: redis::Script,
+    zset_rescore: redis::Script,
     within_rate: redis::Script,
     replace: redis::Script,
     extend: redis::Script,
@@ -125,6 +135,7 @@ impl RedisBackend {
         let backend = Self {
             connection,
             zset_admit: redis::Script::new(ZSET_ADMIT),
+            zset_rescore: redis::Script::new(ZSET_RESCORE),
             within_rate: redis::Script::new(WITHIN_RATE),
             replace: redis::Script::new(REPLACE),
             extend: redis::Script::new(EXTEND),
@@ -344,6 +355,18 @@ impl Backend for RedisBackend {
             .query_async(&mut self.connection())
             .await
             .map_err(unavailable)
+    }
+
+    async fn zset_rescore(&self, name: &str, member: &str, score: u64) -> Result<bool, StoreError> {
+        let present: u8 = self
+            .zset_rescore
+            .key(key(name))
+            .arg(member)
+            .arg(score)
+            .invoke_async(&mut self.connection())
+            .await
+            .map_err(unavailable)?;
+        Ok(present == 1)
     }
 
     async fn within_rate(&self, name: &str, window_ms: u64, max: u64) -> Result<bool, StoreError> {

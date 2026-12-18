@@ -169,6 +169,9 @@ impl Backend for Faulty {
         self.check(Op::ZsetRemove, [key])?;
         self.inner.zset_remove(key, member).await
     }
+    async fn zset_rescore(&self, key: &str, member: &str, score: u64) -> Result<bool, StoreError> {
+        self.inner.zset_rescore(key, member, score).await
+    }
     async fn within_rate(&self, key: &str, window_ms: u64, max: u64) -> Result<bool, StoreError> {
         self.inner.within_rate(key, window_ms, max).await
     }
@@ -338,6 +341,54 @@ async fn expired_members_make_room_first() {
             Admitted::Added { over_cap: vec![] },
             "a member scored at or below live_after no longer counts"
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_rescore_moves_a_present_member_and_never_adds_one() {
+    both(|store, clock| async move {
+        let now = clock();
+        let admit = |member: &'static str, score: u64| ZsetAdmit {
+            key: "history",
+            member,
+            score,
+            live_after: now,
+            cap: 2,
+            when_full: WhenFull::EvictLowest,
+            expires_at: now + 60_000,
+        };
+        store.zset_admit(admit("old", now + 90)).await.unwrap();
+        store.zset_admit(admit("new", now + 50)).await.unwrap();
+        assert_eq!(
+            store.zset_live("history", now, 10).await.unwrap(),
+            vec!["new".to_string(), "old".to_string()]
+        );
+        // A present member takes its new score, in place.
+        assert!(
+            store
+                .zset_rescore("history", "old", now + 10)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.zset_live("history", now, 10).await.unwrap(),
+            vec!["old".to_string(), "new".to_string()]
+        );
+        // An absent member, or an absent set, is not added.
+        assert!(
+            !store
+                .zset_rescore("history", "gone", now + 5)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .zset_rescore("no-such-set", "old", now + 5)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.zset_live("history", now, 10).await.unwrap().len(), 2);
     })
     .await;
 }
