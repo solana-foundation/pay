@@ -13,7 +13,7 @@ once the user approves the payment.
   fqn.
 - `curl`: call an API endpoint, paying when it answers 402. Copy the endpoint
   URL from `search_catalog` or `get_catalog_entry` exactly. In some apps
-  (Claude and ChatGPT among them) `curl` only calls APIs in Pay's catalog.
+  (Claude among them) `curl` only calls APIs in Pay's catalog.
 - `get_balance`: the wallet's stablecoin and credit balances.
 - `topup`: a QR code for adding funds. The user chooses `mobile_wallet` or
   `onramp`, and the provider for `onramp`.

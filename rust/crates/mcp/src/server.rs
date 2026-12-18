@@ -8,8 +8,9 @@ use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use std::sync::Arc;
 
-use crate::context::{CurlReach, LocalContext, PayContext};
+use crate::context::{CurlReach, LocalContext, PayContext, ToolSurface};
 use crate::detached::Detached;
+use crate::named_apis::NamedApi;
 use crate::tools;
 use pay_core::client::fetch::OutboundPolicy;
 
@@ -107,6 +108,68 @@ impl PayMcp {
             retitle(curl, CATALOG_CURL_TITLE);
         }
         tools
+    }
+}
+
+/// Router tools a [`ToolSurface::NamedApis`] caller is listed beside the
+/// named API tools: its balance, topping it up, and collecting a payment
+/// that waited for approval. None of them calls an API or pays.
+const NAMED_APIS_ROUTER_TOOLS: &[&str] = &["get_balance", "topup", "get_payment_result"];
+
+impl PayMcp {
+    /// The tools a caller offered `surface`, whose `curl` has `reach`, is
+    /// listed.
+    fn listed_for(&self, surface: ToolSurface, reach: CurlReach) -> Vec<rmcp::model::Tool> {
+        match surface {
+            ToolSurface::Router => self.listed_tools(reach),
+            ToolSurface::NamedApis => {
+                assert_eq!(
+                    self.hosting,
+                    Hosting::Hosted,
+                    "only hosted callers get named APIs"
+                );
+                let mut tools: Vec<_> = NamedApi::ALL.into_iter().map(NamedApi::tool).collect();
+                tools.extend(
+                    self.tool_router
+                        .list_all()
+                        .into_iter()
+                        .filter(|tool| NAMED_APIS_ROUTER_TOOLS.contains(&tool.name.as_ref())),
+                );
+                assert_eq!(
+                    tools.len(),
+                    NamedApi::ALL.len() + NAMED_APIS_ROUTER_TOOLS.len()
+                );
+                tools
+            }
+        }
+    }
+
+    /// Send `params` as `curl` does, paying when the API answers 402.
+    async fn pay_request(
+        &self,
+        params: tools::curl::Params,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        let scope = self.context.scope(&ctx)?;
+        let early = scope.approval.early_answer();
+        let call = tools::curl::run(params, ctx.peer, self.session_cache.clone(), scope);
+        match early {
+            None => call.await,
+            // The payment may wait on an approval this client cannot show:
+            // run it in a task so the tool can answer with the link first.
+            Some(early) => self.detached.run(tokio::spawn(call), early).await,
+        }
+    }
+
+    /// The instructions a caller offered `surface` is sent.
+    fn instructions_for(&self, surface: ToolSurface) -> &'static str {
+        match (self.hosting, surface) {
+            (Hosting::Local, _) => pay_core::instructions::INSTRUCTIONS,
+            (Hosting::Hosted, ToolSurface::Router) => pay_core::instructions::HOSTED_INSTRUCTIONS,
+            (Hosting::Hosted, ToolSurface::NamedApis) => {
+                pay_core::instructions::NAMED_API_INSTRUCTIONS
+            }
+        }
     }
 }
 
@@ -229,15 +292,7 @@ and does not submit the request or payment.
         Parameters(params): Parameters<tools::curl::Params>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let scope = self.context.scope(&ctx)?;
-        let early = scope.approval.early_answer();
-        let call = tools::curl::run(params, ctx.peer, self.session_cache.clone(), scope);
-        match early {
-            None => call.await,
-            // The payment may wait on an approval this client cannot show:
-            // run it in a task so the tool can answer with the link first.
-            Some(early) => self.detached.run(tokio::spawn(call), early).await,
-        }
+        self.pay_request(params, ctx).await
     }
 
     #[tool(
@@ -512,7 +567,10 @@ impl ServerHandler for PayMcp {
             .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28);
         Ok(rmcp::model::ListToolsResult {
             result_type: Some(rmcp::model::ResultType::COMPLETE),
-            tools: self.listed_tools(self.context.curl_reach(&context)),
+            tools: self.listed_for(
+                self.context.tool_surface(&context),
+                self.context.curl_reach(&context),
+            ),
             meta: None,
             next_cursor: None,
             ttl_ms: supports_cache_hints.then_some(0),
@@ -520,6 +578,53 @@ impl ServerHandler for PayMcp {
             // may serve one caller's list to another.
             cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Private),
         })
+    }
+
+    /// The default handshake, with the instructions for this caller's tools.
+    async fn initialize(
+        &self,
+        request: rmcp::model::InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::InitializeResult, rmcp::ErrorData> {
+        context.peer.set_peer_info(request.clone());
+        let mut result = self.negotiate_initialize(&request)?;
+        result.instructions = Some(
+            self.instructions_for(self.context.tool_surface(&context))
+                .to_string(),
+        );
+        Ok(result)
+    }
+
+    /// The router's dispatch, except that a [`ToolSurface::NamedApis`]
+    /// caller may call the named API tools and the few router tools it is
+    /// listed, and nothing else.
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        let named = NamedApi::from_name(&request.name);
+        match self.context.tool_surface(&context) {
+            ToolSurface::NamedApis => {
+                if let Some(api) = named {
+                    let arguments =
+                        serde_json::Value::Object(request.arguments.unwrap_or_default());
+                    let params = api.request(arguments)?;
+                    return self.pay_request(params, context).await.map(Into::into);
+                }
+                if !NAMED_APIS_ROUTER_TOOLS.contains(&request.name.as_ref()) {
+                    return Err(rmcp::ErrorData::invalid_params(
+                        format!("The tool {} is not available in this app.", request.name),
+                        None,
+                    ));
+                }
+            }
+            // Named API tools are listed to no one else, and the router
+            // knows nothing by their names: it refuses them as unknown.
+            ToolSurface::Router => {}
+        }
+        let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        self.tool_router.call(call).await
     }
 
     fn get_info(&self) -> ServerConfig {
@@ -531,11 +636,7 @@ impl ServerHandler for PayMcp {
                     .with_website_url("https://pay.sh")
                     .with_icons(pay_icons()),
             )
-            .with_instructions(if self.tool_router.has_route("sell_inference") {
-                pay_core::instructions::INSTRUCTIONS
-            } else {
-                pay_core::instructions::HOSTED_INSTRUCTIONS
-            })
+            .with_instructions(self.instructions_for(ToolSurface::Router))
     }
 }
 
