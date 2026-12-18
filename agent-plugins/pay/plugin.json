@@ -28,7 +28,7 @@
     },
     "com.openai": {
       "interface": {
-        "displayName": "Pay",
+        "displayName": "pay.sh",
         "shortDescription": "Pay per call for paid APIs",
         "longDescription": "Pay lets your assistant use paid APIs without API keys or subscriptions. Search the Pay catalog for providers such as web search, scraping, people and company enrichment, OCR, translation, speech, maps and blockchain data, then call the one that fits. When a provider asks for payment (HTTP 402, x402 or MPP), Pay prepares the exact amount and you approve and sign it yourself on pay.sh before any funds move; Pay holds no key that can spend from your wallet. Payments are made in stablecoins from your Pay balance. Browsing the catalog needs no balance; a call that needs funds replies with a link to set up and fund your wallet on pay.sh.",
         "developerName": "Solana Foundation",

@@ -1,4 +1,4 @@
-# Pay
+# pay.sh
 
 When Claude calls an API that asks for payment (HTTP 402, x402 or MPP), Pay takes care of it: it prepares the exact payment, you approve it with your passkey on connect.pay.sh, and Claude gets the API's response. There is no API key to create and no account or subscription with the provider.
 

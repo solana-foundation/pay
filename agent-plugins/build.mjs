@@ -422,13 +422,13 @@ function geminiExtension({ plugin, server, serverName }) {
   };
 }
 
-function registryServer({ plugin, server }) {
+function registryServer({ plugin, server, listing }) {
   const description = "Discover priced APIs and pay per request (HTTP 402, x402, MPP) with stablecoins.";
   assertChars(description, REGISTRY_DESCRIPTION_CHARS_MAX, "registry description");
   return {
     $schema: REGISTRY_SCHEMA,
     name: REGISTRY_NAME,
-    title: "Pay",
+    title: listing.displayName,
     description,
     version: plugin.version,
     websiteUrl: plugin.homepage,
