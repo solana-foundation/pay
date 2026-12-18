@@ -102,10 +102,13 @@ server. Both plugins can be installed side by side.
 ## What to know before installing
 
 - **Spends money, only with your signature.** The `curl` tool pays HTTP 402
-  challenges from your Pay balance in stablecoins. You sign each payment
-  yourself on connect.pay.sh with your wallet's passkey; the hosted server
-  holds no key that can spend from your wallet, and accepts only a plain
-  payment transaction. Pay sends the approval link (`https://connect.pay.sh/a/<id>`)
+  challenges from your Pay balance in stablecoins. Each payment is signed on
+  connect.pay.sh, where you approve it with your wallet's passkey; the hosted
+  server holds no key of its own for your wallet, and accepts only a plain
+  payment transaction. Two of the wallet provider's (Privy) guarantees this
+  relies on are not yet verified: that it asks for the passkey on every
+  signature, and that Pay's app credentials alone cannot sign for your wallet
+  (see [ADR 0004](../../docs/adr/0004-connect-owner-signed-payments.md)). Pay sends the approval link (`https://connect.pay.sh/a/<id>`)
   as an MCP URL elicitation; declining that link refuses the payment. A
   payment left unsigned also waits on connect.pay.sh's home page, and the call
   gives up after about 50 seconds, naming the link. Under cron and other
