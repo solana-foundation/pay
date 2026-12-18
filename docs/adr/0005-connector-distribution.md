@@ -118,9 +118,20 @@ Researched 2026-12-16 from each vendor's documentation; links are the sources.
   token audience, RFC 9207 `iss` in the authorization response, and a
   domain-verification token at `/.well-known/openai-apps-challenge`. Tool
   annotations (`readOnlyHint`, `destructiveHint`, `openWorldHint`) are scanned
-  and checked by reviewers. Callbacks:
+  and checked by reviewers, and must be explicit booleans on every tool even
+  where the MCP default says the same; every tool also states
+  `idempotentHint`. Callbacks:
   `https://chatgpt.com/connector_platform_oauth_redirect` and
   `https://chatgpt.com/connector/oauth/{id}` (already in `hosts.rs`).
+- **Exposed operations:** the 2026-12-18 review flagged `curl` and the
+  catalog tools as appearing to "execute operations that are not individually
+  exposed", the same concern as Claude's general-purpose finding. ChatGPT
+  sessions therefore get the catalog-only `curl` described under Claude, and
+  the catalog tools say they only look up the catalog, calling no API and
+  making no payment. The hosted server instructions describe only the tools a
+  hosted session is listed; local files, `pay fetch`, inference selling and
+  provider authoring are in `instructions-local.md`, sent by local servers
+  only.
 - **Policy:** [plugin guidelines](https://developers.openai.com/plugins/plugin-guidelines)
   §5.1 allows commerce only for physical goods, and §5.2 prohibits "execution
   of money transfers, crypto transfers". As written, a pay-per-call plugin
@@ -140,9 +151,10 @@ Researched 2026-12-16 from each vendor's documentation; links are the sources.
   automatically ([plugins](https://claude.com/docs/plugins/submit)).
 - **Claude Code marketplace:** this repository, live on merge.
 - **No general-purpose tool.** The plugin review refused one general tool in
-  a scoped product (fetch any address, run any code), so for Claude
-  sessions `curl` only calls APIs in Pay's catalog. The host profiles
-  `claude` and `claude-code` (`hosts.rs`) carry `ToolScope::ProductOnly`;
+  a scoped product (fetch any address, run any code), so for Claude (and
+  ChatGPT, above) sessions `curl` only calls APIs in Pay's catalog. The host
+  profiles `claude`, `claude-code` and `chatgpt` (`hosts.rs`) carry
+  `ToolScope::ProductOnly`;
   `CloudContext` turns that into `CurlReach::PayCatalogOnly`, and `curl`
   refuses, before reading a body, sending or paying, any URL whose origin
   (scheme, host, port, matched exactly, never by suffix) is not a catalog
