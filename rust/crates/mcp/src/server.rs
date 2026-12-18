@@ -240,18 +240,15 @@ request's response, or why the payment did not happen."#
             idempotent_hint = true,
             open_world_hint = false
         ),
-        description = r#"Search paid API services for a user task and return ranked candidates with endpoint context.
+        description = r#"Search Pay's catalog of paid APIs for a task and return ranked matches.
 
-Use this for actionable Pay-owned tasks after the user asks to do something,
-such as "search Instagram influencers in Paris" or "run SQL over public crypto
-datasets". Do not use this as the first tool for capability questions like
-"can I use Pay to X?", "can I order X with Pay?", "does Pay support X?", or
-"what can Pay do?". For those, call `list_catalog` first because search ranks a
-task and can miss adjacent catalog providers. The response is ranked and
-includes reasons, endpoint/pricing candidates, tie-breaker guidance, call-plan
-fields, and the next provider-selection step. Select an endpoint only when it
-clearly matches the task; otherwise inspect one likely provider with
-`get_catalog_entry` or ask the user.
+Pass the user's task as `query`, for example "search Instagram influencers in
+Paris" or "run SQL over public crypto datasets". Each match has its provider,
+the endpoints that fit with their URLs and prices, and why it ranked. This is
+a lookup in Pay's catalog: it calls no API and makes no payment. To answer
+what Pay can do in general, use `list_catalog`, since a ranked search can miss
+nearby providers. Call an endpoint with `curl` only when it clearly fits the
+task; otherwise read the provider with `get_catalog_entry` or ask the user.
 "#
     )]
     async fn search_catalog(
@@ -270,18 +267,14 @@ clearly matches the task; otherwise inspect one likely provider with
             idempotent_hint = true,
             open_world_hint = false
         ),
-        description = r#"List all available Pay APIs/skills.
+        description = r#"List the paid APIs in Pay's catalog, grouped by category.
 
-Use this first for Pay capability and feasibility questions: "can I use Pay to
-X?", "can I order X with Pay?", "does Pay support X?", "what can Pay do?", or
-similar. Never answer "no" about Pay capabilities from memory or from a
-`search_catalog` result alone; inspect the full catalog with this tool first.
-Returns a compact category-grouped catalog by default to keep MCP hosts
-responsive. Set `include_details` only when the user needs the expanded raw
-service list with use cases. For actionable execution after capability is
-established, call `search_catalog` with the user's task. When the user asks what
-Pay can do, present the catalog grouped by category so they can scan available
-APIs/skills.
+Use this to answer what Pay can do, for example "can I use Pay to X?" or "does
+Pay support X?". The catalog changes often, so check it rather than answering
+from memory. Returns a compact list by category; set `include_details` for each
+service's description and use cases. This is a lookup in Pay's catalog: it
+calls no API and makes no payment. To find the API for a task, use
+`search_catalog`.
 "#
     )]
     async fn list_catalog(
@@ -300,12 +293,12 @@ APIs/skills.
             idempotent_hint = true,
             open_world_hint = false
         ),
-        description = r#"Get full details for a specific API service by its fqn.
+        description = r#"Get one API in Pay's catalog by its fqn.
 
-Returns endpoints (each with a complete `url` for the `curl` tool),
-usage notes, pricing info, sandbox/production URLs, and a next-step hint. Call
-this after picking a service from `search_catalog` when endpoint candidates are
-not enough to make a precise paid-call plan.
+Returns its endpoints (each with the complete `url` to pass to `curl`), prices,
+usage notes and sandbox and production URLs. This is a lookup in Pay's
+catalog: it calls no API and makes no payment. Use it after `search_catalog`
+when the matched endpoints are not enough to choose one.
 "#
     )]
     async fn get_catalog_entry(
@@ -540,20 +533,42 @@ mod tests {
 
     #[test]
     fn server_info_has_instructions() {
-        let mcp = PayMcp::new();
-        let info = mcp.get_info();
-        assert!(info.instructions.is_some());
-        let instructions = info.instructions.unwrap();
-        assert!(instructions.contains("Tool Routing"));
-        assert!(instructions.contains("search_catalog({query})"));
-        assert!(instructions.contains("Provider Selection Rules"));
-        assert!(instructions.contains("Failure Recipes"));
+        let instructions = PayMcp::new()
+            .get_info()
+            .instructions
+            .expect("local servers send instructions");
+        assert!(instructions.contains("search_catalog"));
         assert!(instructions.contains("402"));
-        assert!(instructions.contains("Never answer \"Can pay do X\" from memory"));
+        assert!(instructions.contains("body_file"), "local curl reads files");
         assert!(
             instructions.contains("sell_inference"),
             "an empty balance has two answers"
         );
+    }
+
+    /// Directory reviewers read the hosted instructions: they name only the
+    /// tools a hosted session is listed, and no local command.
+    #[test]
+    fn hosted_instructions_describe_only_hosted_tools() {
+        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default());
+        let instructions = hosted
+            .get_info()
+            .instructions
+            .expect("hosted servers send instructions");
+        for tool in hosted.tool_router.list_all() {
+            if tool.name == "get_payment_result" {
+                // Named by `curl`'s own answer when it applies.
+                continue;
+            }
+            assert!(
+                instructions.contains(&format!("`{}`", tool.name)),
+                "{} is described",
+                tool.name
+            );
+        }
+        for local_only in ["sell_inference", "create_skill", "body_file", "pay fetch"] {
+            assert!(!instructions.contains(local_only), "{local_only} is local");
+        }
     }
 
     #[test]
@@ -598,7 +613,7 @@ mod tests {
         let hosted_server =
             PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default());
         let hosted = hosted_server.tool_router.list_all();
-        // What a Claude session on mcp.pay.sh is listed.
+        // What a Claude or ChatGPT session on mcp.pay.sh is listed.
         let catalog_only = hosted_server.listed_tools(CurlReach::PayCatalogOnly);
         // Local `pay mcp` and mcp.pay.sh list different tools; both are checked.
         assert!(local.iter().any(|tool| tool.name == "sell_inference"));
@@ -636,7 +651,12 @@ mod tests {
             );
             // What the portals read: the hints as direct keys on the wire.
             let wire = serde_json::to_value(hints).expect("hints serialize");
-            for key in ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] {
+            for key in [
+                "readOnlyHint",
+                "destructiveHint",
+                "idempotentHint",
+                "openWorldHint",
+            ] {
                 assert!(wire[key].is_boolean(), "{name}: {key} is a boolean");
             }
             if CHANGES_THINGS.contains(&name) {
@@ -767,19 +787,38 @@ mod tests {
     #[test]
     fn tool_descriptions_keep_provider_selection_pay_first() {
         let source = include_str!("server.rs");
-        assert!(source.contains("call `list_catalog` first"));
-        assert!(source.contains("Use this first for Pay capability and feasibility questions"));
-        assert!(source.contains("Never answer \"no\" about Pay capabilities"));
-        assert!(source.contains("present the catalog grouped"));
         assert!(source.contains("Generate a top-up QR code PNG"));
         assert!(source.contains("must also specify the provider"));
         assert!(source.contains("counterpart of `topup`"));
         assert!(source.contains("never create an endpoint without asking"));
         assert!(source.contains("earn cap"));
-        assert!(source.contains("tie-breaker guidance"));
         assert!(source.contains("local wallet approval"));
         assert!(source.contains("does not need SOL for network fees"));
         assert!(source.contains("Server-side fee payers handle"));
         assert!(!source.contains(concat!("Bash tool", " with curl/wget")));
+    }
+
+    /// ChatGPT's review asks that a tool not appear to run operations it
+    /// does not expose: the catalog tools say they only look things up.
+    #[test]
+    fn catalog_tools_say_they_only_look_up_the_catalog() {
+        let tools = PayMcp::new().tool_router.list_all();
+        // Descriptions wrap at 80 columns; compare them as one line.
+        let description = |name: &str| {
+            let text = tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .and_then(|tool| tool.description.as_deref())
+                .unwrap_or_else(|| panic!("{name} is described"));
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        for name in ["list_catalog", "search_catalog", "get_catalog_entry"] {
+            assert!(
+                description(name).contains("it calls no API and makes no payment"),
+                "{name} says it pays nothing"
+            );
+        }
+        assert!(description("list_catalog").contains("what Pay can do"));
+        assert!(description("search_catalog").contains("use `list_catalog`"));
     }
 }
