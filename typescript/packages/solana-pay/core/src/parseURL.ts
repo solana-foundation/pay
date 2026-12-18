@@ -1,7 +1,8 @@
 import { address } from '@solana/kit';
 
-import { HTTPS_PROTOCOL, SOLANA_PROTOCOL } from './constants.js';
+import { HTTPS_PROTOCOL, SOL_DECIMALS, SOLANA_PROTOCOL } from './constants.js';
 import type { Amount, Label, Link, Memo, Message, Recipient, Reference, SPLToken } from './types.js';
+import { DecimalAmount } from './utils/amount.js';
 
 /**
  * A Solana Pay transaction request URL.
@@ -86,11 +87,15 @@ function parseTransferRequestURL({ pathname, searchParams }: URL): TransferReque
     let amount: number | undefined;
     const amountParam = searchParams.get('amount');
     if (amountParam != null) {
-        if (!/^\d+(\.\d+)?$/.test(amountParam)) throw new ParseURLError('amount invalid');
-
-        amount = Number(amountParam);
-        if (Number.isNaN(amount)) throw new ParseURLError('amount NaN');
-        if (amount < 0) throw new ParseURLError('amount negative');
+        let value: DecimalAmount;
+        try {
+            value = DecimalAmount.fromString(amountParam);
+        } catch {
+            throw new ParseURLError('amount invalid');
+        }
+        // Only SOL's limit is known here. An SPL amount is held to its mint's decimals when the transfer is created.
+        if (!searchParams.has('spl-token') && value.scale > SOL_DECIMALS) throw new ParseURLError('amount invalid');
+        amount = value.toNumber();
     }
 
     let splToken: SPLToken | undefined;

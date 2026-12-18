@@ -22,7 +22,7 @@ import {
 
 import { SOL_DECIMALS, TOKEN_2022_PROGRAM_ADDRESS } from './constants.js';
 import type { TransferFields } from './types.js';
-import { amountToBaseUnits, decimalPlaces } from './utils/amount.js';
+import { amountErrorMessage, amountToBaseUnits } from './utils/amount.js';
 import { normalizeReferences } from './utils/reference.js';
 
 /**
@@ -104,11 +104,8 @@ async function createSystemInstruction(
         if (recipientInfo.executable) throw new CreateTransferError('recipient executable');
     }
 
-    // Check that the amount provided doesn't have greater precision than SOL
-    if (decimalPlaces(amount) > SOL_DECIMALS) throw new CreateTransferError('amount decimals invalid');
-
     // Convert input decimal amount to integer lamports
-    const lamports = amountToBaseUnits(amount, SOL_DECIMALS);
+    const lamports = toBaseUnits(amount, SOL_DECIMALS);
 
     // Check that the sender has enough lamports
     if (lamports > senderInfo.lamports) throw new CreateTransferError('insufficient funds');
@@ -139,11 +136,8 @@ async function createSPLTokenInstruction(
     const tokenProgram: Address =
         mint.programAddress === TOKEN_2022_PROGRAM_ADDRESS ? TOKEN_2022_PROGRAM_ADDRESS : TOKEN_PROGRAM_ADDRESS;
 
-    // Check that the amount provided doesn't have greater precision than the mint
-    if (decimalPlaces(amount) > mint.data.decimals) throw new CreateTransferError('amount decimals invalid');
-
     // Convert input decimal amount to integer tokens according to the mint decimals
-    const tokens = amountToBaseUnits(amount, mint.data.decimals);
+    const tokens = toBaseUnits(amount, mint.data.decimals);
 
     // Derive sender and recipient ATAs in parallel
     const [[senderATA], [recipientATA]] = await Promise.all([
@@ -179,4 +173,12 @@ async function createSPLTokenInstruction(
         },
         { programAddress: tokenProgram },
     );
+}
+
+function toBaseUnits(amount: number, decimals: number): bigint {
+    try {
+        return amountToBaseUnits(amount, decimals);
+    } catch (error) {
+        throw new CreateTransferError(amountErrorMessage(error));
+    }
 }
