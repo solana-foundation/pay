@@ -1,7 +1,7 @@
 # ADR 0004: Hosted wallets are signed for by their owner
 
 Status: accepted · Living design
-Updated: 2026-12-16
+Updated: 2026-12-18
 
 ## Scope and concepts
 
@@ -109,7 +109,7 @@ Through the MCP connector:
    and names the link.
 6. The accepted signature also files the payment in the wallet's activity
    (`approval::history`): the app, pay's summary and the transfers read from
-   the transaction, kept 90 days, at most 200 per wallet, the oldest
+   the transaction, kept 29 days (so data received from an agent is kept under 30), at most 200 per wallet, the oldest
    dropped first. `GET /api/payments` lists them for the signed-in owner.
    A record means the owner approved; settlement happens at the payee
    afterwards and is not tracked here. Failing to file it never fails the

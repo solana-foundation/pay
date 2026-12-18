@@ -661,6 +661,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_record_kept_under_a_longer_retention_is_dropped_past_the_current_one() {
+        let (clock_fn, clock) = manual_clock();
+        let kv = Kv::memory_with_clock(clock_fn);
+        let approvals = Approvals::new(kv.clone());
+        let owner = owner(15);
+        let wallet = owner.wallet.to_string();
+        let (approval, _) = created(&approvals, &owner.wallet).await;
+        // Written as the 90-day retention did: expiry and index score 90 days out.
+        let now = kv.now();
+        let ninety_days = now + millis(Duration::from_secs(90 * 24 * 60 * 60));
+        let old = history::Paid {
+            id: "old".to_string(),
+            wallet: wallet.clone(),
+            app: approval.app.clone(),
+            summary: approval.summary.clone(),
+            amount_usd_minor: approval.amount_usd_minor,
+            payments: approval.payments.clone(),
+            approved_at_ms: now,
+        };
+        kv.write("paid:old", &old, ninety_days).await.unwrap();
+        kv.backend()
+            .zset_admit(ZsetAdmit {
+                key: &format!("paid-index:{wallet}"),
+                member: "old",
+                score: ninety_days,
+                live_after: now,
+                cap: history::HISTORY_PER_WALLET,
+                when_full: WhenFull::EvictLowest,
+                expires_at: ninety_days,
+            })
+            .await
+            .unwrap();
+        assert_eq!(approvals.paid(&wallet).await.unwrap().len(), 1);
+
+        // Past the current retention it is neither listed nor kept.
+        clock.fetch_add(millis(history::HISTORY_RETENTION) + 1_000, Ordering::SeqCst);
+        assert!(approvals.paid(&wallet).await.unwrap().is_empty());
+        assert!(
+            kv.read::<history::Paid>("paid:old")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn the_activity_list_keeps_the_newest_and_forgets_after_retention() {
         let (clock_fn, clock) = manual_clock();
         let kv = Kv::memory_with_clock(clock_fn);

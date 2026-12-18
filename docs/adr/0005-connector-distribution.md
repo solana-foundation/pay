@@ -246,7 +246,7 @@ Before any directory submission is worth making:
   email; in pay-connect, the Privy user id, the account-to-wallet binding
   (provider, Privy wallet id, address, spending policy), hashed OAuth tokens
   ([ADR 0003](0003-connect-durable-state-and-revocation.md)), and each
-  wallet's approved payments for 90 days, with the app that asked
+  wallet's approved payments for 29 days, with the app that asked
   ([ADR 0004](0004-connect-owner-signed-payments.md)); and the public wallet
   addresses and transactions on Solana.
 - **OAuth details for ChatGPT:** the authorization server metadata does not

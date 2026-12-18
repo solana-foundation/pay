@@ -1,7 +1,7 @@
 //! What each wallet's owner has approved, for connect.pay.sh's activity.
 //!
 //! An approval lives minutes; the owner wants to see what they paid for
-//! weeks later. When a signature is accepted, the approval is copied into a
+//! afterwards. When a signature is accepted, the approval is copied into a
 //! [`Paid`] record: sealed like every record, kept [`HISTORY_RETENTION`],
 //! and listed in a per-wallet index capped at [`HISTORY_PER_WALLET`], the
 //! oldest dropped first.
@@ -20,8 +20,9 @@ use crate::store::{Admitted, Kv, MAX_BATCH_KEYS, StoreError, WhenFull, ZsetAdmit
 
 /// Payments listed per wallet: months of everyday use, and one page.
 pub const HISTORY_PER_WALLET: usize = 200;
-/// How long a payment stays listed: a quarter, enough to check a statement.
-pub const HISTORY_RETENTION: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+/// How long a payment is kept: 29 days, so data received from an agent is
+/// retained for under 30 days, as declared to the plugin directories.
+pub const HISTORY_RETENTION: Duration = Duration::from_secs(29 * 24 * 60 * 60);
 
 const _: () = assert!(
     HISTORY_PER_WALLET <= MAX_BATCH_KEYS,
@@ -98,13 +99,22 @@ pub async fn list(kv: &Kv, wallet: &str) -> Result<Vec<Paid>, StoreError> {
         .zset_live(&history_index(wallet), kv.now(), HISTORY_PER_WALLET)
         .await?;
     let keys: Vec<String> = ids.iter().map(|id| paid_key(id)).collect();
-    let mut paid: Vec<Paid> = kv
+    let oldest_kept_ms = kv.now().saturating_sub(millis(HISTORY_RETENTION));
+    let (mut paid, expired): (Vec<Paid>, Vec<Paid>) = kv
         .read_many::<Paid>(&keys)
         .await?
         .into_iter()
         .flatten()
         .filter(|paid| paid.wallet == wallet)
-        .collect();
+        .partition(|paid| paid.approved_at_ms >= oldest_kept_ms);
+    // Records written under a longer retention still carry their old expiry:
+    // past the current one they are no longer listed, and are deleted here.
+    for record in expired {
+        kv.backend()
+            .zset_remove(&history_index(wallet), &record.id)
+            .await?;
+        kv.backend().delete(&[paid_key(&record.id)]).await?;
+    }
     paid.sort_by_key(|paid| std::cmp::Reverse(paid.approved_at_ms));
     Ok(paid)
 }
