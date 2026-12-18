@@ -11,7 +11,7 @@
       "name": "pay",
       "source": "./agent-plugins/pay",
       "description": "Discover priced APIs and pay per request (HTTP 402, x402, MPP) through the hosted Pay MCP server, with the pay workflow skill bundled.",
-      "version": "0.1.0"
+      "version": "0.2.0"
     }
   ]
 }
