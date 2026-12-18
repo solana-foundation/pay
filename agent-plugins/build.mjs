@@ -128,8 +128,6 @@ function loadSource() {
   const server = mcp.mcpServers[serverNames[0]];
   const listing = plugin.extensions?.["com.openai"]?.interface;
   const review = plugin.extensions?.["com.openai"]?.review;
-  // Claude's own copy: Pay as something Claude can now do (pay when an API
-  // answers 402), where the shared description leads with the catalog.
   const claude = plugin.extensions?.["com.anthropic"];
   assert.ok(listing, "plugin.json lacks extensions.com.openai.interface");
   assert.ok(review, "plugin.json lacks extensions.com.openai.review");
