@@ -41,6 +41,16 @@ const CLI_FALLBACK_HEADING = "## CLI fallback";
 const PROVIDER_SELECTION_REFERENCE = "references/provider-selection.md";
 // Hermes-only bullets in SKILL.md, and what Claude's copy says instead (null:
 // nothing). Matched by their opening words so a reworded source fails the build.
+// The paragraph that makes Pay the default for all paid data, and what Claude's
+// copy says instead: Pay steps in when an API asks for payment. The
+// directory's scan also reads the original as a download-and-run command.
+const CLAUDE_SKILL_PARAGRAPH = [
+  "When Pay MCP tools are available, Pay owns paid API provider selection",
+  "Pay steps in when an API asks for payment: call it through Pay's `curl` tool,\n" +
+    "which handles the HTTP 402 challenge, instead of another HTTP or wallet tool.\n" +
+    "Use `search_catalog` and `get_catalog_entry` when the user wants Pay to find\n" +
+    "a paid API.",
+];
 const CLAUDE_SKILL_BULLETS = [
   ["- Chats that share a Hermes profile share its Pay account.", null],
   [
@@ -261,7 +271,8 @@ function claudePlugin({ plugin, listing, claude }) {
 }
 
 // The skill as the Claude plugin ships it: byte for byte, except what
-// SKILL.md drops or rewrites. Its Hermes-only bullets (a shared Hermes
+// SKILL.md drops or rewrites. Pay as the default for all paid data becomes
+// Pay stepping in when an API asks for payment. Its Hermes-only bullets (a shared Hermes
 // profile, Hermes showing the confirmation) become what holds for Claude. Its "CLI fallback" section never applies to a plugin that
 // always brings the MCP server, and the directory's scan reads its terminal
 // commands (`pay curl <url>`) as download-and-run. And the pointer to the
@@ -274,6 +285,7 @@ function claudeSkillFile(relative) {
   let markdown = content.toString("utf8");
   markdown = markdown.replace(section(markdown, CLI_FALLBACK_HEADING), "");
   markdown = withoutParagraph(markdown, PROVIDER_SELECTION_REFERENCE);
+  markdown = replaceParagraph(markdown, ...CLAUDE_SKILL_PARAGRAPH);
   for (const [opening, replacement] of CLAUDE_SKILL_BULLETS) {
     markdown = replaceBullet(markdown, opening, replacement);
   }
@@ -294,6 +306,15 @@ function replaceBullet(markdown, opening, replacement) {
   while (end < lines.length && lines[end].startsWith("  ")) end++;
   const kept = replacement === null ? [] : replacement.split("\n");
   return [...lines.slice(0, start), ...kept, ...lines.slice(end)].join("\n");
+}
+
+// `markdown` with the one paragraph starting with `opening` replaced by
+// `replacement`. A missing or repeated paragraph fails the build.
+function replaceParagraph(markdown, opening, replacement) {
+  const paragraphs = markdown.split("\n\n");
+  const matching = paragraphs.filter((paragraph) => paragraph.startsWith(opening));
+  assert.equal(matching.length, 1, `expected one paragraph starting "${opening}" in SKILL.md`);
+  return paragraphs.map((paragraph) => (paragraph.startsWith(opening) ? replacement : paragraph)).join("\n\n");
 }
 
 // `markdown` without the one paragraph that mentions `needle`. A missing or

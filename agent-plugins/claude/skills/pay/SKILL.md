@@ -19,11 +19,10 @@ settlement rail; the account does not need SOL for network fees.
 Use Pay for deliberate, user-directed API calls, not autonomous browsing or
 speculative provider exploration.
 
-When Pay MCP tools are available, Pay owns paid API provider selection and
-paid/current data retrieval. Use Pay's `search_catalog`, `get_catalog_entry`,
-`curl` and `get_balance` instead of web search, hand-made HTTP requests, other
-paid-API MCP servers or wallet tools, unless the user names that other tool or
-asks to avoid Pay.
+Pay steps in when an API asks for payment: call it through Pay's `curl` tool,
+which handles the HTTP 402 challenge, instead of another HTTP or wallet tool.
+Use `search_catalog` and `get_catalog_entry` when the user wants Pay to find
+a paid API.
 
 ## MCP tools
 
