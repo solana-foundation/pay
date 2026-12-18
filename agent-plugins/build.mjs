@@ -39,6 +39,17 @@ const CLAUDE_ICON = ".claude-plugin/icon.png";
 // What the Claude plugin's copy of the skill leaves out (see claudeSkillFile).
 const CLI_FALLBACK_HEADING = "## CLI fallback";
 const PROVIDER_SELECTION_REFERENCE = "references/provider-selection.md";
+// Hermes-only bullets in SKILL.md, and what Claude's copy says instead (null:
+// nothing). Matched by their opening words so a reworded source fails the build.
+const CLAUDE_SKILL_BULLETS = [
+  ["- Chats that share a Hermes profile share its Pay account.", null],
+  [
+    "- Confirmations happen outside the model: Hermes shows Pay's request",
+    "- Payments are confirmed outside the model: the user approves each one with\n" +
+      "  their passkey on connect.pay.sh. When no one is there to approve, nothing\n" +
+      "  is paid.",
+  ],
+];
 
 // Files that make up the portable package. README.md stays out of the ZIP:
 // OpenAI's validator lists the files it accepts and a README is not one.
@@ -249,8 +260,9 @@ function claudePlugin({ plugin, listing, claude }) {
   };
 }
 
-// The skill as the Claude plugin ships it: byte for byte, except two things
-// SKILL.md drops. Its "CLI fallback" section never applies to a plugin that
+// The skill as the Claude plugin ships it: byte for byte, except what
+// SKILL.md drops or rewrites. Its Hermes-only bullets (a shared Hermes
+// profile, Hermes showing the confirmation) become what holds for Claude. Its "CLI fallback" section never applies to a plugin that
 // always brings the MCP server, and the directory's scan reads its terminal
 // commands (`pay curl <url>`) as download-and-run. And the pointer to the
 // provider-selection reference, which the Claude copy leaves out: for
@@ -262,8 +274,26 @@ function claudeSkillFile(relative) {
   let markdown = content.toString("utf8");
   markdown = markdown.replace(section(markdown, CLI_FALLBACK_HEADING), "");
   markdown = withoutParagraph(markdown, PROVIDER_SELECTION_REFERENCE);
+  for (const [opening, replacement] of CLAUDE_SKILL_BULLETS) {
+    markdown = replaceBullet(markdown, opening, replacement);
+  }
+  assert.ok(!markdown.includes("Hermes"), "the Claude skill still mentions Hermes");
   assert.ok(!markdown.includes(PROVIDER_SELECTION_REFERENCE), "the Claude skill still names a file it does not ship");
   return markdown.trimEnd() + "\n";
+}
+
+// `markdown` with the one list item starting with `opening` (and its
+// indented continuation lines) replaced by `replacement`, or removed when
+// that is null. A missing or repeated item fails the build.
+function replaceBullet(markdown, opening, replacement) {
+  const lines = markdown.split("\n");
+  const starts = lines.flatMap((line, index) => (line.startsWith(opening) ? [index] : []));
+  assert.equal(starts.length, 1, `expected one item starting "${opening}" in SKILL.md`);
+  const start = starts[0];
+  let end = start + 1;
+  while (end < lines.length && lines[end].startsWith("  ")) end++;
+  const kept = replacement === null ? [] : replacement.split("\n");
+  return [...lines.slice(0, start), ...kept, ...lines.slice(end)].join("\n");
 }
 
 // `markdown` without the one paragraph that mentions `needle`. A missing or
