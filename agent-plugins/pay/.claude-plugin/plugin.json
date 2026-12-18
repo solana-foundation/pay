@@ -1,0 +1,29 @@
+{
+  "name": "pay",
+  "displayName": "Pay",
+  "version": "0.2.0",
+  "description": "Discover priced APIs and pay per request (HTTP 402, x402, MPP) through the hosted Pay MCP server, with the pay workflow skill bundled.",
+  "author": {
+    "name": "Solana Foundation",
+    "url": "https://pay.sh"
+  },
+  "homepage": "https://pay.sh",
+  "repository": "https://github.com/solana-foundation/pay",
+  "license": "MIT",
+  "keywords": [
+    "pay",
+    "payments",
+    "x402",
+    "mpp",
+    "http-402",
+    "stablecoin",
+    "usdc",
+    "solana",
+    "mcp"
+  ],
+  "icon": "./assets/logo.png",
+  "documentationUrl": "https://pay.sh",
+  "supportUrl": "https://github.com/solana-foundation/pay/issues",
+  "privacyPolicyUrl": "https://solana.com/privacy",
+  "termsOfServiceUrl": "https://solana.com/tos"
+}

@@ -5,7 +5,8 @@
 //! - `POST /api/approvals/{id}/prepare` returns the transaction to sign,
 //!   exactly as it was built;
 //! - `POST /api/approvals/{id}/sign` takes the wallet's signature over it;
-//! - `POST /api/approvals/{id}/deny` refuses it.
+//! - `POST /api/approvals/{id}/deny` refuses it;
+//! - `GET /api/payments` lists what the owner approved, newest first.
 //!
 //! Every route needs the caller's live Privy sign-in, and only ever touches
 //! approvals of the wallet bound to that user. An approval of another
@@ -72,17 +73,7 @@ impl ApprovalView {
         };
         Self {
             status,
-            payments: approval
-                .payments
-                .iter()
-                .map(|payment| PaymentView {
-                    mint: payment.mint.clone(),
-                    source: payment.source.clone(),
-                    destination: payment.destination.clone(),
-                    amount: payment.amount.to_string(),
-                    decimals: payment.decimals,
-                })
-                .collect(),
+            payments: payment_views(&approval.payments),
             id: approval.id,
             app: approval.app,
             wallet: approval.wallet,
@@ -92,6 +83,36 @@ impl ApprovalView {
             expires_at: approval.expires_at_ms / 1_000,
         }
     }
+}
+
+/// A payment its owner approved, as the activity page sees it.
+#[derive(Debug, Serialize)]
+struct PaidView {
+    id: String,
+    app: App,
+    summary: String,
+    amount_usd_minor: Option<u64>,
+    payments: Vec<PaymentView>,
+    /// Unix seconds.
+    approved_at: u64,
+}
+
+#[derive(Serialize)]
+struct PaymentsView {
+    payments: Vec<PaidView>,
+}
+
+fn payment_views(payments: &[super::inspect::Payment]) -> Vec<PaymentView> {
+    payments
+        .iter()
+        .map(|payment| PaymentView {
+            mint: payment.mint.clone(),
+            source: payment.source.clone(),
+            destination: payment.destination.clone(),
+            amount: payment.amount.to_string(),
+            decimals: payment.decimals,
+        })
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -123,6 +144,28 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<R
         approvals: approvals
             .into_iter()
             .map(|approval| ApprovalView::of(approval, now))
+            .collect(),
+    })))
+}
+
+/// `GET /api/payments`
+pub async fn payments(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let wallet = caller_wallet(&state, &headers).await?;
+    let paid = state.approvals().paid(&wallet).await?;
+    Ok(private(Json(PaymentsView {
+        payments: paid
+            .into_iter()
+            .map(|paid| PaidView {
+                payments: payment_views(&paid.payments),
+                id: paid.id,
+                app: paid.app,
+                summary: paid.summary,
+                amount_usd_minor: paid.amount_usd_minor,
+                approved_at: paid.approved_at_ms / 1_000,
+            })
             .collect(),
     })))
 }

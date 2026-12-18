@@ -9,6 +9,7 @@ use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use std::sync::Arc;
 
 use crate::context::{LocalContext, PayContext};
+use crate::detached::Detached;
 use crate::tools;
 use pay_core::client::fetch::OutboundPolicy;
 
@@ -20,7 +21,16 @@ pub struct PayMcp {
     /// come from remote catalog data, so a hosted server keeps them on the
     /// public internet.
     catalog_outbound: OutboundPolicy,
+    /// Paid calls that answered early with an approval link.
+    detached: Arc<Detached>,
 }
+
+/// Tools the hosted connector never lists or dispatches.
+const HOSTED_DISABLED_TOOLS: &[&str] = &["sell_inference", "create_skill"];
+
+/// Tools only the hosted connector serves: a local server signs with the
+/// user's own key and never answers a paid call early.
+const HOSTED_ONLY_TOOLS: &[&str] = &["get_payment_result"];
 
 impl Default for PayMcp {
     fn default() -> Self {
@@ -38,18 +48,37 @@ impl PayMcp {
     /// A server whose calls are resolved by `context`, with local tools enabled.
     /// Hosted deployments must use [`Self::with_hosted_context`].
     pub fn with_context(context: Arc<dyn PayContext>) -> Self {
-        Self {
+        let mut server = Self {
             tool_router: Self::tool_router(),
             session_cache: Arc::new(tools::curl::SessionCache::default()),
             context,
             catalog_outbound: OutboundPolicy::Unrestricted,
+            detached: Arc::new(Detached::default()),
+        };
+        for tool in HOSTED_ONLY_TOOLS {
+            server.tool_router.disable_route(*tool);
         }
+        server
     }
 
-    /// Hosted connectors cannot launch an inference worker on the user's machine.
-    pub fn with_hosted_context(context: Arc<dyn PayContext>) -> Self {
+    /// Hosted connectors expose only what a remote wallet connection needs:
+    /// no inference worker on the user's machine (`sell_inference`), and no
+    /// provider authoring (`create_skill`), which belongs with the developer's
+    /// code and the local CLI.
+    ///
+    /// `detached` holds paid calls that answered early with an approval
+    /// link. It must be shared by every session of the process: a client may
+    /// collect a result from another MCP session than the call's (Duet does,
+    /// 2026-12-16), and `get_payment_result` checks the payer, not the session.
+    pub fn with_hosted_context(context: Arc<dyn PayContext>, detached: Arc<Detached>) -> Self {
         let mut server = Self::with_context(context);
-        server.tool_router.disable_route("sell_inference");
+        server.detached = detached;
+        for tool in HOSTED_DISABLED_TOOLS {
+            server.tool_router.disable_route(*tool);
+        }
+        for tool in HOSTED_ONLY_TOOLS {
+            server.tool_router.enable_route(tool);
+        }
         server.catalog_outbound = OutboundPolicy::PublicInternetOnly;
         server
     }
@@ -88,7 +117,43 @@ and does not submit the request or payment.
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let scope = self.context.scope(&ctx)?;
-        tools::curl::run(params, ctx.peer, self.session_cache.clone(), scope).await
+        let early = scope.approval.early_answer();
+        let call = tools::curl::run(params, ctx.peer, self.session_cache.clone(), scope);
+        match early {
+            None => call.await,
+            // The payment may wait on an approval this client cannot show:
+            // run it in a task so the tool can answer with the link first.
+            Some(early) => self.detached.run(tokio::spawn(call), early).await,
+        }
+    }
+
+    #[tool(
+        description = r#"Get the response of a paid request that is waiting for the user's approval.
+
+When `curl` answers with an approval link instead of a response, show the user
+the link, then call this with the `id` from that answer. It waits for the user
+to approve or decline (up to about a minute) and returns the original
+request's response, or why the payment did not happen."#
+    )]
+    async fn get_payment_result(
+        &self,
+        Parameters(params): Parameters<tools::get_payment_result::Params>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        if !tools::get_payment_result::is_approval_id(&params.id) {
+            return Err(rmcp::ErrorData::invalid_params(
+                "That is not a payment id.",
+                None,
+            ));
+        }
+        let scope = self.context.scope(&ctx)?;
+        let Some(payer) = scope.approval.payer() else {
+            return Err(rmcp::ErrorData::invalid_params(
+                "No payment waits for approval on this connection.",
+                None,
+            ));
+        };
+        self.detached.collect(&params.id, &payer).await
     }
 
     #[tool(
@@ -265,7 +330,8 @@ impl ServerHandler for PayMcp {
             .with_server_info(
                 rmcp::model::Implementation::new("pay", env!("CARGO_PKG_VERSION"))
                     .with_title("Pay")
-                    .with_website_url("https://pay.sh"),
+                    .with_website_url("https://pay.sh")
+                    .with_icons(pay_icons()),
             )
             .with_instructions(if self.tool_router.has_route("sell_inference") {
                 pay_core::instructions::INSTRUCTIONS
@@ -273,6 +339,20 @@ impl ServerHandler for PayMcp {
                 pay_core::instructions::HOSTED_INSTRUCTIONS
             })
     }
+}
+
+/// pay.sh's icon, so hosts show it instead of a letter. Served by
+/// pay-connect at its public origin (`rust/crates/connect/src/icons.rs`);
+/// an SVG for hosts that scale it, a PNG for those that do not.
+fn pay_icons() -> Vec<rmcp::model::Icon> {
+    vec![
+        rmcp::model::Icon::new("https://mcp.pay.sh/icon.svg")
+            .with_mime_type("image/svg+xml")
+            .with_sizes(vec!["any".to_string()]),
+        rmcp::model::Icon::new("https://mcp.pay.sh/icon-512.png")
+            .with_mime_type("image/png")
+            .with_sizes(vec!["512x512".to_string()]),
+    ]
 }
 
 #[cfg(test)]
@@ -286,6 +366,17 @@ mod tests {
         assert_eq!(info.server_info.name, "pay");
         assert_eq!(info.server_info.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(info.server_info.title.as_deref(), Some("Pay"));
+        let icons = info.server_info.icons.expect("hosts show pay.sh's icon");
+        assert!(
+            icons
+                .iter()
+                .all(|icon| icon.src.starts_with("https://mcp.pay.sh/"))
+        );
+        assert!(
+            icons
+                .iter()
+                .any(|icon| icon.mime_type.as_deref() == Some("image/png"))
+        );
     }
 
     #[test]
@@ -314,10 +405,68 @@ mod tests {
     }
 
     #[test]
+    fn every_hosted_session_shares_one_store_of_early_answers() {
+        let shared: Arc<Detached> = Arc::default();
+        let first = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), shared.clone());
+        let second = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), shared.clone());
+        assert!(Arc::ptr_eq(&first.detached, &second.detached));
+        assert!(Arc::ptr_eq(&first.detached, &shared));
+    }
+
+    #[test]
+    fn only_hosted_servers_collect_early_payment_answers() {
+        let local = PayMcp::new();
+        assert!(!local.tool_router.has_route("get_payment_result"));
+        assert!(local.tool_router.has_route("curl"));
+        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default());
+        assert!(hosted.tool_router.has_route("get_payment_result"));
+        assert!(
+            hosted
+                .tool_router
+                .list_all()
+                .iter()
+                .any(|tool| tool.name == "get_payment_result")
+        );
+    }
+
+    #[test]
+    fn only_local_servers_expose_provider_authoring() {
+        let local = PayMcp::new();
+        assert!(local.tool_router.has_route("create_skill"));
+        assert!(
+            local
+                .get_info()
+                .instructions
+                .unwrap()
+                .contains("create_skill")
+        );
+        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default());
+        assert!(!hosted.tool_router.has_route("create_skill"));
+        assert!(hosted.tool_router.is_disabled("create_skill"));
+        assert!(
+            !hosted
+                .get_info()
+                .instructions
+                .unwrap()
+                .contains("create_skill")
+        );
+        for tool in hosted.tool_router.list_all() {
+            assert_ne!(tool.name, "create_skill");
+            assert!(
+                !tool
+                    .description
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("create_skill")
+            );
+        }
+    }
+
+    #[test]
     fn only_local_servers_expose_inference_selling() {
         let local = PayMcp::new();
         assert!(local.tool_router.has_route("sell_inference"));
-        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()));
+        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default());
         assert!(!hosted.tool_router.has_route("sell_inference"));
         assert!(hosted.tool_router.is_disabled("sell_inference"));
         assert!(
@@ -342,7 +491,7 @@ mod tests {
     #[test]
     fn only_local_servers_fetch_catalog_details_from_local_hosts() {
         assert_eq!(PayMcp::new().catalog_outbound, OutboundPolicy::Unrestricted);
-        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()));
+        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default());
         assert_eq!(hosted.catalog_outbound, OutboundPolicy::PublicInternetOnly);
     }
 

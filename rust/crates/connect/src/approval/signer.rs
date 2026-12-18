@@ -19,7 +19,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use pay_core::keystore::{AuthGate, AuthIntent};
 use pay_core::signer::AuthOverride;
-use pay_mcp::ApprovalPolicy;
+use pay_mcp::{ApprovalPolicy, EarlyAnswer, PendingApproval};
 use rmcp::model::{ElicitRequestParams, ElicitationAction};
 use rmcp::service::{ElicitationMode, Peer, RoleServer};
 use solana_keychain::{SignTransactionResult, SignerError, SolanaSigner, TransactionSigner};
@@ -41,6 +41,9 @@ pub struct Call {
     /// type carries no detail, so the reason travels here and
     /// [`OwnerApproval::failure_note`] hands it to the tool.
     failure: Mutex<Option<String>>,
+    /// Where to tell the tool that the payment waits on a link the client
+    /// cannot show, so it can answer the agent before the owner decides.
+    early: Mutex<Option<tokio::sync::oneshot::Sender<PendingApproval>>>,
 }
 
 struct Announced {
@@ -68,6 +71,20 @@ impl Call {
         SignerError::SigningFailed(why)
     }
 
+    /// Tell the tool, once, that the payment waits on `pending`'s link.
+    /// Nothing happens when the tool did not ask, or was already told.
+    fn announce_pending(&self, pending: PendingApproval) {
+        let sender = self
+            .early
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(sender) = sender {
+            // The tool may have finished already; then there is nobody to tell.
+            let _ = sender.send(pending);
+        }
+    }
+
     fn take_failure(&self) -> Option<String> {
         self.failure
             .lock()
@@ -88,6 +105,8 @@ impl Call {
 /// owner decides each payment. The gate only records what is being asked.
 pub struct OwnerApproval {
     pub call: Arc<Call>,
+    /// The wallet that pays: only its own calls collect a detached result.
+    pub wallet: Pubkey,
 }
 
 impl ApprovalPolicy for OwnerApproval {
@@ -100,6 +119,23 @@ impl ApprovalPolicy for OwnerApproval {
 
     fn failure_note(&self) -> Option<String> {
         self.call.take_failure()
+    }
+
+    fn early_answer(&self) -> Option<EarlyAnswer> {
+        let (sender, pending) = tokio::sync::oneshot::channel();
+        *self
+            .call
+            .early
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sender);
+        Some(EarlyAnswer {
+            payer: self.wallet.to_string(),
+            pending,
+        })
+    }
+
+    fn payer(&self) -> Option<String> {
+        Some(self.wallet.to_string())
     }
 }
 
@@ -168,8 +204,14 @@ impl OwnerSigner {
             peer.supported_elicitation_modes()
                 .contains(&ElicitationMode::Url)
         }) else {
-            // The owner finds the payment on connect.pay.sh, which lists
-            // what is waiting for them.
+            // The client cannot be sent the link while the call waits: hand
+            // it to the tool, which answers the agent with it now and lets
+            // this call finish in the background. The owner can also find
+            // the payment on connect.pay.sh, which lists what is waiting.
+            self.call.announce_pending(PendingApproval {
+                id: id.to_string(),
+                message: pending_message(summary, &self.approval_url(id)),
+            });
             return wait.await.map_err(|error| self.store_failed(error));
         };
         let asked = peer.create_elicitation(ElicitRequestParams::UrlElicitationParams {
@@ -195,6 +237,17 @@ impl OwnerSigner {
             },
         }
     }
+}
+
+/// What the agent shows the user when its client cannot show the link: a
+/// Markdown link, which hosts render as a card, and the deadline.
+fn pending_message(summary: &str, url: &str) -> String {
+    format!(
+        "This payment waits for the wallet owner's approval: {summary}. Show the user this link \
+         now; they approve it with their passkey within {} seconds, or it is cancelled: \
+         [Approve the payment]({url})",
+        APPROVAL_TTL.as_secs()
+    )
 }
 
 impl OwnerSigner {
@@ -334,7 +387,7 @@ mod tests {
                 pages_url: "https://connect.test".to_string(),
                 call: call.clone(),
             }),
-            gate: OwnerApproval { call },
+            gate: OwnerApproval { call, wallet },
             approvals,
         }
     }
@@ -407,6 +460,76 @@ mod tests {
             tx.message, built,
             "the owner signs the payment as built, its blockhash included"
         );
+    }
+
+    #[tokio::test]
+    async fn a_client_without_url_elicitation_gets_the_link_before_the_owner_decides() {
+        let fixture = fixture();
+        let early = fixture
+            .gate
+            .early_answer()
+            .expect("hosted calls can answer early");
+        assert_eq!(early.payer, fixture.signer.wallet.to_string());
+        assert_eq!(fixture.gate.payer().as_deref(), Some(early.payer.as_str()));
+        // No peer: the client cannot be sent a URL elicitation.
+        announce(&fixture, &payment_intent()).unwrap();
+        let mut tx = payment(&fixture.signer.wallet);
+        let link_then_decide = async {
+            let pending = early
+                .pending
+                .await
+                .expect("the link is announced while waiting");
+            // The approval exists and is still undecided when the link goes out.
+            let listed = fixture
+                .approvals
+                .pending(&fixture.signer.wallet.to_string())
+                .await
+                .expect("store");
+            assert!(listed.iter().any(|a| a.id == pending.id), "{listed:?}");
+            owner_decides(&fixture, true).await;
+            pending
+        };
+        let (signed, pending) =
+            tokio::join!(fixture.signer.sign_transaction(&mut tx), link_then_decide);
+        assert!(signed.is_ok(), "the owner approved after seeing the link");
+        let url = format!("https://connect.test/a/{}", pending.id);
+        assert!(
+            pending
+                .message
+                .contains(&format!("[Approve the payment]({url})")),
+            "{}",
+            pending.message
+        );
+        assert!(
+            pending.message.contains("50 seconds"),
+            "{}",
+            pending.message
+        );
+    }
+
+    #[tokio::test]
+    async fn the_link_is_announced_at_most_once_and_only_when_asked() {
+        let fixture = fixture();
+        // Without early_answer the signer has nobody to tell and still works.
+        announce(&fixture, &payment_intent()).unwrap();
+        let mut tx = payment(&fixture.signer.wallet);
+        let (signed, ()) = tokio::join!(
+            fixture.signer.sign_transaction(&mut tx),
+            owner_decides(&fixture, true)
+        );
+        assert!(signed.is_ok());
+
+        let early = fixture.gate.early_answer().expect("asked");
+        let pending = PendingApproval {
+            id: "first".to_string(),
+            message: "m".to_string(),
+        };
+        fixture.signer.call.announce_pending(pending.clone());
+        fixture.signer.call.announce_pending(PendingApproval {
+            id: "second".to_string(),
+            message: "m".to_string(),
+        });
+        assert_eq!(early.pending.await.expect("sent"), pending);
     }
 
     #[tokio::test]

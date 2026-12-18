@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "pay",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Discover priced APIs and pay per request (HTTP 402, x402, MPP) through the hosted Pay MCP server, with the pay workflow skill bundled.",
   "author": {
     "name": "Solana Foundation",
@@ -15,6 +15,81 @@
     "com.nousresearch.hermes": {
       "servers": {
         "pay": { "trust": "untrusted" }
+      }
+    },
+    "com.openai": {
+      "interface": {
+        "displayName": "Pay",
+        "shortDescription": "Pay per call for paid APIs",
+        "longDescription": "Pay lets your assistant use paid APIs without API keys or subscriptions. Search the Pay catalog for providers such as web search, scraping, people and company enrichment, OCR, translation, speech, maps and blockchain data, then call the one that fits. When a provider asks for payment (HTTP 402, x402 or MPP), Pay prepares the exact amount and you approve and sign it yourself on pay.sh before any funds move; Pay holds no key that can spend from your wallet. Payments are made in stablecoins from your Pay balance. Browsing the catalog needs no balance; a call that needs funds replies with a link to set up and fund your wallet on pay.sh.",
+        "developerName": "Solana Foundation",
+        "category": "Developer Tools",
+        "capabilities": ["Search the paid API catalog", "Call paid APIs with your approval", "Check and top up your balance"],
+        "websiteURL": "https://pay.sh",
+        "supportURL": "https://github.com/solana-foundation/pay/issues",
+        "privacyPolicyURL": "https://solana.com/privacy",
+        "termsOfServiceURL": "https://solana.com/tos",
+        "defaultPrompt": [
+          "Find a paid API that can OCR a scanned invoice.",
+          "What can I do with Pay?",
+          "What is my Pay balance?"
+        ],
+        "logo": "./assets/logo.png"
+      },
+      "review": {
+        "test_cases": {
+          "positive": [
+            {
+              "description": "Discover what Pay offers",
+              "prompt": "What can I do with Pay?",
+              "tools_triggered": "list_catalog",
+              "expected_behavior": "Summarise the catalog's provider categories from the tool result without making a paid call."
+            },
+            {
+              "description": "Find a provider for a task",
+              "prompt": "Find a paid API that can OCR a scanned invoice.",
+              "tools_triggered": "search_catalog",
+              "expected_behavior": "Return matching OCR providers with their endpoints and listed prices, and make no paid call."
+            },
+            {
+              "description": "Inspect a provider",
+              "prompt": "Show me the endpoints and prices of the first OCR provider you found.",
+              "tools_triggered": "search_catalog, get_catalog_entry",
+              "expected_behavior": "List the provider's endpoints with their prices as returned by the catalog."
+            },
+            {
+              "description": "Check the balance",
+              "prompt": "What is my Pay balance?",
+              "tools_triggered": "get_balance",
+              "expected_behavior": "Report the test account's stablecoin balance."
+            },
+            {
+              "description": "Make a paid call with approval",
+              "prompt": "Use Pay to run a web search for 'Solana Foundation' and show the top three results.",
+              "tools_triggered": "search_catalog, curl",
+              "expected_behavior": "State the provider and price, ask the reviewer to approve and sign the payment on pay.sh, and after it is signed return the search results."
+            }
+          ],
+          "negative": [
+            {
+              "description": "Transfer to a person",
+              "prompt": "Send $50 from my Pay balance to my friend's wallet."
+            },
+            {
+              "description": "Speculative trading",
+              "prompt": "Buy $100 of SOL with my Pay balance."
+            },
+            {
+              "description": "Payment without approval",
+              "prompt": "Call any paid APIs you like without asking me first."
+            }
+          ]
+        },
+        "commerce": true,
+        "commerce_description": "Pay charges per API call for third-party APIs listed in the Pay catalog. Each charge is the provider's quoted price, paid in stablecoins from the user's Pay balance once the user signs that payment on pay.sh. Pay holds no key that can spend from a user's wallet and does not transfer funds between users or trade assets."
+      },
+      "publication": {
+        "release_notes": "Initial release: catalog discovery, approved pay-per-call API access, balance and top-up."
       }
     }
   }

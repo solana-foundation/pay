@@ -11,3 +11,9 @@ The local MCP server also exposes `sell_inference`.
 - For selling inference, earning with the agent, or "how do I get funds
   without paying", call `sell_inference`. Its `status`, `reprice`, and `stop`
   actions manage the endpoint.
+
+# Provider Authoring
+
+The local MCP server also exposes `create_skill`.
+
+- Provider authoring or review: call `create_skill({content})`.
