@@ -32,8 +32,12 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 const PLUGIN_DIR_RELATIVE = "agent-plugins/pay";
 const PLUGIN_DIR = path.join(REPO_ROOT, PLUGIN_DIR_RELATIVE);
 const CLAUDE_DIR_RELATIVE = "agent-plugins/claude";
-// Where Claude's plugin directory looks for a listing icon.
+// Where Claude's plugin directory finds the listing icon without an `icon`
+// field: a square PNG, 512 to 2048 px. The portal takes it once, at the
+// first save or submission.
 const CLAUDE_ICON = ".claude-plugin/icon.png";
+// The skill section the Claude plugin's copy leaves out (see claudeSkillFile).
+const CLI_FALLBACK_HEADING = "## CLI fallback";
 
 // Files that make up the portable package. README.md stays out of the ZIP:
 // OpenAI's validator lists the files it accepts and a README is not one.
@@ -194,7 +198,7 @@ function derivedFiles(source) {
   const claude = (relative) => `${CLAUDE_DIR_RELATIVE}/${relative}`;
   const skills = packageFiles()
     .filter((relative) => relative.startsWith("skills/"))
-    .map((relative) => [claude(relative), fs.readFileSync(path.join(PLUGIN_DIR, relative))]);
+    .map((relative) => [claude(relative), claudeSkillFile(relative)]);
   return [
     [".claude-plugin/marketplace.json", json(claudeMarketplace(source))],
     [`${PLUGIN_DIR_RELATIVE}/mcp_config.json`, json(antigravityMcp(source))],
@@ -221,6 +225,10 @@ function claudeMarketplace({ plugin }) {
   };
 }
 
+// Only fields Claude Code reads. In the manifest, the directory's listing
+// fields (icon and the documentation, support, privacy and terms URLs) are
+// each a lint warning, since released Claude Code builds ignore them. The
+// directory finds the icon at CLAUDE_ICON and the links in the README.
 function claudePlugin({ plugin, listing }) {
   return {
     name: plugin.name,
@@ -232,12 +240,19 @@ function claudePlugin({ plugin, listing }) {
     repository: plugin.repository,
     license: plugin.license,
     keywords: plugin.keywords,
-    icon: `./${CLAUDE_ICON}`,
-    documentationUrl: plugin.homepage,
-    supportUrl: listing.supportURL,
-    privacyPolicyUrl: listing.privacyPolicyURL,
-    termsOfServiceUrl: listing.termsOfServiceURL,
   };
+}
+
+// The skill as the Claude plugin ships it: byte for byte, except that the
+// main SKILL.md drops its "CLI fallback" section. The plugin always brings
+// the MCP server, so the fallback never applies there, and the directory's
+// scan reads its terminal commands (`pay curl <url>`) as download-and-run.
+function claudeSkillFile(relative) {
+  const content = fs.readFileSync(path.join(PLUGIN_DIR, relative));
+  if (path.basename(relative) !== "SKILL.md") return content;
+  const markdown = content.toString("utf8");
+  const fallback = section(markdown, CLI_FALLBACK_HEADING);
+  return markdown.replace(fallback, "").trimEnd() + "\n";
 }
 
 // The directory shows the README as the listing description: the plugin's
@@ -265,7 +280,13 @@ and bundles the \`pay\` skill. Sign in to Pay when Claude asks.
 
 ${disclosure}
 
-Source and other AI hosts: ${plugin.repository}/tree/main/${PLUGIN_DIR_RELATIVE}
+## Links
+
+- [Documentation](${plugin.homepage})
+- [Support](${listing.supportURL})
+- [Privacy](${listing.privacyPolicyURL})
+- [Terms](${listing.termsOfServiceURL})
+- [Source and other AI hosts](${plugin.repository}/tree/main/${PLUGIN_DIR_RELATIVE})
 `;
 }
 

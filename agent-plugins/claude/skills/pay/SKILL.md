@@ -83,21 +83,3 @@ resolving ties, or estimating cost.
   of credentials.
 - Confirmations happen outside the model: Hermes shows Pay's request to the
   user, and under cron or other unattended runs it declines.
-
-## CLI fallback
-
-If no Pay MCP tools are connected but the `pay` CLI is on `PATH` and
-configured, run it through the terminal:
-
-| Command | Purpose |
-|---|---|
-| `pay skills search "<task>"` | Find providers for a task |
-| `pay skills show <service>` | Endpoints, prices and usage |
-| `pay whoami` | Active account and balances |
-| `pay curl <url>` | Request, handling payment challenges |
-| `pay curl <url> --request POST --data '<json>'` | Paid-capable POST |
-| `pay topup` | Fund the account |
-
-`pay curl -i` is not a no-spend probe: it can pay just like `pay curl`. Read
-prices from the catalog instead. Ask the user to run `pay setup` themselves,
-outside the agent session.

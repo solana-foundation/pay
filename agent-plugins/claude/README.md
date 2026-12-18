@@ -31,4 +31,10 @@ and bundles the `pay` skill. Sign in to Pay when Claude asks.
   and are not covered by the pinned commit.
 - **No telemetry** is sent by the plugin.
 
-Source and other AI hosts: https://github.com/solana-foundation/pay/tree/main/agent-plugins/pay
+## Links
+
+- [Documentation](https://pay.sh)
+- [Support](https://github.com/solana-foundation/pay/issues)
+- [Privacy](https://solana.com/privacy)
+- [Terms](https://solana.com/tos)
+- [Source and other AI hosts](https://github.com/solana-foundation/pay/tree/main/agent-plugins/pay)

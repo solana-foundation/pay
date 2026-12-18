@@ -20,10 +20,5 @@
     "usdc",
     "solana",
     "mcp"
-  ],
-  "icon": "./.claude-plugin/icon.png",
-  "documentationUrl": "https://pay.sh",
-  "supportUrl": "https://github.com/solana-foundation/pay/issues",
-  "privacyPolicyUrl": "https://solana.com/privacy",
-  "termsOfServiceUrl": "https://solana.com/tos"
+  ]
 }
