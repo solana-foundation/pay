@@ -98,7 +98,7 @@ async function createApp() {
   const recipient = process.env.RECIPIENT || feePayerSigner.pubkey;
 
   // Bootstrap fee payer on surfnet via cheatcodes (best-effort)
-  await bootstrap(feePayerSigner.pubkey).catch(() => {});
+  await bootstrap(feePayerSigner.pubkey);
 
   // ── MPP setup (pay-kit) ──
   // Challenges embed a `confirmed` blockhash and the co-signed transaction is
@@ -487,29 +487,41 @@ async function createApp() {
 
 // ── Surfnet bootstrap ──
 
+// Best-effort, as only surfnet has these methods. The calls do not depend on
+// each other: without its token account the recipient cannot be paid at all,
+// so a slow first call must not keep the second from being sent.
 async function bootstrap(address: string) {
-  const rpc = (method: string, params: any[]) =>
-    fetch(RPC_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-      signal: AbortSignal.timeout(5000),
-    }).then((r) => r.json() as Promise<any>);
+  const rpc = async (method: string, params: any[]) => {
+    try {
+      const response = await fetch(RPC_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        // The public sandbox has been seen to take 17s.
+        signal: AbortSignal.timeout(30_000),
+      });
+      const { error } = (await response.json()) as any;
+      if (error) throw new Error(error.message);
+    } catch (err: any) {
+      console.warn(`bootstrap: ${method} failed: ${err.message}`);
+    }
+  };
 
-  await rpc("surfnet_setAccount", [
-    address,
-    {
-      lamports: 100_000_000_000,
-      data: "",
-      executable: false,
-      owner: "11111111111111111111111111111111",
-    },
-  ]);
-
-  await rpc("surfnet_setTokenAccount", [
-    address,
-    USDC_MINT,
-    { amount: 1_000_000_000 },
+  await Promise.all([
+    rpc("surfnet_setAccount", [
+      address,
+      {
+        lamports: 100_000_000_000,
+        data: "",
+        executable: false,
+        owner: "11111111111111111111111111111111",
+      },
+    ]),
+    rpc("surfnet_setTokenAccount", [
+      address,
+      USDC_MINT,
+      { amount: 1_000_000_000 },
+    ]),
   ]);
 }
 
