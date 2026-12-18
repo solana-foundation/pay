@@ -1693,12 +1693,7 @@ pub(crate) async fn approve_with_privy(
     // only a passkey has no email or phone to reach its owner, and connects
     // nothing until it adds one. The page links one and approves again.
     if !account.has_contact {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "contact_required",
-            "Add an email address or a phone number to your account on connect.pay.sh, then \
-             approve again.",
-        ));
+        return Err(contact_required());
     }
     let mut current = account.wallet;
     if let Some(existing) = state.tenants().get(&subject).await? {
@@ -1760,9 +1755,13 @@ pub(crate) async fn approve_with_privy(
         let confirmed = privy
             .account(&identity.user_id)
             .await
-            .map_err(provider_error)?
-            .wallet;
-        if confirmed.as_ref() != Some(&wallet) {
+            .map_err(provider_error)?;
+        // The contact check holds at binding time too: it may have been
+        // removed while we waited.
+        if !confirmed.has_contact {
+            return Err(contact_required());
+        }
+        if confirmed.wallet.as_ref() != Some(&wallet) {
             tracing::warn!(%subject, wallet = %wallet.id, "privy wallet changed during provisioning");
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
@@ -1785,6 +1784,17 @@ pub(crate) async fn approve_with_privy(
         subject,
         session: identity.session,
     })
+}
+
+/// The answer to an account with neither an email nor a phone: the page links
+/// one and approves again.
+fn contact_required() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "contact_required",
+        "Add an email address or a phone number to your account on connect.pay.sh, then approve \
+         again.",
+    )
 }
 
 /// Count what the wallet already spent today before it can sign here.
@@ -4299,6 +4309,31 @@ mod tests {
             let refused_again =
                 post_json_with(&app, &approve_path(&again), json!({}), None, Some(&token)).await;
             assert_eq!(refused_again.json()["error"], "contact_required");
+        }
+
+        #[tokio::test]
+        async fn a_contact_removed_while_the_wallet_is_prepared_binds_nothing() {
+            let (app, state, fake, mock) = privy_app().await;
+            // The first read sees the email; the confirming read, after the
+            // wallet history is seeded, finds it removed.
+            mock.contact_reads
+                .store(1, std::sync::atomic::Ordering::SeqCst);
+            let client_id = register_grok(&app).await;
+            let request_id = start_authorization(&app, &client_id, None).await;
+            let token = fake.token_for(USER);
+
+            let refused = post_json_with(
+                &app,
+                &approve_path(&request_id),
+                json!({}),
+                None,
+                Some(&token),
+            )
+            .await;
+            assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+            assert_eq!(refused.json()["error"], "contact_required");
+            let subject = crate::privy::subject_for_user(USER);
+            assert!(state.tenants().get(&subject).await.unwrap().is_none());
         }
 
         #[tokio::test]

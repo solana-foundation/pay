@@ -1145,6 +1145,10 @@ pub(crate) mod tests {
         pub browser_creates_wallets: std::sync::atomic::AtomicBool,
         /// Users who signed up with only a passkey: no email or phone.
         pub passkey_only: Mutex<std::collections::BTreeSet<String>>,
+        /// When non-zero, how many user reads still show a contact; after
+        /// that every user reads as passkey-only (a contact removed between
+        /// two reads).
+        pub contact_reads: std::sync::atomic::AtomicUsize,
     }
 
     /// Mock Privy users and wallets API on an ephemeral port.
@@ -1161,7 +1165,20 @@ pub(crate) mod tests {
                 let wallet_id = format!("w_{}", wallets.len() + 1);
                 wallets.insert(id.clone(), (wallet_id, vec![]));
             }
-            let contact = if s.passkey_only.lock().unwrap().contains(&id) {
+            let lost = s
+                .contact_reads
+                .fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| match left {
+                        0 => None,
+                        1 => Some(usize::MAX),
+                        usize::MAX => Some(usize::MAX),
+                        n => Some(n - 1),
+                    },
+                )
+                .is_ok_and(|before| before == usize::MAX);
+            let contact = if lost || s.passkey_only.lock().unwrap().contains(&id) {
                 json!({ "type": "passkey", "credential_id": "cred_1" })
             } else {
                 json!({ "type": "email", "address": "a@b.c" })
