@@ -377,6 +377,38 @@ mod tests {
         assert_eq!(intent.amount_minor_units(), Some(13));
     }
 
+    /// The spending policy reads its amount back from the approval text, so
+    /// the text must carry every base unit: the policy amount is the real
+    /// cost rounded up to its 1/10,000-dollar unit, never down.
+    #[test]
+    fn spending_policy_amount_is_the_exact_cost_rounded_up_for_every_amount() {
+        // Every amount up to two cents covers each sub-cent rounding step of
+        // a 6-decimal coin; the large ones cover u64 bounds.
+        const SWEEP_BASE_UNITS_MAX: u64 = 20_000;
+        let large = [
+            999_999,
+            1_000_001,
+            123_456_789,
+            9_007_199_254_740_993,
+            u64::MAX / 10_000,
+        ];
+        for coin in pay_types::Stablecoin::ALL {
+            let scale = 10u128.pow(u32::from(coin.decimals()));
+            for base in (0..=SWEEP_BASE_UNITS_MAX).chain(large) {
+                let shown = payment_display_amount(&base.to_string(), coin.symbol(), None).unwrap();
+                let intent =
+                    crate::keystore::AuthIntent::authorize_payment_details(&shown, "api", "op");
+                let expected = (u128::from(base) * 10_000).div_ceil(scale);
+                assert_eq!(
+                    intent.amount_minor_units().map(u128::from),
+                    Some(expected),
+                    "{} {base} base units shown as {shown}",
+                    coin.symbol()
+                );
+            }
+        }
+    }
+
     #[test]
     fn other_assets_name_their_unit_and_carry_no_usd_value() {
         let mint = "Mint111111111111111111111111111111111111111";
