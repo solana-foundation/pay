@@ -3,6 +3,7 @@ name = "mcp-wallet"
 description = "Provider-neutral programmatic wallet MCP with typed drivers"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
