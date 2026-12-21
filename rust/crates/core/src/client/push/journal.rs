@@ -448,10 +448,11 @@ fn fee_payer_mode_label(mode: FeePayerMode) -> &'static str {
     }
 }
 
-/// Load every event from a journal file, tolerating exactly one truncated
-/// final line without a newline (the crash-mid-write case), but rejecting
-/// complete corrupted records and non-monotonic sequence numbers anywhere
-/// in the file.
+/// Load every event from a journal file. A final line without a newline is
+/// an append that crashed mid-write: a cut-short record is removed, and a
+/// complete one is kept and given its newline, so the next append starts a
+/// line of its own. Corrupted records and non-monotonic sequence numbers
+/// anywhere in the file are rejected.
 pub fn load_events(path: &Path) -> Result<Vec<JournalEvent>> {
     if !path.exists() {
         return Ok(Vec::new());
@@ -464,6 +465,7 @@ pub fn load_events(path: &Path) -> Result<Vec<JournalEvent>> {
     let last_index = lines.len().saturating_sub(1);
     let mut offset = 0usize;
     let mut truncate_at = None;
+    let mut needs_newline = false;
     for (index, raw_line) in lines.iter().enumerate() {
         let text = std::str::from_utf8(raw_line);
         if let Err(error) = text
@@ -481,10 +483,17 @@ pub fn load_events(path: &Path) -> Result<Vec<JournalEvent>> {
             offset += raw_line.len();
             continue;
         }
+        let is_final_without_newline = index == last_index && !raw_line.ends_with(b"\n");
         match serde_json::from_slice::<JournalEvent>(raw_line) {
-            Ok(event) => events.push(event),
+            Ok(event) => {
+                // A crash landed the record but not its newline. Keep the
+                // record, and end its line before the next append would
+                // merge into it.
+                needs_newline = is_final_without_newline;
+                events.push(event);
+            }
             Err(e) => {
-                if index == last_index && !raw_line.ends_with(b"\n") && e.is_eof() {
+                if is_final_without_newline && e.is_eof() {
                     // Only an unfinished final record can be discarded.
                     // `offset` counts bytes, including multibyte history.
                     truncate_at = Some(offset);
@@ -511,6 +520,26 @@ pub fn load_events(path: &Path) -> Result<Vec<JournalEvent>> {
         }
     }
 
+    assert!(
+        !(needs_newline && truncate_at.is_some()),
+        "only the final line can be repaired or truncated"
+    );
+    if needs_newline {
+        // Validate all history first, as for truncation.
+        OpenOptions::new()
+            .append(true)
+            .open(path)
+            .and_then(|mut file| {
+                file.write_all(b"\n")?;
+                file.sync_data()
+            })
+            .map_err(|error| {
+                Error::Config(format!(
+                    "failed to end the final journal line in {}: {error}",
+                    path.display()
+                ))
+            })?;
+    }
     if let Some(offset) = truncate_at {
         // Validate all history before changing the file, then durably remove
         // the partial bytes before an append-mode writer can reopen it.
@@ -911,6 +940,36 @@ mod tests {
     }
 
     #[test]
+    fn open_existing_ends_a_complete_final_record_missing_its_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.jsonl");
+        let mut journal = Journal::create_new(path.clone()).unwrap();
+        let first = journal
+            .append_chunk_prepared(0, vec![2], "memo".into())
+            .unwrap();
+        drop(journal);
+
+        // The crash landed every byte of the next record but its newline.
+        let second = signed_event(1, first.sequence + 1, 1_000);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(serde_json::to_string(&second).unwrap().as_bytes())
+            .unwrap();
+        drop(file);
+
+        let (mut resumed, events) = Journal::open_existing(path.clone()).unwrap();
+        assert_eq!(events, vec![first.clone(), second.clone()]);
+        assert!(std::fs::read(&path).unwrap().ends_with(b"}\n"));
+
+        // Without the repair this append would share the record's line and
+        // the journal would no longer load.
+        let third = resumed
+            .append_chunk_prepared(2, vec![4], "memo".into())
+            .unwrap();
+        assert_eq!(third.sequence, second.sequence + 1);
+        assert_eq!(load_events(&path).unwrap(), vec![first, second, third]);
+    }
+
+    #[test]
     fn load_events_rejects_newline_terminated_partial_records() {
         for tail in [b"{\"sequence\":\n".as_slice(), b"{\"memo\":\"\xe4\xb8\n"] {
             let dir = tempfile::tempdir().unwrap();
@@ -963,7 +1022,7 @@ mod tests {
     }
 
     #[test]
-    fn load_events_preserves_complete_final_record_without_newline() {
+    fn load_events_keeps_and_terminates_a_complete_final_record_without_newline() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("run.jsonl");
         let event = signed_event(0, 1, 1_000);
@@ -971,7 +1030,9 @@ mod tests {
         std::fs::write(&path, &contents).unwrap();
 
         assert_eq!(load_events(&path).unwrap(), vec![event]);
-        assert_eq!(std::fs::read(&path).unwrap(), contents);
+        let mut terminated = contents;
+        terminated.push(b'\n');
+        assert_eq!(std::fs::read(&path).unwrap(), terminated);
     }
 
     #[test]
