@@ -12,13 +12,17 @@ import {
     compileTransaction,
     createTransactionMessage,
     getBase64EncodedWireTransaction,
+    isAdvanceNonceAccountInstruction,
     pipe,
+    setTransactionMessageComputeUnitLimit,
+    setTransactionMessageComputeUnitPrice,
     setTransactionMessageConfig,
     setTransactionMessageFeePayer,
 } from '@solana/kit';
 import type { ClientWithRpc, ClientWithRpcSubscriptions } from '@solana/plugin-interfaces';
 import type { LogsNotificationsApi } from '@solana/rpc-subscriptions-api';
 
+import { COMPUTE_BUDGET_PROGRAM_ADDRESS } from '../constants.js';
 import { createQR, createQROptions } from '../createQR.js';
 import type { TransactionRequestURLFields, TransferRequestURLFields } from '../encodeURL.js';
 import { encodeURL } from '../encodeURL.js';
@@ -47,6 +51,13 @@ export interface BuildTransactionOptions {
     version?: TransactionVersion;
     /** Message-level resource limits and priority fee. Only valid for version 1. */
     config?: V1TransactionConfig;
+    /** Prepend a compute budget to a legacy or v0 payment. Omit when supplying budget instructions directly. */
+    computeBudget?: {
+        /** Requested compute units, from 1 to 1,400,000. */
+        computeUnitLimit: number;
+        /** Price per compute unit in micro-lamports. */
+        computeUnitPriceMicroLamports: bigint;
+    };
 }
 
 /** Methods added to a client by the merchant plugin. */
@@ -108,11 +119,14 @@ export function solanaPayMerchant() {
                 instructions: Instruction[],
                 options?: BuildTransactionOptions,
             ): string {
-                const { version = 0, config } = options ?? {};
+                const { version = 0, config, computeBudget } = options ?? {};
                 if (config && version !== 1) {
                     throw new Error('buildTransaction config is only valid for version 1 transactions');
                 }
                 if (version === 1) {
+                    if (computeBudget !== undefined) {
+                        throw new Error('Use config instead of computeBudget for version 1 transactions');
+                    }
                     const tx = pipe(
                         createTransactionMessage({ version: 1 }),
                         m => setTransactionMessageFeePayer(feePayer, m),
@@ -121,11 +135,30 @@ export function solanaPayMerchant() {
                     );
                     return getBase64EncodedWireTransaction(compileTransaction(tx));
                 }
-                const tx = pipe(
-                    createTransactionMessage({ version }),
-                    m => setTransactionMessageFeePayer(feePayer, m),
-                    m => appendTransactionMessageInstructions(instructions, m),
-                );
+                let message = setTransactionMessageFeePayer(feePayer, createTransactionMessage({ version }));
+                if (computeBudget !== undefined) {
+                    const { computeUnitLimit, computeUnitPriceMicroLamports } = computeBudget;
+                    if (!Number.isInteger(computeUnitLimit) || computeUnitLimit < 1 || computeUnitLimit > 1_400_000) {
+                        throw new RangeError('computeUnitLimit must be an integer between 1 and 1,400,000');
+                    }
+                    if (
+                        typeof computeUnitPriceMicroLamports !== 'bigint' ||
+                        computeUnitPriceMicroLamports < 0n ||
+                        computeUnitPriceMicroLamports > 0xffff_ffff_ffff_ffffn
+                    ) {
+                        throw new RangeError('computeUnitPriceMicroLamports must be an unsigned 64-bit bigint');
+                    }
+                    if (instructions.some(ix => ix.programAddress === COMPUTE_BUDGET_PROGRAM_ADDRESS)) {
+                        throw new Error('Cannot combine computeBudget with explicit Compute Budget instructions');
+                    }
+                    if (instructions[0] && isAdvanceNonceAccountInstruction(instructions[0])) {
+                        throw new Error('Cannot prepend computeBudget before a nonce advance');
+                    }
+                    // Kit appends these instructions. Set both before adding the payment so the transfer stays last.
+                    message = setTransactionMessageComputeUnitLimit(computeUnitLimit, message);
+                    message = setTransactionMessageComputeUnitPrice(computeUnitPriceMicroLamports, message);
+                }
+                const tx = appendTransactionMessageInstructions(instructions, message);
                 return getBase64EncodedWireTransaction(compileTransaction(tx));
             },
         };

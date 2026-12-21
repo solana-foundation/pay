@@ -101,6 +101,16 @@ describe('solanaPayMerchant plugin', () => {
             };
         }
 
+        function decodeInstructions(base64: string) {
+            const bytes = getBase64Encoder().encode(base64);
+            const transaction = getTransactionDecoder().decode(bytes);
+            const compiledMessage = getCompiledTransactionMessageDecoder().decode(transaction.messageBytes);
+            return decompileTransactionMessage(compiledMessage as any).instructions;
+        }
+
+        const computeBudgetProgram = address('ComputeBudget111111111111111111111111111111');
+        const recentBlockhashesSysvar = address('SysvarRecentB1ockHashes11111111111111111111');
+
         it('should return a base64 string', () => {
             const extended = solanaPayMerchant()(createMockClient());
             const result = extended.pay.buildTransaction(feePayer, [createMockInstruction()]);
@@ -188,6 +198,101 @@ describe('solanaPayMerchant plugin', () => {
                     config: { computeUnitLimit: 200_000 },
                 }),
             ).toThrow('only valid for version 1');
+        });
+
+        it('should prepend a limit and micro-lamport price without mutating caller instructions', () => {
+            const extended = solanaPayMerchant()(createMockClient());
+            const instructions = [
+                createMockInstruction(new Uint8Array([7])),
+                createMockInstruction(new Uint8Array([8])),
+            ];
+            const original = structuredClone(instructions);
+
+            const base64 = extended.pay.buildTransaction(feePayer, instructions, {
+                computeBudget: { computeUnitLimit: 200_000, computeUnitPriceMicroLamports: 5_000n },
+            });
+            const decoded = decodeInstructions(base64);
+
+            expect(decoded).toHaveLength(4);
+            expect(decoded[0].programAddress).toBe(computeBudgetProgram);
+            expect(decoded[0].data).toEqual(new Uint8Array([2, 0x40, 0x0d, 3, 0]));
+            expect(decoded[1].programAddress).toBe(computeBudgetProgram);
+            expect(decoded[1].data).toEqual(new Uint8Array([3, 0x88, 0x13, 0, 0, 0, 0, 0, 0]));
+            expect(decoded[2].data).toEqual(new Uint8Array([7]));
+            expect(decoded[3].data).toEqual(new Uint8Array([8]));
+            expect(instructions).toEqual(original);
+        });
+
+        it.each(['legacy', 0] as const)('should support the explicit %s transaction version', version => {
+            const extended = solanaPayMerchant()(createMockClient());
+
+            const base64 = extended.pay.buildTransaction(feePayer, [createMockInstruction()], {
+                version,
+                computeBudget: { computeUnitLimit: 1_400_000, computeUnitPriceMicroLamports: 0n },
+            });
+
+            expect(decodeInstructions(base64)).toHaveLength(3);
+        });
+
+        it('should reject a compute budget for a version 1 transaction', () => {
+            const extended = solanaPayMerchant()(createMockClient());
+
+            expect(() =>
+                extended.pay.buildTransaction(feePayer, [createMockInstruction()], {
+                    version: 1,
+                    computeBudget: { computeUnitLimit: 200_000, computeUnitPriceMicroLamports: 1n },
+                }),
+            ).toThrow();
+        });
+
+        it('should reject caller-supplied compute budget and durable nonce instructions', () => {
+            const extended = solanaPayMerchant()(createMockClient());
+            const suppliedBudget: Instruction = {
+                programAddress: computeBudgetProgram,
+                data: new Uint8Array([2, 1, 0, 0, 0]),
+            };
+
+            const nonceInstruction: Instruction = {
+                programAddress,
+                accounts: [
+                    { address: feePayer, role: 1 /* WRITABLE */ },
+                    { address: recentBlockhashesSysvar, role: 0 /* READONLY */ },
+                    { address: feePayer, role: 2 /* READONLY_SIGNER */ },
+                ],
+                data: new Uint8Array([4, 0, 0, 0]),
+            };
+
+            expect(() =>
+                extended.pay.buildTransaction(feePayer, [suppliedBudget], {
+                    version: 0,
+                    computeBudget: { computeUnitLimit: 200_000, computeUnitPriceMicroLamports: 1n },
+                }),
+            ).toThrow();
+            expect(() =>
+                extended.pay.buildTransaction(feePayer, [nonceInstruction], {
+                    version: 0,
+                    computeBudget: { computeUnitLimit: 200_000, computeUnitPriceMicroLamports: 1n },
+                }),
+            ).toThrow();
+        });
+
+        it.each([
+            { computeUnitLimit: 0, computeUnitPriceMicroLamports: 1n },
+            { computeUnitLimit: 1_400_001, computeUnitPriceMicroLamports: 1n },
+            { computeUnitLimit: 1.5, computeUnitPriceMicroLamports: 1n },
+            { computeUnitLimit: 200_000, computeUnitPriceMicroLamports: -1n },
+            { computeUnitLimit: 200_000, computeUnitPriceMicroLamports: 18_446_744_073_709_551_616n },
+            { computeUnitLimit: 200_000 } as any,
+            { computeUnitPriceMicroLamports: 1n } as any,
+        ])('should reject malformed or out-of-range compute budget %#', computeBudget => {
+            const extended = solanaPayMerchant()(createMockClient());
+
+            expect(() =>
+                extended.pay.buildTransaction(feePayer, [createMockInstruction()], {
+                    version: 0,
+                    computeBudget,
+                }),
+            ).toThrow();
         });
     });
 });
