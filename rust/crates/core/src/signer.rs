@@ -157,7 +157,11 @@ pub fn load_signer(source: &str) -> Result<MemorySigner> {
 
 /// Load a signer for a payment, prefixing rejection errors with the amount
 /// (e.g. "$0.10 payment authorization was rejected by user at Apple Keychain").
-pub fn load_signer_for_payment(source: &str, amount: &str, desc: &str) -> Result<MemorySigner> {
+pub fn load_signer_for_payment(
+    source: &str,
+    amount: &crate::keystore::PaymentAmount,
+    desc: &str,
+) -> Result<MemorySigner> {
     let intent = AuthIntent::authorize_payment(amount, desc);
     load_signer_with_intent(source, &intent).map_err(|e| match e {
         Error::PaymentRejected(where_) => {
@@ -382,11 +386,17 @@ pub fn load_signer_for_network_payment(
     network: &str,
     store: &dyn AccountsStore,
     account_override: Option<&str>,
-    amount: &str,
+    amount: &crate::keystore::PaymentAmount,
     desc: &str,
 ) -> Result<(ResolvedSigner, Option<ResolvedEphemeral>)> {
     let intent = AuthIntent::authorize_payment(amount, desc);
-    load_signer_for_network_payment_with_intent(network, store, account_override, amount, &intent)
+    load_signer_for_network_payment_with_intent(
+        network,
+        store,
+        account_override,
+        &amount.to_string(),
+        &intent,
+    )
 }
 
 pub fn load_signer_for_network_payment_with_intent(

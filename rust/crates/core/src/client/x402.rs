@@ -309,7 +309,7 @@ pub fn build_payment_for_attempt(
             &network,
             store,
             account_override,
-            &amount,
+            &amount.to_string(),
             &intent,
             auth_override,
         )?;
@@ -525,11 +525,7 @@ fn prepare_channel_payment(
     auth_override: crate::signer::AuthOverride,
     cached_signer: Option<std::sync::Arc<crate::signer::ResolvedSigner>>,
 ) -> Result<ChannelPaymentSetup> {
-    // The escrow framing must not be folded into the amount string: a prefixed
-    // value like "channel escrow: $25.00" is unparseable by
-    // `PaymentLimit::from_amount`, which would drop the amount-specific spend
-    // limit and fall back to the generic authorization action. Keep the amount
-    // canonical and carry the escrow context in the intent kind instead.
+    // The escrow framing is carried by the intent kind, not the amount.
     let display_amount =
         crate::client::prompt::payment_display_amount(offer.amount, offer.asset, None)?;
     let prompt_context = crate::client::prompt::payment_prompt_context(None, &[resource_url]);
@@ -563,7 +559,7 @@ fn prepare_channel_payment(
                     &route.network,
                     store,
                     account_override,
-                    &display_amount,
+                    &display_amount.to_string(),
                     &intent,
                     auth_override,
                 )?;
@@ -1385,7 +1381,9 @@ fn parse_payment_required_envelope_header(value: &str) -> Option<PaymentRequired
 
 #[cfg(test)]
 fn format_amount(amount: &str, currency: &str) -> String {
-    crate::client::prompt::payment_display_amount(amount, currency, None).unwrap()
+    crate::client::prompt::payment_display_amount(amount, currency, None)
+        .unwrap()
+        .to_string()
 }
 
 fn detect_x402_version(headers: &[(String, String)], body: Option<&str>) -> u64 {
@@ -1708,8 +1706,8 @@ mod tests {
     }
 
     #[test]
-    fn format_amount_invalid_number() {
-        assert_eq!(format_amount("abc", "USDC"), "$0");
+    fn non_numeric_amount_is_rejected_not_shown_as_zero() {
+        assert!(crate::client::prompt::payment_display_amount("abc", "USDC", None).is_err());
     }
 
     #[test]

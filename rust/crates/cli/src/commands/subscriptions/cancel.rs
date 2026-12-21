@@ -34,6 +34,7 @@ use pay_kit::mpp::{PaymentChallenge, parse_www_authenticate};
 use solana_pubkey::Pubkey;
 
 use pay_core::accounts::{AccountsFile, AccountsStore, FileAccountsStore, SubscriptionStatus};
+use pay_core::keystore::{PaymentAmount, UsdAmount};
 
 /// Minimum SOL balance (lamports) the subscriber must hold for the
 /// direct on-chain path. Below this the command auto-routes through the
@@ -213,18 +214,18 @@ impl CancelCommand {
         };
 
         // ── Touch ID prompt with the (now-known) real amount ────────────
-        let (intent_amount_label, intent_reason) = match &gateway_probe {
+        let (intent_amount, intent_reason) = match &gateway_probe {
             Some(probe) => (
-                format!("${}", probe.fee_display.clone()),
+                probe.fee.clone(),
                 format!(
-                    "Cancel subscription {} (gateway fee {} {})",
+                    "Cancel subscription {} (gateway fee {})",
                     truncate(&subscription.subscription_id),
-                    probe.fee_display,
-                    probe.currency,
+                    fee_label(&probe.fee, &probe.currency),
                 ),
             ),
+            // The direct path moves no stablecoin; only the network fee.
             None => (
-                "0".to_string(),
+                PaymentAmount::Usd(UsdAmount::from_minor_units(0)),
                 format!(
                     "Cancel subscription {} (plan {})",
                     truncate(&subscription.subscription_id),
@@ -233,7 +234,7 @@ impl CancelCommand {
             ),
         };
         let intent = pay_core::keystore::AuthIntent::authorize_payment_details(
-            &intent_amount_label,
+            &intent_amount,
             &intent_reason,
             &subscription
                 .resource_url
@@ -245,7 +246,7 @@ impl CancelCommand {
                 &network,
                 &store,
                 Some(&account_name),
-                &intent_amount_label,
+                &intent_amount.to_string(),
                 &intent,
             )?;
         // Defence-in-depth: the keystore unlocked the account we expected.
@@ -547,9 +548,9 @@ async fn probe_gateway_challenge(
         .unwrap_or("USDC")
         .to_string();
     // The amount the user is consenting to comes from the challenge's
-    // request payload, not the convenience `feeRaw` field. We render
-    // it via the standard token-amount formatter so the Touch ID
-    // prompt shows "$0.0015" rather than "1500 base units".
+    // request payload, not the convenience `feeRaw` field. A stablecoin fee
+    // is a USD amount the prompt shows as "$0.0015" and a spending policy
+    // bounds; any other asset is named in base units and carries no USD value.
     let charge_request: pay_kit::mpp::protocol::intents::ChargeRequest = challenge
         .request
         .decode()
@@ -557,26 +558,36 @@ async fn probe_gateway_challenge(
     let amount_raw: u64 = charge_request.amount.parse().map_err(|e| {
         pay_core::Error::Mpp(format!("Gateway challenge amount is not numeric: {e}"))
     })?;
-    let decimals = pay_types::Stablecoin::parse_symbol(&currency)
-        .map(|c| c.decimals())
-        .unwrap_or(6);
-    let fee_display = pay_core::client::send::format_token_amount(amount_raw, decimals);
+    let fee = match pay_types::Stablecoin::parse_symbol(&currency) {
+        Some(coin) => PaymentAmount::Usd(
+            UsdAmount::new(amount_raw, coin.decimals())
+                .expect("every stablecoin has at most UsdAmount::DECIMALS_MAX decimals"),
+        ),
+        None => PaymentAmount::Unpriced(format!("{amount_raw} base units of {currency}")),
+    };
 
     Ok(GatewayProbe {
         challenge,
         fee_payer,
         currency,
-        fee_display,
+        fee,
     })
+}
+
+/// A USD fee names its coin; any other fee already names its asset.
+fn fee_label(fee: &PaymentAmount, currency: &str) -> String {
+    match fee {
+        PaymentAmount::Usd(_) => format!("{fee} {currency}"),
+        PaymentAmount::Unpriced(text) => text.clone(),
+    }
 }
 
 struct GatewayProbe {
     challenge: PaymentChallenge,
     fee_payer: Pubkey,
     currency: String,
-    /// Human-readable fee amount (`"0.0015"`), already decimal-shifted
-    /// from base units. Embedded in the Touch ID prompt label.
-    fee_display: String,
+    /// The fee the approval names and a spending policy bounds.
+    fee: PaymentAmount,
 }
 
 fn truncate(id: &str) -> String {

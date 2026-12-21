@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use hmac::{Hmac, Mac};
 use pay_core::accounts::{Account, AccountsFile, AccountsStore, BackendKind, MAINNET_NETWORK};
-use pay_core::keystore::{AuthIntent, USD_MINOR_UNITS_PER_DOLLAR};
+use pay_core::keystore::{AuthIntent, PaymentAmount, UsdAmount};
 use pay_core::remote::{CredentialSource, MemoryCredentials};
 use pay_mcp::context::{CallScope, CurlReach, PayContext, ToolSurface};
 use pay_mcp::policy::{MemoryLedger, PolicyGate, Reserved, SpendLedger, SpendPolicy};
@@ -381,9 +381,7 @@ impl TenantRegistry {
         tenant: &TenantRecord,
         amount_minor: u64,
     ) -> Result<SpendReservation, String> {
-        let whole = amount_minor / USD_MINOR_UNITS_PER_DOLLAR;
-        let fraction = amount_minor % USD_MINOR_UNITS_PER_DOLLAR;
-        let amount = format!("${whole}.{fraction:04}");
+        let amount = PaymentAmount::Usd(UsdAmount::from_minor_units(amount_minor));
         let key = tenant.ledger_key();
         // A wallet this process never counted must not spend: its ledger
         // would start at zero and hand out a second daily allowance.
