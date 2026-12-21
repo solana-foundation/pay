@@ -127,6 +127,16 @@ Prefer to keep no key on the machine at all? `pay` can also sign through an [Ope
 pay account new agent --backend openfort   # connect an existing Openfort backend wallet (acc_…)
 ```
 
+Setting up a server or script? Pass the credentials from files or environment variables instead of prompts. They still go into the OS secret store, so the host needs one. Add `--wallet-id acc_…` if the project has more than one Solana wallet.
+
+```sh
+pay setup --backend openfort \
+  --credential secret_key=@/run/secrets/openfort-secret-key \
+  --credential wallet_secret=@/run/secrets/openfort-wallet-secret
+
+OPENFORT_SECRET_KEY=… OPENFORT_WALLET_SECRET=… pay setup --backend openfort   # same, from the environment
+```
+
 ### 📚 Open Source Catalog
 
 The paid API catalog is open source in the [`pay-skills`](https://github.com/solana-foundation/pay-skills) repo.
