@@ -9,7 +9,7 @@ import {
     ValidateTransferError,
 } from '@solana/pay';
 import { useAccount, useKitTransactionSigner } from '@solana/connector/react';
-import type { Address, Signature } from '@solana/kit';
+import type { Address, Base64EncodedWireTransaction, Rpc, Signature, SolanaRpcApi } from '@solana/kit';
 import {
     address,
     createSolanaRpc,
@@ -22,12 +22,13 @@ import {
     getBase64EncodedWireTransaction,
 } from '@solana/kit';
 import { useRouter } from 'next/router';
-import React, { FC, ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { FC, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useConfig } from '../../hooks/useConfig';
 import { useNavigateWithQuery } from '../../hooks/useNavigateWithQuery';
 import { PaymentContext, PaymentStatus } from '../../hooks/usePayment';
 import { Confirmations } from '../../types';
 import { DEVNET_ENDPOINT } from '../../utils/constants';
+import { InvoiceSubmission, sendUntilAccepted, startSubmission } from '../../utils/paymentSubmission';
 
 export interface PaymentProviderProps {
     children: ReactNode;
@@ -59,6 +60,8 @@ export const PaymentProvider: FC<PaymentProviderProps> = ({ children }) => {
     const [memo, setMemo] = useState<string>();
     const [reference, setReference] = useState<Address>();
     const [signature, setSignature] = useState<Signature>();
+    const [submissionError, setSubmissionError] = useState<string>();
+    const submissionRef = useRef<InvoiceSubmission>();
     const [status, setStatus] = useState(PaymentStatus.New);
     const [confirmations, setConfirmations] = useState<Confirmations>(0);
     const navigate = useNavigateWithQuery();
@@ -113,6 +116,8 @@ export const PaymentProvider: FC<PaymentProviderProps> = ({ children }) => {
         setMemo(undefined);
         setReference(undefined);
         setSignature(undefined);
+        setSubmissionError(undefined);
+        submissionRef.current = undefined;
         setStatus(PaymentStatus.New);
         setConfirmations(0);
         navigate('/new', true);
@@ -127,68 +132,47 @@ export const PaymentProvider: FC<PaymentProviderProps> = ({ children }) => {
         }
     }, [status, reference, navigate]);
 
-    // If there's a connected wallet, use it to sign and send the transaction
+    // If there's a connected wallet, have it sign this invoice's payment once, then send those same bytes. The
+    // signature is kept across effect restarts, so a re-render, a wallet event or a failed send can never produce a
+    // second, different payment for the same invoice.
     useEffect(() => {
-        if (status === PaymentStatus.Pending && connectWallet && walletAddress && txSigner) {
-            let changed = false;
+        if (!(status === PaymentStatus.Pending && reference && connectWallet && walletAddress && txSigner)) return;
+        let cancelled = false;
 
-            const run = async () => {
-                try {
-                    const request = parseURL(url);
-
-                    if ('link' in request) {
-                        const { link } = request;
-                        const compiledTx = await fetchTransaction(rpc, address(walletAddress), link);
-                        if (!changed) {
-                            const [signedTx] = await txSigner.modifyAndSignTransactions([compiledTx]);
-                            const wireBase64 = getBase64EncodedWireTransaction(signedTx);
-                            await rpc.sendTransaction(wireBase64, { encoding: 'base64' }).send();
-                        }
-                    } else {
-                        const { recipient, amount, splToken, reference, memo } = request;
-                        if (!amount) return;
-
-                        const instructions = await createTransfer(rpc, txSigner, {
-                            recipient,
-                            amount,
-                            splToken,
-                            reference,
-                            memo,
-                        });
-
-                        // Build transaction message
-                        const { value: latestBlockhash } = await rpc.getLatestBlockhash().send();
-                        const txMessage = appendTransactionMessageInstructions(
-                            instructions,
-                            setTransactionMessageLifetimeUsingBlockhash(
-                                latestBlockhash,
-                                setTransactionMessageFeePayer(
-                                    address(walletAddress),
-                                    createTransactionMessage({ version: 0 })
-                                )
-                            )
-                        );
-
-                        const compiled = compileTransaction(txMessage);
-                        if (!changed) {
-                            const [signedTx] = await txSigner.modifyAndSignTransactions([compiled]);
-                            const wireBase64 = getBase64EncodedWireTransaction(signedTx);
-                            await rpc.sendTransaction(wireBase64, { encoding: 'base64' }).send();
-                        }
-                    }
-                } catch (error) {
-                    console.error(error);
-                    timeout = setTimeout(run, 5000);
-                }
-            };
-            let timeout = setTimeout(run, 0);
-
-            return () => {
-                changed = true;
-                clearTimeout(timeout);
-            };
+        if (submissionRef.current?.reference !== reference) {
+            submissionRef.current = startSubmission(reference, () =>
+                signPayment(rpc, url, address(walletAddress), txSigner),
+            );
         }
-    }, [status, connectWallet, walletAddress, txSigner, url, rpc]);
+        const submission = submissionRef.current;
+
+        const run = async () => {
+            let wire: Base64EncodedWireTransaction;
+            try {
+                wire = await submission.signed;
+            } catch (error) {
+                console.error(error);
+                if (!cancelled) setSubmissionError('The wallet did not sign this payment. Start over to try again.');
+                return;
+            }
+            const outcome = await sendUntilAccepted(
+                wire,
+                (wire) => rpc.sendTransaction(wire, { encoding: 'base64' }).send(),
+                () => cancelled,
+                (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
+            );
+            if (outcome === 'expired' && !cancelled) {
+                setSubmissionError(
+                    'The network did not accept this payment. Check your wallet before starting another payment.',
+                );
+            }
+        };
+        void run();
+
+        return () => {
+            cancelled = true;
+        };
+    }, [status, reference, connectWallet, walletAddress, txSigner, url, rpc]);
 
     // When the status is pending, poll for the transaction using the reference key
     useEffect(() => {
@@ -293,6 +277,7 @@ export const PaymentProvider: FC<PaymentProviderProps> = ({ children }) => {
                 setMemo,
                 reference,
                 signature,
+                submissionError,
                 status,
                 confirmations,
                 progress,
@@ -305,3 +290,36 @@ export const PaymentProvider: FC<PaymentProviderProps> = ({ children }) => {
         </PaymentContext.Provider>
     );
 };
+
+type WalletSigner = NonNullable<ReturnType<typeof useKitTransactionSigner>['signer']>;
+
+/** Build the invoice's transaction and have the connected wallet sign it. */
+async function signPayment(
+    rpc: Rpc<SolanaRpcApi>,
+    url: URL,
+    walletAddress: Address,
+    signer: WalletSigner,
+): Promise<Base64EncodedWireTransaction> {
+    const request = parseURL(url);
+    let compiled: ReturnType<typeof compileTransaction>;
+    if ('link' in request) {
+        compiled = await fetchTransaction(rpc, walletAddress, request.link);
+    } else {
+        const { recipient, amount, splToken, reference, memo } = request;
+        if (!amount) throw new Error('A transfer request needs an amount before it can be paid');
+
+        const instructions = await createTransfer(rpc, signer, { recipient, amount, splToken, reference, memo });
+        const { value: latestBlockhash } = await rpc.getLatestBlockhash().send();
+        compiled = compileTransaction(
+            appendTransactionMessageInstructions(
+                instructions,
+                setTransactionMessageLifetimeUsingBlockhash(
+                    latestBlockhash,
+                    setTransactionMessageFeePayer(walletAddress, createTransactionMessage({ version: 0 })),
+                ),
+            ),
+        );
+    }
+    const [signed] = await signer.modifyAndSignTransactions([compiled]);
+    return getBase64EncodedWireTransaction(signed);
+}
