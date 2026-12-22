@@ -14,24 +14,56 @@
 </p>
 
 <p align="center">
-  <b>The missing payment layer for HTTP — x402 &amp; MPP payment challenges with user-authorized stablecoin signing.</b>
+  <b>Let your agent use paid APIs, and let agents pay for yours, with no platform fee.</b>
 </p>
 
 <p align="center">
-  <a href="#installation">Install</a> ·
+  <a href="#use-it-in-your-ai-app">Use it in your AI app</a> ·
+  <a href="#installation">Install the CLI</a> ·
   <a href="#quick-start">Quick Start</a> ·
-  <a href="https://docs.solanapay.com">Docs</a>
+  <a href="https://pay.sh/docs">Docs</a>
 </p>
 
 ---
 
+## What is pay.sh
+
+**Eleven tabs open to compare three image models?** Keep one. Ask your agent to draw the same idea with FLUX, Recraft and Nano Banana, and the results land side by side in the chat. The same goes for live web search, translating a contract, reading a scanned receipt or finding a quiet café nearby. Your agent picks the right API from the pay.sh catalog, tells you the price, usually a fraction of a cent, and runs it once you say yes. You never leave the conversation or create an account somewhere else.
+
+**For the people building those APIs, the math finally works.** A card processor's cut plus its fixed fee per charge swallows a $0.001 sale whole, so per-call pricing has always been out of reach. With pay.sh, an agent pays your API the moment it calls it, in stablecoins, straight to your wallet, and pay.sh takes nothing. Price a call at a tenth of a cent if you like. [List it once](https://github.com/solana-foundation/pay-skills), and every agent on pay.sh can become a paying customer on its first request.
+
+Under the hood, pay.sh speaks HTTP 402 Payment Required through the two open standards for it, [x402](https://x402.org) and [MPP](https://paymentauth.org). When an API answers 402, pay prepares the stablecoin payment, you approve it, and pay retries the request with the proof. Nothing is paid without your approval: Touch ID or your OS keychain on your own machine, a passkey on connect.pay.sh in a chat app. pay.sh is open source from the Solana Foundation.
+
 ```sh
-# Without pay — you get a 402
+# Without pay, you get a 402
 curl https://debugger.pay.sh/mpp/quote/AAPL
 
-# With pay -- it handles the 402 challenge and returns the response
+# With pay, it handles the 402 challenge and returns the response
 pay curl https://debugger.pay.sh/mpp/quote/AAPL
 ```
+
+## Use it in your AI app
+
+pay.sh runs as a hosted MCP server at `https://mcp.pay.sh/connect`, with OAuth sign-in and no keys to manage. Add it where you already chat:
+
+| App | How |
+| --- | --- |
+| ChatGPT | Open [pay.sh in ChatGPT's plugin directory](https://chatgpt.com/plugins/plugin_asdk_app_6b25ae7b6a84819182bb839a90fc9953) and connect it. |
+| Claude Code | `/plugin marketplace add solana-foundation/pay`, then `/plugin install pay-sh@pay`. |
+| Claude, Grok, Muse | Add `https://mcp.pay.sh/connect` as a custom connector. The switch on [pay.sh](https://pay.sh) opens each one for you. |
+| Hermes | `hermes plugins install pay`, then `hermes plugins enable pay`. |
+| Any other MCP client | Add `https://mcp.pay.sh/connect` as a remote (streamable HTTP) MCP server with OAuth. |
+
+The [AI agents guide](https://pay.sh/docs/using-pay/ai-agents) has the details. To pay from a wallet on your own machine instead, use the CLI below: `pay claude` and `pay codex` start your agent with pay already in it.
+
+## pay.sh in action
+
+<a href="https://www.youtube.com/playlist?list=PLfF4misS6NgI">
+  <picture>
+    <source srcset="https://github.com/solana-foundation/pay/raw/main/docs/assets/youtube.png">
+    <img alt="pay.sh video series on YouTube" width="100%" src="https://github.com/solana-foundation/pay/raw/main/docs/assets/youtube.png">
+  </picture>
+</a>
 
 ## Key Features
 
