@@ -23,7 +23,7 @@ jobs:
           version: 10
       - uses: actions/setup-node@v4
         with:
-          node-version: lts/*
+          node-version: 26.15.1
       - run: pnpm install
       - run: cd packages/solana-pay/core && npx vitest run --coverage
       # The point-of-sale example's payment submission logic has no
@@ -54,7 +54,7 @@ jobs:
           version: 10
       - uses: actions/setup-node@v4
         with:
-          node-version: lts/*
+          node-version: 26.15.1
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
 
@@ -72,7 +72,7 @@ jobs:
           version: 10
       - uses: actions/setup-node@v4
         with:
-          node-version: lts/*
+          node-version: 26.15.1
       - name: Build PDB frontend
         run: cd ../web-ui && pnpm install --frozen-lockfile && pnpm build
       - uses: dtolnay/rust-toolchain@stable
@@ -147,7 +147,7 @@ jobs:
           version: 10
       - uses: actions/setup-node@v4
         with:
-          node-version: lts/*
+          node-version: 26.15.1
       - name: Build PDB frontend
         run: cd ../web-ui && pnpm install --frozen-lockfile && pnpm build
       - uses: dtolnay/rust-toolchain@stable
@@ -171,7 +171,7 @@ jobs:
           version: 10
       - uses: actions/setup-node@v4
         with:
-          node-version: lts/*
+          node-version: 26.15.1
       - name: Build PDB frontend
         run: cd ../web-ui && pnpm install --frozen-lockfile && pnpm build
       - uses: dtolnay/rust-toolchain@stable
