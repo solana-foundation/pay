@@ -137,27 +137,16 @@ Researched 2026-12-16 from each vendor's documentation; links are the sources.
   provider-selection reference, no wording that steers the model to Pay
   over other tools, which the plugin guidelines §3.4 flag). `build.mjs
   check`, run in CI, builds the ChatGPT package and fails on that wording.
-- **Exposed operations:** the 2026-12-18 reviews flagged `curl` and the
-  catalog tools as executing "operations that are not individually
-  exposed", even with `curl` limited to the catalog. ChatGPT sessions
-  (`ToolScope::NamedApisOnly` in `hosts.rs`, `ToolSurface::NamedApis` in
-  `context.rs`) are therefore listed one tool per curated paid API instead
-  of `curl` and the catalog tools (`rust/crates/mcp/src/named_apis.rs`):
-  `web_search` and `read_webpage` (Exa), `translate_text`, `find_places`,
-  `read_image_text` and `validate_address` (Pay's Google gateways), plus
-  `get_payment_result`, `get_balance` and `topup`. The catalog has 818
-  endpoints across 76 providers, too many to list one by one, so the set is
-  curated: synchronous APIs with documented request shapes. Each tool has a
-  typed, bounded input schema and the hints of a paid call (destructive, not
-  idempotent, open world), builds the request `curl` would send, and pays
-  through `curl`'s own code with `CurlReach::PayCatalogOnly`, so its URL is
-  still checked against the catalog. `call_tool` refuses every other tool
-  for such a caller, and `initialize` sends it its own instructions
-  (`instructions-named-apis.md`) naming only its tools. The ChatGPT package
-  ships its own skill (`agent-plugins/pay/chatgpt/`), and `build.mjs check`
-  fails if that skill or a review test case names a tool ChatGPT is not
-  listed. Adding a tool means a `NamedApi` variant, a catalog endpoint that
-  answers 402 to an unpaid probe, and an entry in `CHATGPT_TOOLS`.
+- **Exposed operations:** the 2026-12-18 review flagged `curl` and the
+  catalog tools as appearing to "execute operations that are not individually
+  exposed". The catalog tools now say they only look up the catalog, calling
+  no API and making no payment. OpenAI then accepted the plugin, and ChatGPT
+  sessions keep the general `curl` and the catalog tools (`ToolScope::General`):
+  a set of one tool per curated paid API, built for this finding, was dropped
+  before release. The hosted server instructions describe only the tools a
+  hosted session is listed; local files, `pay fetch`, inference selling and
+  provider authoring are in `instructions-local.md`, sent by local servers
+  only.
 - **Policy:** [plugin guidelines](https://developers.openai.com/plugins/plugin-guidelines)
   §5.1 allows commerce only for physical goods, and §5.2 prohibits "execution
   of money transfers, crypto transfers". As written, a pay-per-call plugin

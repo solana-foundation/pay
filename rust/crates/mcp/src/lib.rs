@@ -4,7 +4,6 @@ mod auth;
 mod catalog_reach;
 pub mod context;
 pub mod detached;
-mod named_apis;
 pub mod permissions;
 pub mod policy;
 mod server;
@@ -13,7 +12,7 @@ mod tools;
 pub use auth::ElicitationAuth;
 pub use context::{
     ApprovalHold, ApprovalPolicy, CallScope, CurlReach, EarlyAnswer, LocalContext, LocalFiles,
-    PayContext, PendingApproval, ToolSurface,
+    PayContext, PendingApproval,
 };
 pub use permissions::{ApprovedRecipients, McpPermissions, PermissionConfig};
 

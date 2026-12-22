@@ -323,7 +323,10 @@ mod tests {
 
     #[test]
     fn build_request_carries_intent_message() {
-        let intent = AuthIntent::authorize_payment("$0.50", "accessing API api.example.com");
+        let intent = AuthIntent::authorize_payment(
+            &pay_keystore::PaymentAmount::Usd(pay_keystore::UsdAmount::from_minor_units(5_000)),
+            "accessing API api.example.com",
+        );
         let req = build_request(&intent);
         let CreateElicitationRequestParams::FormElicitationParams { message, .. } = req else {
             panic!("expected a form elicitation request");

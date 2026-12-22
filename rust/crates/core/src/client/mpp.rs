@@ -162,6 +162,7 @@ pub fn build_credential_with_override(
                 &request.currency,
                 decimals,
             )
+            .map(|amount| amount.to_string())
         })
         .collect::<Result<Vec<_>>>()?;
     let destinations: Vec<(&str, &str)> = splits
@@ -221,7 +222,7 @@ pub fn build_credential_with_override(
             &network,
             store,
             account_override,
-            &amount,
+            &amount.to_string(),
             &intent,
             auth_override,
         )?;
@@ -951,7 +952,9 @@ pub(crate) fn check_client_network_intent(
 
 #[cfg(test)]
 fn format_amount(amount: &str, currency: &str) -> String {
-    crate::client::prompt::payment_display_amount(amount, currency, None).unwrap()
+    crate::client::prompt::payment_display_amount(amount, currency, None)
+        .unwrap()
+        .to_string()
 }
 
 #[cfg(test)]
@@ -1164,41 +1167,6 @@ mod tests {
     }
 
     #[test]
-    fn format_value_zero() {
-        assert_eq!(crate::client::prompt::format_value(0.0), "0");
-    }
-
-    #[test]
-    fn format_value_large() {
-        assert_eq!(crate::client::prompt::format_value(1.5), "1.50");
-    }
-
-    #[test]
-    fn format_value_preserves_fractional_cent_fees() {
-        assert_eq!(crate::client::prompt::format_value(1.0015), "1.0015");
-    }
-
-    #[test]
-    fn format_value_cents() {
-        assert_eq!(crate::client::prompt::format_value(0.01), "0.01");
-    }
-
-    #[test]
-    fn format_value_milli() {
-        assert_eq!(crate::client::prompt::format_value(0.005), "0.005");
-    }
-
-    #[test]
-    fn format_value_micro() {
-        assert_eq!(crate::client::prompt::format_value(0.0005), "0.0005");
-    }
-
-    #[test]
-    fn format_value_tiny() {
-        assert_eq!(crate::client::prompt::format_value(0.00005), "0.000050");
-    }
-
-    #[test]
     fn format_amount_usdc() {
         // 1000000 = 1.0 USDC
         assert_eq!(format_amount("1000000", "USDC"), "$1.00");
@@ -1221,8 +1189,10 @@ mod tests {
     }
 
     #[test]
-    fn format_amount_invalid() {
-        assert_eq!(format_amount("not_a_number", "USDC"), "$0");
+    fn non_numeric_amount_is_rejected_not_shown_as_zero() {
+        assert!(
+            crate::client::prompt::payment_display_amount("not_a_number", "USDC", None).is_err()
+        );
     }
 
     #[test]

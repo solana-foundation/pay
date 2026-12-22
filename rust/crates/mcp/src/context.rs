@@ -25,24 +25,6 @@ pub trait PayContext: Send + Sync {
     /// answer [`Self::scope`] puts in [`CallScope::curl_reach`], also asked
     /// for a `tools/list`, so the tool is described as it behaves.
     fn curl_reach(&self, call: &RequestContext<RoleServer>) -> CurlReach;
-
-    /// Which tools `call`'s caller is listed and may call. Asked for every
-    /// `initialize`, `tools/list` and `tools/call`.
-    fn tool_surface(&self, call: &RequestContext<RoleServer>) -> ToolSurface;
-}
-
-/// The tools a caller is offered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolSurface {
-    /// The router's tools, `curl` reaching what [`CurlReach`] admits.
-    Router,
-    /// For hosts whose connector directory wants each operation exposed
-    /// upfront as its own tool (ChatGPT's): a named tool per curated paid
-    /// API (`named_apis.rs`) in place of `curl` and the catalog tools, plus
-    /// the balance, top-up and payment-result tools. Such a caller's
-    /// [`CurlReach`] is [`CurlReach::PayCatalogOnly`], which the named tools'
-    /// requests pass through as well.
-    NamedApis,
 }
 
 /// Which URLs `curl` may request for a caller, within its
@@ -327,10 +309,6 @@ impl PayContext for LocalContext {
     fn curl_reach(&self, _call: &RequestContext<RoleServer>) -> CurlReach {
         // The user's own machine, outside any host's connector directory.
         CurlReach::AnyUrl
-    }
-
-    fn tool_surface(&self, _call: &RequestContext<RoleServer>) -> ToolSurface {
-        ToolSurface::Router
     }
 }
 

@@ -65,11 +65,6 @@ pub enum ToolScope {
     /// Pay's own product: `curl` only calls APIs in Pay's catalog. Claude's
     /// directory asked for this when it reviewed the pay.sh plugin.
     ProductOnly,
-    /// Each operation the model can run is its own tool, exposed upfront:
-    /// one tool per curated paid API instead of `curl` and the catalog
-    /// tools. ChatGPT's review asked for this; the named tools' requests
-    /// are also held to Pay's catalog, as under [`Self::ProductOnly`].
-    NamedApisOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,7 +194,7 @@ pub static HOSTS: &[HostProfile] = &[
     HostProfile {
         id: "chatgpt",
         display_name: "ChatGPT",
-        tool_scope: ToolScope::NamedApisOnly,
+        tool_scope: ToolScope::General,
         // Not "Codex": Codex CLI registers under that name with a loopback
         // callback. Codex through ChatGPT is recognised by ChatGPT's own
         // callbacks below.
@@ -557,14 +552,6 @@ mod tests {
         );
     }
 
-    /// Hosts whose directory reviews the connector and refuses a
-    /// general-purpose tool, and what each requires.
-    const DIRECTORY_REVIEWED: &[(&str, ToolScope)] = &[
-        ("claude", ToolScope::ProductOnly),
-        ("claude-code", ToolScope::ProductOnly),
-        ("chatgpt", ToolScope::NamedApisOnly),
-    ];
-
     /// Codex CLI registers as "Codex" with a loopback callback and keeps
     /// general access; the same name with ChatGPT's callback is ChatGPT.
     #[test]
@@ -579,19 +566,13 @@ mod tests {
     }
 
     #[test]
-    fn only_directory_reviewed_hosts_keep_tools_within_pay() {
+    fn only_claude_hosts_keep_tools_within_pay() {
         // Claude on the web and desktop, and Claude Code (and Claude Desktop
-        // through mcp-remote): Claude's directory reviews them all. ChatGPT
-        // (and Codex through it): OpenAI's plugin review.
-        for (id, scope) in DIRECTORY_REVIEWED {
-            assert_eq!(by_id(id).tool_scope, *scope, "{id}");
+        // through mcp-remote): Claude's directory reviews them all.
+        for id in ["claude", "claude-code"] {
+            assert_eq!(by_id(id).tool_scope, ToolScope::ProductOnly, "{id}");
         }
-        let reviewed = |id: &str| {
-            DIRECTORY_REVIEWED
-                .iter()
-                .any(|(reviewed, _)| *reviewed == id)
-        };
-        for host in HOSTS.iter().filter(|h| !reviewed(h.id)) {
+        for host in HOSTS.iter().filter(|h| !h.id.starts_with("claude")) {
             assert_eq!(host.tool_scope, ToolScope::General, "{}", host.id);
         }
         assert_eq!(GENERIC.tool_scope, ToolScope::General);

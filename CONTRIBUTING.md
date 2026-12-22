@@ -9,7 +9,7 @@ The `main` branch is the integration branch. All feature work and bug fixes shou
 ### Prerequisites
 
 - [Just](https://github.com/casey/just) (command runner)
-- Rust 1.86+
+- Rust 1.91+
 - Solana CLI 2.2+
 - Node.js 20+ and pnpm (for SDK)
 

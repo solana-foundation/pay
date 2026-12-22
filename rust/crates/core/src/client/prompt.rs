@@ -1,3 +1,5 @@
+use crate::keystore::{PaymentAmount, UsdAmount};
+
 pub(crate) struct PaymentPromptContext {
     pub reason: String,
     pub operator: String,
@@ -62,26 +64,29 @@ pub(crate) fn format_base_units(base: u64, decimals: u32) -> String {
 
 /// Native SOL is not a USD amount. It is named in SOL so no USD spending
 /// policy reads it as dollars; such a policy then refuses it as unpriced.
-pub(crate) fn native_sol_display(base_units: &str, currency: &str) -> Option<String> {
-    currency.eq_ignore_ascii_case("SOL").then(|| {
-        let base = base_units.parse::<u64>().unwrap_or(0);
-        format!("{} SOL", format_base_units(base, 9))
-    })
+pub(crate) fn native_sol_display(base_units: u64, currency: &str) -> Option<String> {
+    currency
+        .eq_ignore_ascii_case("SOL")
+        .then(|| format!("{} SOL", format_base_units(base_units, 9)))
 }
 
-/// The amount an authorization prompt shows, and that a USD spending policy
-/// reads. Only known stablecoins are dollars, valued at the decimals the
+/// The amount an authorization prompt shows and a USD spending policy
+/// bounds. Only known stablecoins are dollars, valued at the decimals the
 /// payment is signed at; native SOL and other assets name their own unit and
 /// carry no USD value, so such a policy refuses them as unpriced.
 pub(crate) fn payment_display_amount(
     base_units: &str,
     currency: &str,
     decimals: Option<Decimals>,
-) -> crate::Result<String> {
-    if let Some(native) = native_sol_display(base_units, currency) {
-        return Ok(native);
+) -> crate::Result<PaymentAmount> {
+    let base = base_units.parse::<u64>().map_err(|error| {
+        crate::Error::InvalidChallenge(format!(
+            "payment amount {base_units:?} is not a whole number of base units: {error}"
+        ))
+    })?;
+    if let Some(native) = native_sol_display(base, currency) {
+        return Ok(PaymentAmount::Unpriced(native));
     }
-    let base = base_units.parse::<u64>().unwrap_or(0);
     let stablecoin = pay_types::Stablecoin::from_mint(currency)
         .or_else(|| pay_types::Stablecoin::parse_symbol(currency));
     match (stablecoin, decimals.map(Decimals::get)) {
@@ -93,22 +98,19 @@ pub(crate) fn payment_display_amount(
             )))
         }
         (Some(coin), _) => {
-            let decimals = u32::from(coin.decimals());
-            Ok(if decimals <= 6 {
-                format!(
-                    "${}",
-                    format_value(base as f64 / 10f64.powi(decimals as i32))
-                )
-            } else {
-                format!("${}", format_base_units(base, decimals))
-            })
+            let amount = UsdAmount::new(base, coin.decimals())
+                .expect("every stablecoin has at most UsdAmount::DECIMALS_MAX decimals");
+            Ok(PaymentAmount::Usd(amount))
         }
-        (None, Some(decimals)) => Ok(format!(
+        (None, Some(decimals)) => Ok(PaymentAmount::Unpriced(format!(
             "{} {}",
             format_base_units(base, u32::from(decimals)),
             asset_label(currency)
-        )),
-        (None, None) => Ok(format!("{base} base units of {}", asset_label(currency))),
+        ))),
+        (None, None) => Ok(PaymentAmount::Unpriced(format!(
+            "{base} base units of {}",
+            asset_label(currency)
+        ))),
     }
 }
 
@@ -117,35 +119,6 @@ fn asset_label(currency: &str) -> String {
         Some((end, _)) => format!("{}…", &currency[..end]),
         None => currency.to_string(),
     }
-}
-
-pub(crate) fn format_value(v: f64) -> String {
-    if v == 0.0 {
-        "0".to_string()
-    } else if v >= 0.01 && is_cent_exact(v) {
-        format!("{v:.2}")
-    } else if v >= 0.01 {
-        format_precise_value(v, 6)
-    } else if v >= 0.001 {
-        format!("{v:.3}")
-    } else if v >= 0.0001 {
-        format!("{v:.4}")
-    } else {
-        format!("{v:.6}")
-    }
-}
-
-fn is_cent_exact(v: f64) -> bool {
-    let rounded_to_cent = (v * 100.0).round() / 100.0;
-    (v - rounded_to_cent).abs() < 0.0000005
-}
-
-fn format_precise_value(v: f64, decimals: usize) -> String {
-    let mut value = format!("{v:.decimals$}");
-    while value.contains('.') && value.ends_with('0') {
-        value.pop();
-    }
-    value
 }
 
 pub(crate) fn payment_description(
@@ -319,7 +292,9 @@ mod tests {
         let max = Decimals::new(u64::from(Decimals::MAX)).unwrap();
         let mint = "Mint111111111111111111111111111111111111111";
         assert_eq!(
-            payment_display_amount(&u64::MAX.to_string(), mint, Some(max)).unwrap(),
+            payment_display_amount(&u64::MAX.to_string(), mint, Some(max))
+                .unwrap()
+                .to_string(),
             "1.8446744073709551615 Mint1111…"
         );
     }
@@ -327,29 +302,33 @@ mod tests {
     #[test]
     fn native_sol_display_only_for_sol() {
         assert_eq!(
-            native_sol_display("1000000000", "SOL").as_deref(),
+            native_sol_display(1_000_000_000, "SOL").as_deref(),
             Some("1 SOL")
         );
         assert_eq!(
-            native_sol_display("1", "sol").as_deref(),
+            native_sol_display(1, "sol").as_deref(),
             Some("0.000000001 SOL")
         );
-        assert_eq!(native_sol_display("1000000", "USDC"), None);
+        assert_eq!(native_sol_display(1_000_000, "USDC"), None);
     }
 
     #[test]
     fn stablecoins_are_dollars_at_their_own_decimals() {
         const USDC: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
         assert_eq!(
-            payment_display_amount("1000000", USDC, Some(Decimals::new(6).unwrap())).unwrap(),
+            payment_display_amount("1000000", USDC, Some(Decimals::new(6).unwrap()))
+                .unwrap()
+                .to_string(),
             "$1.00"
         );
         assert_eq!(
-            payment_display_amount("1000000", "USDC", None).unwrap(),
+            payment_display_amount("1000000", "USDC", None)
+                .unwrap()
+                .to_string(),
             "$1.00"
         );
         assert_eq!(
-            payment_display_amount("1", USDC, None).unwrap(),
+            payment_display_amount("1", USDC, None).unwrap().to_string(),
             "$0.000001"
         );
         // A stablecoin claimed at other decimals is refused outright.
@@ -357,23 +336,118 @@ mod tests {
     }
 
     #[test]
+    fn stablecoin_authorization_preserves_every_base_unit() {
+        for coin in pay_types::Stablecoin::ALL {
+            for (base, expected) in [
+                (0, "$0"),
+                (1, "$0.000001"),
+                (1_234, "$0.001234"),
+                (50, "$0.00005"),
+                (101, "$0.000101"),
+                (500, "$0.0005"),
+                (999, "$0.000999"),
+                (1_000, "$0.001"),
+                (1_001, "$0.001001"),
+                (5_000, "$0.005"),
+                (9_999, "$0.009999"),
+                (10_000, "$0.01"),
+                (10_001, "$0.010001"),
+                (100_000, "$0.10"),
+                (1_000_000, "$1.00"),
+                (1_000_001, "$1.000001"),
+                (1_001_500, "$1.0015"),
+                (1_500_000, "$1.50"),
+                (9_007_199_254_740_993, "$9007199254.740993"),
+                (u64::MAX, "$18446744073709.551615"),
+            ] {
+                for currency in [coin.symbol(), coin.mint(Some("mainnet"))] {
+                    let shown = payment_display_amount(
+                        &base.to_string(),
+                        currency,
+                        Some(Decimals::new(u64::from(coin.decimals())).unwrap()),
+                    )
+                    .unwrap();
+                    assert_eq!(shown.to_string(), expected, "{currency}: {base} base units");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stablecoin_authorization_does_not_understate_the_spending_policy_amount() {
+        let shown = payment_display_amount("1234", "USDC", None).unwrap();
+        let intent = crate::keystore::AuthIntent::authorize_payment_details(&shown, "api", "op");
+        // USD policy amounts round up to 1/10,000 dollar units, so this
+        // payment must not fit a $0.001 (10-unit) cap.
+        assert_eq!(intent.amount_minor_units(), Some(13));
+    }
+
+    /// The policy amount is the real cost rounded up to its 1/10,000-dollar
+    /// unit, never down, and the approval text shows that same amount.
+    #[test]
+    fn spending_policy_amount_is_the_exact_cost_rounded_up_for_every_amount() {
+        // Every amount up to two cents covers each sub-cent rounding step of
+        // a 6-decimal coin; the large ones cover u64 bounds.
+        const SWEEP_BASE_UNITS_MAX: u64 = 20_000;
+        let large = [
+            999_999,
+            1_000_001,
+            123_456_789,
+            9_007_199_254_740_993,
+            u64::MAX / 10_000,
+        ];
+        for coin in pay_types::Stablecoin::ALL {
+            let scale = 10u128.pow(u32::from(coin.decimals()));
+            for base in (0..=SWEEP_BASE_UNITS_MAX).chain(large) {
+                let shown = payment_display_amount(&base.to_string(), coin.symbol(), None).unwrap();
+                let intent =
+                    crate::keystore::AuthIntent::authorize_payment_details(&shown, "api", "op");
+                assert!(intent.message().contains(&format!("amount: {shown}")));
+                let expected = (u128::from(base) * 10_000).div_ceil(scale);
+                assert_eq!(
+                    intent.amount_minor_units().map(u128::from),
+                    Some(expected),
+                    "{} {base} base units shown as {shown}",
+                    coin.symbol()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_amount_that_is_not_base_units_is_an_invalid_challenge() {
+        // It once rendered as $0, which every spending cap admits.
+        for amount in ["", "-1", "1.5", "abc", "18446744073709551616"] {
+            assert!(
+                matches!(
+                    payment_display_amount(amount, "USDC", None),
+                    Err(crate::Error::InvalidChallenge(_))
+                ),
+                "{amount:?}"
+            );
+        }
+    }
+
+    #[test]
     fn other_assets_name_their_unit_and_carry_no_usd_value() {
         let mint = "Mint111111111111111111111111111111111111111";
         let shown =
             payment_display_amount("50000000", mint, Some(Decimals::new(2).unwrap())).unwrap();
-        assert_eq!(shown, "500000 Mint1111…");
+        assert_eq!(shown.to_string(), "500000 Mint1111…");
         let intent = crate::keystore::AuthIntent::authorize_payment_details(&shown, "api", "op");
         assert_eq!(intent.amount_minor_units(), None);
 
         let shown = payment_display_amount("7", mint, None).unwrap();
-        assert_eq!(shown, "7 base units of Mint1111…");
+        assert_eq!(shown.to_string(), "7 base units of Mint1111…");
         assert_eq!(
             crate::keystore::AuthIntent::authorize_payment_details(&shown, "api", "op")
                 .amount_minor_units(),
             None
         );
         assert_eq!(
-            payment_display_amount("1000000000", "SOL", Some(Decimals::new(9).unwrap())).unwrap(),
+            payment_display_amount("1000000000", "SOL", Some(Decimals::new(9).unwrap()))
+                .unwrap()
+                .to_string(),
             "1 SOL"
         );
     }

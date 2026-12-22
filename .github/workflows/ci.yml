@@ -26,6 +26,10 @@ jobs:
           node-version: lts/*
       - run: pnpm install
       - run: cd packages/solana-pay/core && npx vitest run --coverage
+      # The point-of-sale example's payment submission logic has no
+      # dependencies, so Node's own runner tests it without an install.
+      - name: Point-of-sale example tests
+        run: node --test 'packages/solana-pay/examples/point-of-sale/test/*.test.mts'
       - name: Upload TS coverage
         if: always()
         uses: actions/upload-artifact@v4

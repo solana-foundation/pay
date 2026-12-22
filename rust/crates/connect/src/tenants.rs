@@ -18,9 +18,9 @@ use std::time::Duration;
 
 use hmac::{Hmac, Mac};
 use pay_core::accounts::{Account, AccountsFile, AccountsStore, BackendKind, MAINNET_NETWORK};
-use pay_core::keystore::{AuthIntent, USD_MINOR_UNITS_PER_DOLLAR};
+use pay_core::keystore::{AuthIntent, PaymentAmount, UsdAmount};
 use pay_core::remote::{CredentialSource, MemoryCredentials};
-use pay_mcp::context::{CallScope, CurlReach, PayContext, ToolSurface};
+use pay_mcp::context::{CallScope, CurlReach, PayContext};
 use pay_mcp::policy::{MemoryLedger, PolicyGate, Reserved, SpendLedger, SpendPolicy};
 use rmcp::service::{RequestContext, RoleServer};
 use serde::{Deserialize, Serialize};
@@ -381,9 +381,7 @@ impl TenantRegistry {
         tenant: &TenantRecord,
         amount_minor: u64,
     ) -> Result<SpendReservation, String> {
-        let whole = amount_minor / USD_MINOR_UNITS_PER_DOLLAR;
-        let fraction = amount_minor % USD_MINOR_UNITS_PER_DOLLAR;
-        let amount = format!("${whole}.{fraction:04}");
+        let amount = PaymentAmount::Usd(UsdAmount::from_minor_units(amount_minor));
         let key = tenant.ledger_key();
         // A wallet this process never counted must not spend: its ledger
         // would start at zero and hand out a second daily allowance.
@@ -1173,25 +1171,11 @@ fn resolved_of(call: &RequestContext<RoleServer>) -> Option<ResolvedTenant> {
 
 /// Which URLs `curl` may request for calls through `app`: Pay's catalog
 /// only, for a host whose connector directory asks tools to stay within
-/// the product (Claude's and ChatGPT's).
+/// the product (Claude's).
 fn curl_reach_of(app: &crate::approval::App) -> CurlReach {
     match crate::hosts::by_id(&app.host).tool_scope {
         crate::hosts::ToolScope::General => CurlReach::AnyUrl,
-        crate::hosts::ToolScope::ProductOnly | crate::hosts::ToolScope::NamedApisOnly => {
-            CurlReach::PayCatalogOnly
-        }
-    }
-}
-
-/// Which tools calls through `app` are offered: one per curated paid API
-/// for a host whose directory wants each operation exposed upfront
-/// (ChatGPT's), the router's otherwise.
-fn tool_surface_of(app: &crate::approval::App) -> ToolSurface {
-    match crate::hosts::by_id(&app.host).tool_scope {
-        crate::hosts::ToolScope::General | crate::hosts::ToolScope::ProductOnly => {
-            ToolSurface::Router
-        }
-        crate::hosts::ToolScope::NamedApisOnly => ToolSurface::NamedApis,
+        crate::hosts::ToolScope::ProductOnly => CurlReach::PayCatalogOnly,
     }
 }
 
@@ -1217,16 +1201,6 @@ impl PayContext for CloudContext {
             // No tenant was resolved (a server without a resolver): `scope`
             // refuses every call, so the listing stays as it always was.
             None => CurlReach::AnyUrl,
-        }
-    }
-
-    fn tool_surface(&self, call: &RequestContext<RoleServer>) -> ToolSurface {
-        match resolved_of(call) {
-            Some(ResolvedTenant::Bound { app, .. } | ResolvedTenant::NoWallet { app, .. }) => {
-                tool_surface_of(&app)
-            }
-            // As for `curl_reach`: `scope` refuses every call anyway.
-            None => ToolSurface::Router,
         }
     }
 }
@@ -1372,11 +1346,10 @@ mod tests {
         }
     }
 
-    /// Claude's directory and ChatGPT's review refuse a general fetch tool,
-    /// so their calls' `curl` reaches only catalog APIs; every other host
-    /// keeps public APIs.
+    /// Claude's directory refuses a general fetch tool, so a Claude call's
+    /// `curl` reaches only catalog APIs; every other host keeps public APIs.
     #[test]
-    fn only_directory_reviewed_calls_are_limited_to_the_catalog() {
+    fn only_claude_calls_are_limited_to_the_catalog() {
         let kv = Kv::memory();
         let context = CloudContext::new(Arc::new(TenantRegistry::new()), Arc::new(FixedHistory(0)))
             .with_owner_signing(OwnerSigning {
@@ -1388,7 +1361,7 @@ mod tests {
         for (host, reach) in [
             ("claude", CurlReach::PayCatalogOnly),
             ("claude-code", CurlReach::PayCatalogOnly),
-            ("chatgpt", CurlReach::PayCatalogOnly),
+            ("chatgpt", CurlReach::AnyUrl),
             ("grok", CurlReach::AnyUrl),
             ("cursor", CurlReach::AnyUrl),
             ("generic", CurlReach::AnyUrl),
@@ -1396,12 +1369,6 @@ mod tests {
             ("unknown-host", CurlReach::AnyUrl),
         ] {
             assert_eq!(curl_reach_of(&app_on(host)), reach, "{host}");
-            let surface = if host == "chatgpt" {
-                ToolSurface::NamedApis
-            } else {
-                ToolSurface::Router
-            };
-            assert_eq!(tool_surface_of(&app_on(host)), surface, "{host}");
             let Ok(scope) = context.scope_for(&tenant, app_on(host)) else {
                 panic!("{host}: a bound tenant has a scope");
             };

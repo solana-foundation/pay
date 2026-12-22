@@ -197,7 +197,7 @@ fn first_sentence(text: &str) -> String {
     }
     let mut out = trimmed[..end].trim().to_string();
     if out.len() > 250 {
-        out.truncate(250);
+        out.truncate(out.floor_char_boundary(250));
         out.push('…');
     }
     out
@@ -305,6 +305,16 @@ mod tests {
     fn first_sentence_skips_markdown_headings() {
         let text = "# Some Title\n\nThe real description sentence. More stuff here.";
         assert_eq!(first_sentence(text), "The real description sentence.");
+    }
+
+    #[test]
+    fn first_sentence_truncates_multibyte_text_on_a_char_boundary() {
+        // 3-byte characters and no ". ", so the 250-byte cut lands inside one.
+        let text = "提供实时天气数据和历史气象记录".repeat(10);
+        let out = first_sentence(&text);
+        assert!(out.ends_with('…'));
+        assert!(text.starts_with(out.trim_end_matches('…')));
+        assert!(out.len() <= 250 + '…'.len_utf8());
     }
 
     #[test]

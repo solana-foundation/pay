@@ -354,12 +354,17 @@ mod tests {
     use crate::grants::GrantKind;
     use crate::store::Kv;
     use ed25519_dalek::{Signer, SigningKey};
+    use pay_core::keystore::{PaymentAmount, UsdAmount};
 
     const TOKEN_PROGRAM: Pubkey =
         Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 
     fn payment_intent() -> AuthIntent {
-        AuthIntent::authorize_payment_details("$0.05", "search", "api.example.com")
+        AuthIntent::authorize_payment_details(
+            &PaymentAmount::Usd(UsdAmount::from_minor_units(500)),
+            "search",
+            "api.example.com",
+        )
     }
 
     struct Fixture {
@@ -575,7 +580,11 @@ mod tests {
             ),
             (
                 "subscription",
-                AuthIntent::authorize_subscription("$5.00", "plan", "api.example.com"),
+                AuthIntent::authorize_subscription(
+                    &PaymentAmount::Usd(UsdAmount::from_minor_units(50_000)),
+                    "plan",
+                    "api.example.com",
+                ),
             ),
         ] {
             assert!(announce(&fixture, &intent).is_err(), "{kind}");

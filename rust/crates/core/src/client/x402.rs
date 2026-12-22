@@ -309,7 +309,7 @@ pub fn build_payment_for_attempt(
             &network,
             store,
             account_override,
-            &amount,
+            &amount.to_string(),
             &intent,
             auth_override,
         )?;
@@ -525,11 +525,7 @@ fn prepare_channel_payment(
     auth_override: crate::signer::AuthOverride,
     cached_signer: Option<std::sync::Arc<crate::signer::ResolvedSigner>>,
 ) -> Result<ChannelPaymentSetup> {
-    // The escrow framing must not be folded into the amount string: a prefixed
-    // value like "channel escrow: $25.00" is unparseable by
-    // `PaymentLimit::from_amount`, which would drop the amount-specific spend
-    // limit and fall back to the generic authorization action. Keep the amount
-    // canonical and carry the escrow context in the intent kind instead.
+    // The escrow framing is carried by the intent kind, not the amount.
     let display_amount =
         crate::client::prompt::payment_display_amount(offer.amount, offer.asset, None)?;
     let prompt_context = crate::client::prompt::payment_prompt_context(None, &[resource_url]);
@@ -563,7 +559,7 @@ fn prepare_channel_payment(
                     &route.network,
                     store,
                     account_override,
-                    &display_amount,
+                    &display_amount.to_string(),
                     &intent,
                     auth_override,
                 )?;
@@ -1385,7 +1381,9 @@ fn parse_payment_required_envelope_header(value: &str) -> Option<PaymentRequired
 
 #[cfg(test)]
 fn format_amount(amount: &str, currency: &str) -> String {
-    crate::client::prompt::payment_display_amount(amount, currency, None).unwrap()
+    crate::client::prompt::payment_display_amount(amount, currency, None)
+        .unwrap()
+        .to_string()
 }
 
 fn detect_x402_version(headers: &[(String, String)], body: Option<&str>) -> u64 {
@@ -1687,41 +1685,6 @@ mod tests {
     }
 
     #[test]
-    fn format_value_zero() {
-        assert_eq!(crate::client::prompt::format_value(0.0), "0");
-    }
-
-    #[test]
-    fn format_value_large() {
-        assert_eq!(crate::client::prompt::format_value(1.5), "1.50");
-    }
-
-    #[test]
-    fn format_value_preserves_fractional_cent_fees() {
-        assert_eq!(crate::client::prompt::format_value(1.0015), "1.0015");
-    }
-
-    #[test]
-    fn format_value_cents() {
-        assert_eq!(crate::client::prompt::format_value(0.01), "0.01");
-    }
-
-    #[test]
-    fn format_value_milli() {
-        assert_eq!(crate::client::prompt::format_value(0.005), "0.005");
-    }
-
-    #[test]
-    fn format_value_micro() {
-        assert_eq!(crate::client::prompt::format_value(0.0005), "0.0005");
-    }
-
-    #[test]
-    fn format_value_tiny() {
-        assert_eq!(crate::client::prompt::format_value(0.00005), "0.000050");
-    }
-
-    #[test]
     fn format_amount_usdc() {
         assert_eq!(format_amount("1000000", "USDC"), "$1.00");
     }
@@ -1743,8 +1706,8 @@ mod tests {
     }
 
     #[test]
-    fn format_amount_invalid_number() {
-        assert_eq!(format_amount("abc", "USDC"), "$0");
+    fn non_numeric_amount_is_rejected_not_shown_as_zero() {
+        assert!(crate::client::prompt::payment_display_amount("abc", "USDC", None).is_err());
     }
 
     #[test]
@@ -2238,6 +2201,8 @@ mod tests {
         // The kit reads each term from its x402 field only (RULINGS X1).
         let mut extra = extra.unwrap_or_else(|| serde_json::json!({}));
         extra["recentBlockhash"] = bs58::encode([blockhash_seed; 32]).into_string().into();
+        // The kit refuses an exact offer that names no fee payer.
+        extra["feePayer"] = "AepWpq3GQwL8CeKMtZyKtKPa7W91Coygh3ropAJapVdU".into();
         Challenge {
             x402_version: pay_kit::x402::X402_VERSION_V2,
             requirements: serde_json::from_value(serde_json::json!({

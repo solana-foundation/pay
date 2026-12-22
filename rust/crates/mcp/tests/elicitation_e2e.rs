@@ -88,7 +88,10 @@ async fn run_with_action(
 
     let server_peer = server.peer().clone();
     let auth = ElicitationAuth::new(server_peer);
-    let intent = AuthIntent::authorize_payment("$0.50", "test API call");
+    let intent = AuthIntent::authorize_payment(
+        &pay_keystore::PaymentAmount::Usd(pay_keystore::UsdAmount::from_minor_units(5_000)),
+        "test API call",
+    );
 
     // ElicitationAuth's `authenticate` is sync and bridges to async via
     // block_in_place. That requires a multi-thread runtime, which the

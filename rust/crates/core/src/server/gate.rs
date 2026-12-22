@@ -3319,6 +3319,8 @@ mod tests {
         let rpc = crate::test_rpc::install_blockhash_rpc();
         let x402 = X402::new(pay_kit::x402::server::Config {
             rpc_url: Some(rpc.to_string()),
+            // The kit's client refuses an exact offer that names no fee payer.
+            fee_payer_key: Some(solana_pubkey::Pubkey::new_unique().to_string()),
             ..x402_test_config()
         })
         .unwrap();

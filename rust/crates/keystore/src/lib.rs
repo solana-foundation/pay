@@ -6,6 +6,7 @@
 //!
 //! The `Keystore` struct composes them with shared logic (keypair validation, pubkey separation).
 
+pub mod amount;
 pub mod auth;
 mod error;
 mod status;
@@ -18,6 +19,7 @@ pub mod macos;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
+pub use amount::{PaymentAmount, UsdAmount};
 pub use auth::{AuthGate, AuthIntent, PaymentLimit, USD_MINOR_UNITS_PER_DOLLAR};
 pub use error::{Error, Result};
 pub use store::SecretStore;

@@ -100,10 +100,14 @@ impl Drop for Blocked {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::usd;
 
     #[test]
     fn payment_prompt_reports_blocked_permission() {
-        let report = blocked_report(&AuthIntent::authorize_payment("$0.05", "api.example.com"));
+        let report = blocked_report(&AuthIntent::authorize_payment(
+            &usd("$0.05"),
+            "api.example.com",
+        ));
         assert_eq!(
             report,
             "\x1b]7501;state=blocked:kind=permission:app=pay:msg=QXBwcm92ZSBwYXltZW50\x1b\\"
@@ -119,7 +123,7 @@ mod tests {
     #[test]
     fn reports_stay_within_the_spec_charset() {
         let intents = [
-            AuthIntent::authorize_payment("$1.00", "x"),
+            AuthIntent::authorize_payment(&usd("$1.00"), "x"),
             AuthIntent::OpenSession(String::new()),
             AuthIntent::UseGatewayFeePayer(String::new()),
             AuthIntent::CreateAccount(String::new()),

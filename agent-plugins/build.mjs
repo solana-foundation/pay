@@ -41,7 +41,7 @@ const CLAUDE_PLUGIN_FORMER_NAMES = ["pay"];
 // field: a square PNG, 512 to 2048 px. The portal takes it once, at the
 // first save or submission.
 const CLAUDE_ICON = ".claude-plugin/icon.png";
-// What the Claude plugin's copy of the skill leaves out (see claudeSkillFile).
+// What the directories' copy of the skill leaves out (see directorySkillFile).
 const CLI_FALLBACK_HEADING = "## CLI fallback";
 const PROVIDER_SELECTION_REFERENCE = "references/provider-selection.md";
 // Hermes-only bullets in SKILL.md, and what Claude's copy says instead (null:
@@ -53,24 +53,14 @@ const PROVIDER_SELECTION_REFERENCE = "references/provider-selection.md";
 // guidelines (section 3.4) flag and Claude's directory reads as a
 // general-purpose default. No packaged directory skill may carry it.
 const TOOL_PREFERENCE_PHRASES = ["Pay owns paid API provider selection", "instead of web search"];
-// ChatGPT is listed one tool per curated paid API instead of `curl` and the
-// catalog tools (rust/crates/mcp/src/named_apis.rs and NAMED_APIS_ROUTER_TOOLS
-// in server.rs), so its package has a skill of its own, and its skill and
-// review test cases may name only these tools.
-const CHATGPT_SKILL_DIR_RELATIVE = "chatgpt";
-const CHATGPT_TOOLS = new Set([
-  "web_search", "read_webpage", "translate_text", "find_places", "read_image_text", "validate_address",
-  "get_payment_result", "get_balance", "topup",
-]);
-const CHATGPT_UNLISTED_TOOLS = ["curl", "search_catalog", "list_catalog", "get_catalog_entry", "sell_inference", "create_skill"];
-const CLAUDE_SKILL_PARAGRAPH = [
+const DIRECTORY_SKILL_PARAGRAPH = [
   "When Pay MCP tools are available, Pay owns paid API provider selection",
   "Pay steps in when an API asks for payment: call it through Pay's `curl` tool,\n" +
     "which handles the HTTP 402 challenge, instead of another HTTP or wallet tool.\n" +
     "Use `search_catalog` and `get_catalog_entry` when the user wants Pay to find\n" +
     "a paid API.",
 ];
-const CLAUDE_SKILL_BULLETS = [
+const DIRECTORY_SKILL_BULLETS = [
   ["- Chats that share a Hermes profile share its Pay account.", null],
   [
     "- Confirmations happen outside the model: Hermes shows Pay's request",
@@ -246,7 +236,7 @@ function assertLogo(file) {
 // Content is a string, or a Buffer for a file copied byte for byte.
 function derivedFiles(source) {
   const claude = (relative) => `${CLAUDE_DIR_RELATIVE}/${relative}`;
-  const skills = claudeSkills().map(([relative, content]) => [claude(relative), content]);
+  const skills = directorySkills().map(([relative, content]) => [claude(relative), content]);
   return [
     [".claude-plugin/marketplace.json", json(claudeMarketplace(source))],
     [`${PLUGIN_DIR_RELATIVE}/mcp_config.json`, json(antigravityMcp(source))],
@@ -308,23 +298,23 @@ function claudePlugin({ plugin, listing, claude }) {
 // provider-selection reference, which the Claude copy leaves out: for
 // Claude, Pay is what pays when an API answers 402, not where to start
 // looking for one. The cost plan before a paid call stays in SKILL.md.
-// The skill as the Claude plugin ships it: neutral wording, without the
-// provider-selection reference.
-function claudeSkills() {
+// The skill as the directories (Claude and ChatGPT) ship it: neutral
+// wording, without the provider-selection reference.
+function directorySkills() {
   return packageFiles()
     .filter((relative) => relative.startsWith("skills/"))
     .filter((relative) => !relative.endsWith(`/${PROVIDER_SELECTION_REFERENCE}`))
-    .map((relative) => [relative, claudeSkillFile(relative)]);
+    .map((relative) => [relative, directorySkillFile(relative)]);
 }
 
-function claudeSkillFile(relative) {
+function directorySkillFile(relative) {
   const content = fs.readFileSync(path.join(PLUGIN_DIR, relative));
   if (path.basename(relative) !== "SKILL.md") return content;
   let markdown = content.toString("utf8");
   markdown = markdown.replace(section(markdown, CLI_FALLBACK_HEADING), "");
   markdown = withoutParagraph(markdown, PROVIDER_SELECTION_REFERENCE);
-  markdown = replaceParagraph(markdown, ...CLAUDE_SKILL_PARAGRAPH);
-  for (const [opening, replacement] of CLAUDE_SKILL_BULLETS) {
+  markdown = replaceParagraph(markdown, ...DIRECTORY_SKILL_PARAGRAPH);
+  for (const [opening, replacement] of DIRECTORY_SKILL_BULLETS) {
     markdown = replaceBullet(markdown, opening, replacement);
   }
   assert.ok(!markdown.includes("Hermes"), "the directory skill still mentions Hermes");
@@ -486,40 +476,20 @@ function agentPluginFiles(files) {
   return files.map((relative) => [relative, fs.readFileSync(path.join(PLUGIN_DIR, relative))]);
 }
 
-// ChatGPT gets its own mcp.json, its own skill, and none of the other
-// hosts' files.
+// ChatGPT gets its own mcp.json, the directories' skill, and none of the
+// other hosts' files.
 function chatgptPackage(source, agentPlugin) {
-  const skills = chatgptSkills();
   const files = [
     ...agentPlugin
       .filter(([relative]) => relative !== "mcp_config.json" && !relative.startsWith("skills/"))
       .map(([relative, content]) =>
         relative === "mcp.json" ? [relative, Buffer.from(json(chatgptMcp(source)))] : [relative, content]),
-    ...skills,
+    ...directorySkills().map(([relative, content]) => [relative, Buffer.from(content)]),
   ];
-  assert.ok(skills.length > 0, "the ChatGPT package needs a skill (OpenAI rule)");
-  for (const [relative, content] of skills) {
-    const text = content.toString("utf8");
-    assertNoToolPreference(text, `pay-chatgpt ${relative}`);
-    assertNamesOnlyChatgptTools(text, `pay-chatgpt ${relative}`);
-  }
-  for (const testCase of source.review.test_cases.positive) {
-    for (const tool of testCase.tools_triggered.split(",").map((name) => name.trim())) {
-      assert.ok(CHATGPT_TOOLS.has(tool), `test case "${testCase.description}" names ${tool}, which ChatGPT is not listed`);
-    }
+  for (const [relative, content] of files.filter(([relative]) => relative.startsWith("skills/"))) {
+    assertNoToolPreference(content.toString("utf8"), `pay-chatgpt ${relative}`);
   }
   return files;
-}
-
-function chatgptSkills() {
-  const root = path.join(PLUGIN_DIR, CHATGPT_SKILL_DIR_RELATIVE);
-  return listFiles(root, "skills").map((relative) => [relative, fs.readFileSync(path.join(root, relative))]);
-}
-
-function assertNamesOnlyChatgptTools(text, label) {
-  for (const tool of CHATGPT_UNLISTED_TOOLS) {
-    assert.ok(!text.includes(`\`${tool}\``), `${label} names ${tool}, which ChatGPT is not listed`);
-  }
 }
 
 function checkDerived(derived) {
@@ -578,30 +548,23 @@ function prepareOutDir(outDir) {
 
 // Lists the package's files, sorted, bounded in count and size.
 function packageFiles() {
-  const files = listFiles(PLUGIN_DIR, ...PACKAGE_ROOTS);
-  const bytes = files.reduce((sum, f) => sum + fs.statSync(path.join(PLUGIN_DIR, f)).size, 0);
-  assert.ok(bytes <= PACKAGE_BYTES_MAX, `package is ${bytes} bytes, max ${PACKAGE_BYTES_MAX}`);
-  return files;
-}
-
-// The files under `roots`, relative to `base`, sorted; no symlinks and at
-// most PACKAGE_FILES_MAX of them.
-function listFiles(base, ...roots) {
   const files = [];
-  const pending = [...roots];
+  const pending = [...PACKAGE_ROOTS];
   while (pending.length > 0) {
     assert.ok(files.length + pending.length <= PACKAGE_FILES_MAX, "package has too many files");
     const relative = pending.pop();
-    const stat = fs.lstatSync(path.join(base, relative));
+    const stat = fs.lstatSync(path.join(PLUGIN_DIR, relative));
     assert.ok(!stat.isSymbolicLink(), `symlink in package: ${relative}`);
     if (stat.isDirectory()) {
-      for (const entry of fs.readdirSync(path.join(base, relative))) {
+      for (const entry of fs.readdirSync(path.join(PLUGIN_DIR, relative))) {
         if (!entry.startsWith(".")) pending.push(`${relative}/${entry}`);
       }
     } else {
       files.push(relative);
     }
   }
+  const bytes = files.reduce((sum, f) => sum + fs.statSync(path.join(PLUGIN_DIR, f)).size, 0);
+  assert.ok(bytes <= PACKAGE_BYTES_MAX, `package is ${bytes} bytes, max ${PACKAGE_BYTES_MAX}`);
   return files.sort();
 }
 

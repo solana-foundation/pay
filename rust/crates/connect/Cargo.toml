@@ -3,6 +3,7 @@ name = "pay-connect"
 description = "pay-connect v0: browser onboarding APIs for the pay CLI and hosted connector"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [[bin]]

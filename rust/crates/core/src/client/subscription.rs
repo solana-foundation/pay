@@ -30,6 +30,7 @@ use crate::accounts::{
     resolve_account_for_network,
 };
 use crate::client::mpp::Challenge;
+use crate::keystore::PaymentAmount;
 use crate::{Error, Result};
 
 /// Parsed subscription challenge, useful for both the dispatcher (deciding
@@ -271,7 +272,12 @@ pub fn build_credential_with_authenticate_and_override(
 ) -> Result<BuiltCredential> {
     let decoded = decode(challenge)?;
 
-    let amount_label = format_amount(&decoded.amount_base_units, decoded.decimals);
+    let amount = subscription_amount(&decoded)?;
+    // A USD amount names its coin; any other amount already names its asset.
+    let amount_label = match &amount {
+        PaymentAmount::Usd(_) => format!("{amount} {}", decoded.currency_label),
+        PaymentAmount::Unpriced(text) => text.clone(),
+    };
     let period_label = format!(
         "{count} {unit}{plural}",
         count = decoded.period_count,
@@ -283,20 +289,12 @@ pub fn build_credential_with_authenticate_and_override(
         .description
         .clone()
         .or_else(|| challenge.description.clone())
-        .unwrap_or_else(|| {
-            format!(
-                "Subscribe ({amount_label} {currency} every {period_label})",
-                currency = decoded.currency_label
-            )
-        });
+        .unwrap_or_else(|| format!("Subscribe ({amount_label} every {period_label})"));
     let prompt_context =
         crate::client::prompt::payment_prompt_context(Some(&reason), &[resource_url]);
-    let intent_reason = format!(
-        "Recurring subscription — {amount_label} {currency} every {period_label}",
-        currency = decoded.currency_label
-    );
+    let intent_reason = format!("Recurring subscription — {amount_label} every {period_label}");
     let auth_intent = crate::keystore::AuthIntent::authorize_subscription(
-        &amount_label,
+        &amount,
         &intent_reason,
         &prompt_context.operator,
     )
@@ -320,7 +318,7 @@ pub fn build_credential_with_authenticate_and_override(
             &network,
             store,
             account_override,
-            &amount_label,
+            &amount.to_string(),
             &auth_intent,
             auth_override,
         )?;
@@ -667,18 +665,15 @@ fn resolve_account_name(
     }
 }
 
-fn format_amount(base_units: &str, decimals: u8) -> String {
-    let raw: u128 = base_units.parse().unwrap_or(0);
-    if decimals == 0 {
-        return format!("${raw}");
-    }
-    let divisor = 10u128.pow(decimals as u32);
-    let value = raw as f64 / divisor as f64;
-    if (value * 100.0).round() / 100.0 == value {
-        format!("${value:.2}")
-    } else {
-        format!("${value:.6}")
-    }
+/// The per-period amount, valued at the decimals the challenge signs at.
+fn subscription_amount(decoded: &DecodedSubscriptionChallenge) -> Result<PaymentAmount> {
+    crate::client::prompt::payment_display_amount(
+        &decoded.amount_base_units,
+        &decoded.request.currency,
+        Some(crate::client::prompt::Decimals::new(u64::from(
+            decoded.decimals,
+        ))?),
+    )
 }
 
 #[cfg(test)]
@@ -872,19 +867,16 @@ mod tests {
         let decoded = decode(&challenge).unwrap();
         assert!(decoded.currency_label.contains("…"));
         assert_eq!(decoded.decimals, 5);
+        // An unknown mint is not dollars, so a USD policy cannot bound it.
+        assert_eq!(subscription_amount(&decoded).unwrap().usd(), None);
     }
 
     #[test]
-    fn format_amount_renders_two_decimal_when_exact() {
-        assert_eq!(format_amount("10000000", 6), "$10.00");
-        assert_eq!(format_amount("99900000", 6), "$99.90");
-        assert_eq!(format_amount("0", 6), "$0.00");
-    }
-
-    #[test]
-    fn format_amount_handles_zero_decimals_and_large_values() {
-        assert_eq!(format_amount("42", 0), "$42");
-        assert_eq!(format_amount("123456789", 6), "$123.456789");
+    fn stablecoin_subscription_is_a_usd_amount_for_the_policy() {
+        let decoded = decode(&subscription_challenge("mainnet")).unwrap();
+        let amount = subscription_amount(&decoded).unwrap();
+        assert_eq!(amount.to_string(), "$10.00");
+        assert_eq!(amount.usd().map(|usd| usd.minor_units()), Some(100_000));
     }
 
     #[test]
