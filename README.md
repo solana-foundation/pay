@@ -56,6 +56,15 @@ pay.sh runs as a hosted MCP server at `https://mcp.pay.sh/connect`, with OAuth s
 
 The [AI agents guide](https://pay.sh/docs/using-pay/ai-agents) has the details. To pay from a wallet on your own machine instead, use the CLI below: `pay claude` and `pay codex` start your agent with pay already in it.
 
+## pay.sh in action
+
+<a href="https://www.youtube.com/playlist?list=PLfF4misS6NgI">
+  <picture>
+    <source srcset="https://github.com/solana-foundation/pay/raw/main/docs/assets/youtube.png">
+    <img alt="pay.sh video series on YouTube" width="100%" src="https://github.com/solana-foundation/pay/raw/main/docs/assets/youtube.png">
+  </picture>
+</a>
+
 ## Key Features
 
 ### 💵 Transparent 402 Handling
