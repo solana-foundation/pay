@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use crate::context::{CurlReach, LocalContext, PayContext};
 use crate::detached::Detached;
-use crate::ledger::LedgerAgentIntent;
 use crate::tools;
+use crate::topup::{TopupFlow, TopupFlows};
 use pay_core::client::fetch::OutboundPolicy;
 
 pub struct PayMcp {
@@ -26,9 +26,8 @@ pub struct PayMcp {
     detached: Arc<Detached>,
     /// Where this server runs, which decides how `curl` is listed.
     hosting: Hosting,
-    /// Proposes top-ups from the user's Ledger. `topup` lists that method only
-    /// when this is set, which a hosted server never does.
-    ledger: Option<Arc<dyn LedgerAgentIntent>>,
+    /// The ways `topup` can fund an account here.
+    topups: TopupFlows,
 }
 
 /// Where a server runs: on the user's machine, or as mcp.pay.sh.
@@ -89,42 +88,22 @@ document, Pay validates the method and JSON request body before sending and
 returns a clear validation error instead of submitting the request or payment.
 "#;
 
-/// `topup` on a server that can propose Ledger transfers.
-const LEDGER_TOPUP_DESCRIPTION: &str = r#"Top up the user's Pay account.
-
-Use this when the user asks to top up, fund, add money, deposit stablecoins, or
-create a QR code for adding funds to Pay. The user must choose the top-up method:
-`mobile_wallet` for a Solana Pay USDC QR code, `onramp` for a provider QR code,
-or `ledger_agent_intent` for a USDC transfer proposed to their Ledger. When
-`method` is `onramp`, the user must also specify the provider (`coinbase`,
-`paypal`, or `venmo`). This tool never moves funds: it renders a QR PNG and
-returns the funding address, and a proposed transfer moves nothing until the
-user approves it on their Ledger.
-"#;
-
 impl PayMcp {
-    /// Let `topup` propose transfers from the user's Ledger, and list it so.
-    pub(crate) fn with_ledger(mut self, ledger: Arc<dyn LedgerAgentIntent>) -> Self {
-        assert_eq!(self.hosting, Hosting::Local, "Ledger proposals are local");
-        self.ledger = Some(ledger);
-        let declared = Self::tool_router();
-        let declared = declared.get("topup").expect("topup is declared");
-        let topup = self.topup_listing();
-        topup.input_schema = declared.input_schema.clone();
-        topup.description = Some(LEDGER_TOPUP_DESCRIPTION.into());
-        let hints = topup.annotations.as_mut().expect("topup declares hints");
-        // Each call submits a new proposal to Ledger's service. It is still
-        // not destructive: only the user's approval moves funds.
-        hints.read_only_hint = Some(false);
-        hints.idempotent_hint = Some(false);
-        hints.open_world_hint = Some(true);
+    /// Offer another way to top up. Only a local server: a hosted one must not
+    /// run anything for its callers.
+    pub(crate) fn with_topup(mut self, flow: Arc<dyn TopupFlow>) -> Self {
+        assert_eq!(self.hosting, Hosting::Local, "added flows are local");
+        self.topups.add(flow);
+        self.list_topup();
         self
     }
 
-    /// How the router lists `topup`.
-    fn topup_listing(&mut self) -> &mut rmcp::model::Tool {
+    /// List `topup` with the flows this server has.
+    fn list_topup(&mut self) {
+        let mut topup = Self::topup_tool_attr();
+        self.topups.describe(&mut topup);
         let route = self.tool_router.map.get_mut("topup");
-        &mut route.expect("topup is always routed").attr
+        route.expect("topup is always routed").attr = topup;
     }
 
     /// The tools listed to a caller whose `curl` has `reach`: the router's
@@ -199,10 +178,9 @@ impl PayMcp {
             catalog_outbound: OutboundPolicy::Unrestricted,
             detached: Arc::new(Detached::default()),
             hosting: Hosting::Local,
-            ledger: None,
+            topups: TopupFlows::default(),
         };
-        let topup = server.topup_listing();
-        topup.input_schema = Arc::new(tools::topup::without_ledger(&topup.input_schema));
+        server.list_topup();
         for tool in HOSTED_ONLY_TOOLS {
             server.tool_router.disable_route(*tool);
         }
@@ -433,15 +411,8 @@ fees and setup costs. Use this to check available funds before making paid API c
             idempotent_hint = true,
             open_world_hint = false
         ),
-        description = r#"Generate a top-up QR code PNG for the user's Pay account.
-
-Use this when the user asks to top up, fund, add money, deposit stablecoins, or
-create a QR code for adding funds to Pay. The user must choose the top-up method:
-`mobile_wallet` for a Solana Pay USDC QR code, or `onramp` for a provider QR
-code. When `method` is `onramp`, the user must also specify the provider
-(`coinbase`, `paypal`, or `venmo`). This tool does not spend funds or initiate
-a purchase; it only renders the QR PNG and returns the funding address.
-"#
+        // Listed by `TopupFlows::describe`, from the flows this server has.
+        description = "Fund the user's Pay account."
     )]
     async fn topup(
         &self,
@@ -450,10 +421,7 @@ a purchase; it only renders the QR PNG and returns the funding address.
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let scope = self.context.scope(&ctx)?;
         let ct = ctx.ct;
-        tools::topup::run(params, &scope, self.ledger.clone(), move || {
-            ct.is_cancelled()
-        })
-        .await
+        tools::topup::run(params, &scope, &self.topups, move || ct.is_cancelled()).await
     }
 
     #[tool(
@@ -665,16 +633,10 @@ mod tests {
         }
     }
 
-    struct NoLedger;
-
-    impl LedgerAgentIntent for NoLedger {
-        fn propose(
-            &self,
-            _: &crate::LedgerTransfer,
-            _: &dyn Fn() -> bool,
-        ) -> Result<crate::LedgerProposal, String> {
-            unreachable!("listing tools proposes nothing")
-        }
+    fn with_ledger(server: PayMcp) -> PayMcp {
+        server.with_topup(crate::topup::tests::FakeProposals::answering(Err(
+            "listing tools starts nothing".to_string(),
+        )))
     }
 
     #[test]
@@ -694,13 +656,14 @@ mod tests {
             let listed = serde_json::to_string(&tool).expect("tool serializes");
             assert!(!listed.to_lowercase().contains("ledger"), "{listed}");
             assert!(listed.contains("\"mobile_wallet\"") && listed.contains("\"onramp\""));
-            assert_eq!(tool.annotations.unwrap().read_only_hint, Some(true));
+            assert!(listed.contains("it only renders the QR PNG"), "{listed}");
+            let hints = tool.annotations.unwrap();
+            assert_eq!(hints.read_only_hint, Some(true));
+            assert_eq!(hints.idempotent_hint, Some(true));
+            assert_eq!(hints.open_world_hint, Some(false));
         }
 
-        let tool = topup(
-            &PayMcp::new().with_ledger(Arc::new(NoLedger)),
-            CurlReach::AnyUrl,
-        );
+        let tool = topup(&with_ledger(PayMcp::new()), CurlReach::AnyUrl);
         let listed = serde_json::to_string(&tool).expect("tool serializes");
         assert!(listed.contains("\"ledger_agent_intent\""), "{listed}");
         assert!(listed.contains("\"ledger_profile\""), "{listed}");
@@ -716,7 +679,7 @@ mod tests {
     #[test]
     fn instructions_do_not_promote_a_topup_method() {
         for server in [
-            PayMcp::new().with_ledger(Arc::new(NoLedger)),
+            with_ledger(PayMcp::new()),
             PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default()),
         ] {
             let instructions = server.get_info().instructions.expect("instructions");

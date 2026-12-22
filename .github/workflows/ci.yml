@@ -85,7 +85,9 @@ jobs:
           workspaces: rust
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo clippy --workspace --all-targets --features pay/ledger,pay-core/ledger -- -D warnings
+      - run: cargo clippy --workspace --all-targets --features pay/ledger,pay/ledger-agent-intent,pay-core/ledger -- -D warnings
+      # Off by default, so the workspace test run skips it.
+      - run: cargo test -p pay --features ledger-agent-intent -- wallet_cli commands::mcp
       # pay-connect's connector must build without Privy; its tests need it.
       - run: cargo clippy -p pay-connect --no-default-features --features mcp -- -D warnings
 

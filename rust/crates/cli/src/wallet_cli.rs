@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use pay_mcp::{LedgerAgentIntent, LedgerProposal, LedgerTransfer};
+use pay_mcp::{TopupEffect, TopupFlow, TopupLink, TopupMethod, TopupRequest, USDC_MINT};
 use serde::Deserialize;
 
 /// The Agent Intent review app, for a proposal whose link `send` did not return.
@@ -37,23 +37,39 @@ const DESCRIPTION: &str = "Top up Pay";
 const SETUP: &str = "Setup: https://developers.ledger.com/docs/ai-tools/agent-intent. \
      `mobile_wallet` and `onramp` work without it.";
 
-/// Proposes `pay mcp`'s Ledger top-ups through the user's `wallet-cli`, looked
-/// up on each one: `pay mcp` runs nothing until the user picks this method.
-pub struct WalletCliTopups;
+const INSTRUCTIONS: &str = "Send the user target_url to approve the transfer on their Ledger; \
+     when they reply, call get_balance before retrying the paid call. If they rejected it, do not \
+     propose another unless they ask.";
 
-impl LedgerAgentIntent for WalletCliTopups {
-    fn propose(
+/// Tops up from the user's Ledger through their `wallet-cli`, looked up on
+/// each call: `pay mcp` runs nothing until the user picks this method.
+pub struct LedgerAgentIntent;
+
+impl TopupFlow for LedgerAgentIntent {
+    fn method(&self) -> TopupMethod {
+        TopupMethod::LedgerAgentIntent
+    }
+
+    fn effect(&self) -> TopupEffect {
+        TopupEffect::Proposal
+    }
+
+    fn summary(&self) -> &'static str {
+        "a USDC transfer proposed to their Ledger"
+    }
+
+    fn start(
         &self,
-        transfer: &LedgerTransfer,
+        request: &TopupRequest,
         is_cancelled: &dyn Fn() -> bool,
-    ) -> Result<LedgerProposal, String> {
+    ) -> Result<TopupLink, String> {
         let wallet_cli = WalletCli::on_path().ok_or_else(|| {
             format!(
                 "`ledger_agent_intent` needs Ledger's `wallet-cli` on the `PATH` of `pay mcp`, \
                  and none was found. {SETUP}"
             )
         })?;
-        wallet_cli.propose_topup(transfer, is_cancelled)
+        wallet_cli.start_topup(request, is_cancelled)
     }
 }
 
@@ -207,18 +223,18 @@ impl WalletCli {
             .collect())
     }
 
-    /// Propose `transfer`, once its profile and sender are known.
-    fn propose_topup(
+    /// Propose `request`, once its profile and sender are known.
+    fn start_topup(
         &self,
-        transfer: &LedgerTransfer,
+        request: &TopupRequest,
         is_cancelled: &dyn Fn() -> bool,
-    ) -> Result<LedgerProposal, String> {
-        let requested = transfer.profile.clone();
+    ) -> Result<TopupLink, String> {
+        let requested = request.ledger_profile.clone();
         let profile = choose_profile(
             requested.or_else(|| self.default_profile.clone()),
             self.enrolled_profiles()?,
         )?;
-        let requested = transfer.sender.clone();
+        let requested = request.ledger_account.clone();
         let sender = match requested.or_else(|| self.default_account.clone()) {
             Some(sender) => sender,
             None => only_solana_account(self.solana_accounts()?, &profile)?,
@@ -230,10 +246,10 @@ impl WalletCli {
         let proposed = self.propose(&TransferProposal {
             profile: &profile,
             account: &sender,
-            recipient: &transfer.recipient,
-            amount: &transfer.amount_usdc,
+            recipient: &request.address,
+            amount: &request.amount_text(),
             ticker: "USDC",
-            mint: transfer.mint,
+            mint: USDC_MINT,
             description: DESCRIPTION,
         });
         // Cancelled mid-send: an intent may exist that nobody will see.
@@ -246,10 +262,13 @@ impl WalletCli {
             );
         }
         let proposed = proposed?;
-        Ok(LedgerProposal {
-            review_url: proposed
+        Ok(TopupLink {
+            url: proposed
                 .deeplink
                 .unwrap_or_else(|| REVIEW_APP_URL.to_string()),
+            instructions: INSTRUCTIONS,
+            amount_usdc: Some(request.amount_usdc),
+            provider: None,
             intent_id: proposed.intent_id,
             sender: proposed.sender,
         })
@@ -1002,13 +1021,13 @@ mod tests {
             )
         }
 
-        fn transfer() -> LedgerTransfer {
-            LedgerTransfer {
-                recipient: PAY_ADDRESS.to_string(),
-                amount_usdc: "5".to_string(),
-                mint: MINT,
-                profile: None,
-                sender: Some("solana-1".to_string()),
+        fn request() -> TopupRequest {
+            TopupRequest {
+                address: PAY_ADDRESS.to_string(),
+                amount_usdc: 5.0,
+                onramp: None,
+                ledger_profile: None,
+                ledger_account: Some("solana-1".to_string()),
             }
         }
 
@@ -1018,14 +1037,18 @@ mod tests {
                 r#""int-1""#,
                 r#""https://app.agents.ledger.com/i/int-1""#,
             ));
-            let proposal = fake.cli().propose_topup(&transfer(), &|| false).unwrap();
+            let proposal = fake.cli().start_topup(&request(), &|| false).unwrap();
 
-            let expected = LedgerProposal {
-                review_url: "https://app.agents.ledger.com/i/int-1".to_string(),
-                intent_id: Some("int-1".to_string()),
-                sender: Some("Sender1".to_string()),
-            };
-            assert_eq!(proposal, expected);
+            assert_eq!(proposal.url, "https://app.agents.ledger.com/i/int-1");
+            assert_eq!(proposal.intent_id.as_deref(), Some("int-1"));
+            assert_eq!(proposal.sender.as_deref(), Some("Sender1"));
+            assert_eq!(proposal.amount_usdc, Some(5.0));
+            assert!(proposal.instructions.contains("get_balance"));
+            assert!(
+                proposal
+                    .instructions
+                    .contains("If they rejected it, do not")
+            );
             assert_eq!(
                 fake.sends(),
                 [format!(
@@ -1039,19 +1062,16 @@ mod tests {
         #[test]
         fn falls_back_to_the_review_app_without_id_or_link() {
             let fake = FakeWalletCli::proposing(&proposed("null", "null"));
-            let proposal = fake.cli().propose_topup(&transfer(), &|| false).unwrap();
+            let proposal = fake.cli().start_topup(&request(), &|| false).unwrap();
 
-            assert_eq!(proposal.review_url, REVIEW_APP_URL);
+            assert_eq!(proposal.url, REVIEW_APP_URL);
             assert_eq!(proposal.intent_id, None);
         }
 
         #[test]
         fn without_an_enrolled_profile_points_to_the_other_methods() {
             let fake = FakeWalletCli::new(r#"{"status":"success","profiles":[]}"#, "{}", 0);
-            let err = fake
-                .cli()
-                .propose_topup(&transfer(), &|| false)
-                .unwrap_err();
+            let err = fake.cli().start_topup(&request(), &|| false).unwrap_err();
             assert!(err.contains("No Agent Intent profile"), "{err}");
             assert!(err.contains("`mobile_wallet` and `onramp` work"), "{err}");
             assert!(fake.sends().is_empty());
@@ -1060,10 +1080,7 @@ mod tests {
         #[test]
         fn asks_for_a_profile_when_several_are_enrolled() {
             let fake = FakeWalletCli::new(TWO_PROFILES, "{}", 0);
-            let err = fake
-                .cli()
-                .propose_topup(&transfer(), &|| false)
-                .unwrap_err();
+            let err = fake.cli().start_topup(&request(), &|| false).unwrap_err();
             assert!(
                 err.contains(
                     "p2 (VPS agent, openclaw, 2026-11-26); p1 (Laptop agent, claude-code, \
@@ -1076,22 +1093,22 @@ mod tests {
 
             // Control: naming an enrolled one proposes with it.
             let fake = FakeWalletCli::new(TWO_PROFILES, &proposed("null", "null"), 0);
-            let chosen = LedgerTransfer {
-                profile: Some("p2".to_string()),
-                ..transfer()
+            let chosen = TopupRequest {
+                ledger_profile: Some("p2".to_string()),
+                ..request()
             };
-            fake.cli().propose_topup(&chosen, &|| false).unwrap();
+            fake.cli().start_topup(&chosen, &|| false).unwrap();
             assert!(fake.sends()[0].contains("--profile=p2"));
         }
 
         #[test]
         fn refuses_a_profile_that_is_not_enrolled() {
             let fake = FakeWalletCli::proposing(&proposed(r#""int-1""#, r#""https://x""#));
-            let expired = LedgerTransfer {
-                profile: Some("old".to_string()),
-                ..transfer()
+            let expired = TopupRequest {
+                ledger_profile: Some("old".to_string()),
+                ..request()
             };
-            let err = fake.cli().propose_topup(&expired, &|| false).unwrap_err();
+            let err = fake.cli().start_topup(&expired, &|| false).unwrap_err();
             assert!(err.contains("`old` is not an enrolled"), "{err}");
             assert!(fake.sends().is_empty());
         }
@@ -1099,11 +1116,11 @@ mod tests {
         #[test]
         fn asks_for_the_sender_account() {
             let fake = FakeWalletCli::proposing(&proposed(r#""int-1""#, r#""https://x""#));
-            let no_sender = LedgerTransfer {
-                sender: None,
-                ..transfer()
+            let no_sender = TopupRequest {
+                ledger_account: None,
+                ..request()
             };
-            let err = fake.cli().propose_topup(&no_sender, &|| false).unwrap_err();
+            let err = fake.cli().start_topup(&no_sender, &|| false).unwrap_err();
             assert!(
                 err.contains(": solana-1, solana-2.") && err.contains("`ledger_account`"),
                 "{err}"
@@ -1115,7 +1132,7 @@ mod tests {
         #[test]
         fn proposes_nothing_once_the_call_is_cancelled() {
             let fake = FakeWalletCli::proposing(&proposed(r#""int-1""#, r#""https://x""#));
-            let err = fake.cli().propose_topup(&transfer(), &|| true).unwrap_err();
+            let err = fake.cli().start_topup(&request(), &|| true).unwrap_err();
             assert!(err.contains("nothing was proposed"), "{err}");
             // The check runs after listing profiles, right before `send`.
             assert!(
@@ -1136,11 +1153,11 @@ mod tests {
                 &proposed(r#""int-1""#, r#""https://x""#),
                 0,
             );
-            let unnamed = LedgerTransfer {
-                sender: None,
-                ..transfer()
+            let unnamed = TopupRequest {
+                ledger_account: None,
+                ..request()
             };
-            fake.cli().propose_topup(&unnamed, &|| false).unwrap();
+            fake.cli().start_topup(&unnamed, &|| false).unwrap();
             assert!(
                 fake.sends()[0].contains("--account=solana-1"),
                 "{:?}",
@@ -1155,11 +1172,11 @@ mod tests {
             let cli = fake
                 .cli()
                 .with_defaults(Some("p2".to_string()), Some("solana-2".to_string()));
-            let unnamed = LedgerTransfer {
-                sender: None,
-                ..transfer()
+            let unnamed = TopupRequest {
+                ledger_account: None,
+                ..request()
             };
-            cli.propose_topup(&unnamed, &|| false).unwrap();
+            cli.start_topup(&unnamed, &|| false).unwrap();
             assert!(
                 fake.sends()[0].contains("--profile=p2 --account=solana-2"),
                 "{:?}",
@@ -1167,12 +1184,12 @@ mod tests {
             );
 
             // Control: the call's own choice wins over the defaults.
-            let named = LedgerTransfer {
-                profile: Some("p1".to_string()),
-                sender: Some("solana-1".to_string()),
-                ..transfer()
+            let named = TopupRequest {
+                ledger_profile: Some("p1".to_string()),
+                ledger_account: Some("solana-1".to_string()),
+                ..request()
             };
-            cli.propose_topup(&named, &|| false).unwrap();
+            cli.start_topup(&named, &|| false).unwrap();
             assert!(
                 fake.sends()[1].contains("--profile=p1 --account=solana-1"),
                 "{:?}",
@@ -1187,10 +1204,7 @@ mod tests {
                 r#"{"ok":false,"error":{"message":"No account labeled \"solana-1\" in session."}}"#,
                 1,
             );
-            let err = fake
-                .cli()
-                .propose_topup(&transfer(), &|| false)
-                .unwrap_err();
+            let err = fake.cli().start_topup(&request(), &|| false).unwrap_err();
             assert!(err.contains("No account labeled"), "{err}");
         }
 
@@ -1202,13 +1216,13 @@ mod tests {
             let cli = WalletCli::on_path()
                 .expect("wallet-cli on PATH")
                 .with_dry_run();
-            let real = LedgerTransfer {
-                amount_usdc: "1".to_string(),
-                profile: std::env::var("PAY_LEDGER_E2E_PROFILE").ok(),
-                sender: std::env::var("PAY_LEDGER_E2E_ACCOUNT").ok(),
-                ..transfer()
+            let real = TopupRequest {
+                amount_usdc: 1.0,
+                ledger_profile: std::env::var("PAY_LEDGER_E2E_PROFILE").ok(),
+                ledger_account: std::env::var("PAY_LEDGER_E2E_ACCOUNT").ok(),
+                ..request()
             };
-            let proposal = cli.propose_topup(&real, &|| false).unwrap();
+            let proposal = cli.start_topup(&real, &|| false).unwrap();
             assert_eq!(proposal.intent_id, None, "a dry run submits nothing");
         }
     }

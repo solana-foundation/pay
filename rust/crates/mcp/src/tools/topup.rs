@@ -1,5 +1,4 @@
 use std::io::Write;
-use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose};
 use flate2::{Compression, write::ZlibEncoder};
@@ -9,60 +8,11 @@ use rmcp::schemars;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::ledger::{LedgerAgentIntent, LedgerProposal, LedgerTransfer};
+use crate::topup::{OnrampProvider, TopupEffect, TopupFlows, TopupMethod, TopupRequest};
 
-const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const DEFAULT_AMOUNT_USDC: f64 = 5.0;
 const DEFAULT_PIXELS_PER_MODULE: u32 = 8;
 const QUIET_ZONE_MODULES: u32 = 4;
-
-const LEDGER_INSTRUCTIONS: &str = "Send the user target_url to approve the transfer on their Ledger; \
-     when they reply, call get_balance before retrying the paid call. If they rejected it, do not \
-     propose another unless they ask.";
-
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TopupMethod {
-    MobileWallet,
-    Onramp,
-    LedgerAgentIntent,
-}
-
-impl TopupMethod {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::MobileWallet => "mobile_wallet",
-            Self::Onramp => "onramp",
-            Self::LedgerAgentIntent => "ledger_agent_intent",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OnrampProvider {
-    Coinbase,
-    Paypal,
-    Venmo,
-}
-
-impl OnrampProvider {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Coinbase => "coinbase",
-            Self::Paypal => "paypal",
-            Self::Venmo => "venmo",
-        }
-    }
-
-    fn url(self) -> &'static str {
-        match self {
-            Self::Coinbase => "https://www.coinbase.com/",
-            Self::Paypal => "https://www.paypal.com/",
-            Self::Venmo => "https://venmo.com/",
-        }
-    }
-}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct Params {
@@ -89,29 +39,6 @@ pub struct Params {
     /// QR PNG scale. Defaults to 8 pixels per QR module; valid range is 1..=32.
     #[serde(default)]
     pub pixels_per_module: Option<u32>,
-}
-
-/// `topup`'s input `schema` for a server that cannot propose Ledger
-/// transfers: no Ledger method, nor the parameters only it takes.
-pub(crate) fn without_ledger(schema: &rmcp::model::JsonObject) -> rmcp::model::JsonObject {
-    let mut schema = schema.clone();
-    let properties = schema
-        .get_mut("properties")
-        .and_then(|properties| properties.as_object_mut())
-        .expect("topup's schema has properties");
-    for parameter in ["ledger_profile", "ledger_account"] {
-        let removed = properties.remove(parameter);
-        assert!(removed.is_some(), "topup declares {parameter}");
-    }
-    let methods = schema
-        .get_mut("$defs")
-        .and_then(|definitions| definitions.pointer_mut("/TopupMethod/enum"))
-        .and_then(|methods| methods.as_array_mut())
-        .expect("topup's schema lists its methods");
-    let declared = methods.len();
-    methods.retain(|method| method != TopupMethod::LedgerAgentIntent.as_str());
-    assert_eq!(methods.len() + 1, declared, "topup declares the method");
-    schema
 }
 
 #[derive(Debug, Serialize)]
@@ -143,9 +70,13 @@ struct ResolvedAccount {
 pub async fn run(
     params: Params,
     scope: &crate::context::CallScope,
-    ledger: Option<Arc<dyn LedgerAgentIntent>>,
+    flows: &TopupFlows,
     is_cancelled: impl Fn() -> bool + Send + 'static,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
+    let flow = match flows.get(params.method) {
+        Ok(flow) => flow,
+        Err(message) => return Ok(super::tool_error(message)),
+    };
     let accounts = match scope.accounts.load() {
         Ok(accounts) => accounts,
         Err(err) => {
@@ -175,62 +106,36 @@ pub async fn run(
         Ok(amount_usdc) => amount_usdc,
         Err(message) => return Ok(super::tool_error(message)),
     };
-    let mut intent_id = None;
-    let mut sender = None;
-    let (provider, target_url, response_amount, instructions) = match params.method {
-        TopupMethod::MobileWallet => (
-            None,
-            solana_pay_url(&account.address, amount_usdc),
-            (amount_usdc > 0.0).then_some(amount_usdc),
-            "Scan with a Solana mobile wallet and send USDC to this Pay account.",
-        ),
-        TopupMethod::Onramp => {
-            let Some(provider) = params.onramp else {
-                return Ok(super::tool_error(
-                    "`onramp` is required when `method` is `onramp`",
-                ));
-            };
-            (
-                Some(provider),
-                provider.url().to_string(),
-                None,
-                "Open the onramp provider, buy USDC or another supported stablecoin, then withdraw/send to the funding address.",
-            )
-        }
-        TopupMethod::LedgerAgentIntent => {
-            let proposed = match propose_ledger_topup(
-                &params,
-                scope,
-                ledger,
-                &accounts,
-                &account,
-                amount_usdc,
-                is_cancelled,
-            )
-            .await
-            {
-                Ok(proposed) => proposed,
-                Err(message) => return Ok(super::tool_error(message)),
-            };
-            intent_id = proposed.intent_id;
-            sender = proposed.sender;
-            (
-                None,
-                proposed.review_url,
-                Some(amount_usdc),
-                LEDGER_INSTRUCTIONS,
-            )
-        }
+    let request = TopupRequest {
+        address: account.address.clone(),
+        amount_usdc,
+        onramp: params.onramp,
+        ledger_profile: params.ledger_profile,
+        ledger_account: params.ledger_account,
+    };
+    let effect = flow.effect();
+    if effect == TopupEffect::Proposal
+        && let Err(message) = check_proposal(&request, &account.label, scope, &accounts)
+    {
+        return Ok(super::tool_error(message));
+    }
+    // rmcp drops the response of a cancelled call without stopping this task,
+    // so a flow that submits something checks for itself.
+    let started = tokio::task::spawn_blocking(move || flow.start(&request, &is_cancelled)).await;
+    let link = match started {
+        Ok(Ok(link)) => link,
+        Ok(Err(message)) => return Ok(super::tool_error(message)),
+        Err(err) => return Ok(super::tool_error(format!("Top-up failed: {err}"))),
     };
 
-    let png = match encode_qr_png(&target_url, pixels_per_module) {
+    let png = match encode_qr_png(&link.url, pixels_per_module) {
         Ok(png) => png,
         Err(err) => return Ok(super::tool_error(format!("Failed to encode QR PNG: {err}"))),
     };
     let png_path = match scope.local_files.as_ref() {
         Some(files) => match png_path_or_error(
             write_qr_png(files, params.method, &account.address, &png),
-            params.method,
+            effect,
         ) {
             Ok(path) => path,
             Err(message) => return Ok(super::tool_error(message)),
@@ -240,16 +145,16 @@ pub async fn run(
 
     let response = TopupResponse {
         method: params.method.as_str(),
-        provider: provider.map(OnrampProvider::as_str),
+        provider: link.provider,
         account: account.label,
         funding_address: account.address,
-        target_url,
+        target_url: link.url,
         png_path,
         mime_type: "image/png",
-        amount_usdc: response_amount,
-        instructions,
-        intent_id,
-        sender,
+        amount_usdc: link.amount_usdc,
+        instructions: link.instructions,
+        intent_id: link.intent_id,
+        sender: link.sender,
     };
     let json = match serde_json::to_string_pretty(&response) {
         Ok(json) => json,
@@ -267,57 +172,30 @@ pub async fn run(
     ]))
 }
 
-/// Propose a USDC transfer from the user's Ledger to `account`. The recipient
-/// is always a Pay account configured on this machine, never an address the
-/// agent supplied.
-async fn propose_ledger_topup(
-    params: &Params,
+/// What must hold before a transfer is proposed. The recipient is always a Pay
+/// account configured on this machine, never an address the agent supplied.
+fn check_proposal(
+    request: &TopupRequest,
+    label: &str,
     scope: &crate::context::CallScope,
-    ledger: Option<Arc<dyn LedgerAgentIntent>>,
     accounts: &pay_core::accounts::AccountsFile,
-    account: &ResolvedAccount,
-    amount_usdc: f64,
-    is_cancelled: impl Fn() -> bool + Send + 'static,
-) -> Result<LedgerProposal, String> {
-    let Some(ledger) = ledger else {
-        return Err(
-            "`ledger_agent_intent` is not available on this server. Use `mobile_wallet` or \
-             `onramp`."
-                .to_string(),
-        );
-    };
+) -> Result<(), String> {
     let mainnet = pay_core::accounts::MAINNET_NETWORK;
     if let Some(network) = scope.network_override.as_deref().filter(|n| *n != mainnet) {
         return Err(format!(
-            "Ledger top-ups fund mainnet Pay accounts only; this server enforces {network}."
+            "Proposed top-ups fund mainnet Pay accounts only; this server enforces {network}."
         ));
     }
-    if !is_configured_mainnet_address(&account.address, accounts) {
+    if !is_configured_mainnet_address(&request.address, accounts) {
         return Err(format!(
-            "Ledger top-ups fund Pay accounts configured on this machine only; `{}` is not one. \
-             Run `pay account list` to see them.",
-            account.label
+            "Proposed top-ups fund Pay accounts configured on this machine only; `{label}` is not \
+             one. Run `pay account list` to see them."
         ));
     }
-    let amount = format_usdc_amount(amount_usdc);
-    if amount == "0" {
-        return Err(
-            "`amount_usdc` must be at least 0.000001 for `ledger_agent_intent`".to_string(),
-        );
+    if request.amount_text() == "0" {
+        return Err("`amount_usdc` must be at least 0.000001 for this method".to_string());
     }
-
-    let transfer = LedgerTransfer {
-        recipient: account.address.clone(),
-        amount_usdc: amount,
-        mint: USDC_MINT,
-        profile: params.ledger_profile.clone(),
-        sender: params.ledger_account.clone(),
-    };
-    // rmcp drops the response of a cancelled call without stopping this task,
-    // so the proposer checks for itself.
-    tokio::task::spawn_blocking(move || ledger.propose(&transfer, &is_cancelled))
-        .await
-        .map_err(|err| format!("Ledger top-up failed: {err}"))?
+    Ok(())
 }
 
 fn is_configured_mainnet_address(
@@ -381,33 +259,16 @@ fn validate_amount(amount: Option<f64>) -> Result<f64, String> {
     Ok(amount)
 }
 
-fn solana_pay_url(pubkey: &str, amount_usdc: f64) -> String {
-    if amount_usdc > 0.0 {
-        let amount = format_usdc_amount(amount_usdc);
-        format!("solana:{pubkey}?amount={amount}&spl-token={USDC_MINT}")
-    } else {
-        format!("solana:{pubkey}?spl-token={USDC_MINT}")
-    }
-}
-
-fn format_usdc_amount(amount: f64) -> String {
-    let formatted = format!("{amount:.6}");
-    formatted
-        .trim_end_matches('0')
-        .trim_end_matches('.')
-        .to_string()
-}
-
-/// The saved QR PNG's path. A Ledger proposal already exists by then, so a
-/// failed save must not hide its review link.
+/// The saved QR PNG's path. A proposal already exists by then, so a failed
+/// save must not hide its link.
 fn png_path_or_error(
     saved: std::io::Result<std::path::PathBuf>,
-    method: TopupMethod,
+    effect: TopupEffect,
 ) -> Result<Option<String>, String> {
     match saved {
         Ok(path) => Ok(Some(path.to_string_lossy().to_string())),
-        Err(error) if matches!(method, TopupMethod::LedgerAgentIntent) => {
-            tracing::warn!(%error, "Failed to write the Ledger top-up QR PNG");
+        Err(error) if effect == TopupEffect::Proposal => {
+            tracing::warn!(%error, "Failed to write the proposed top-up's QR PNG");
             Ok(None)
         }
         Err(error) => Err(format!("Failed to write QR PNG: {error}")),
@@ -518,56 +379,39 @@ mod tests {
             ledger_account: None,
             pixels_per_module: None,
         };
-        let result = run(params, scope, None, || false).await.unwrap();
+        let result = run(params, scope, &TopupFlows::default(), || false)
+            .await
+            .unwrap();
         assert_ne!(result.is_error, Some(true));
         assert!(result.content[1].as_image().is_some());
         serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap()
     }
 
-    mod ledger {
+    mod proposals {
         use super::*;
+        use crate::topup::TopupLink;
+        use crate::topup::tests::FakeProposals;
+        use std::sync::Arc;
 
         const PAY_ADDRESS: &str = "So11111111111111111111111111111111111111112";
         const FOREIGN_ADDRESS: &str = "11111111111111111111111111111111";
         const REVIEW_URL: &str = "https://ledger.example/i/int-1";
 
-        /// Records what it is asked to propose, and answers `answer`.
-        struct FakeLedger {
-            answer: Result<LedgerProposal, String>,
-            asked: std::sync::Mutex<Vec<LedgerTransfer>>,
+        fn proposing() -> Arc<FakeProposals> {
+            FakeProposals::answering(Ok(TopupLink {
+                url: REVIEW_URL.to_string(),
+                instructions: "Approve it.",
+                amount_usdc: Some(5.0),
+                provider: None,
+                intent_id: Some("int-1".to_string()),
+                sender: Some("Sender1".to_string()),
+            }))
         }
 
-        impl FakeLedger {
-            fn answering(answer: Result<LedgerProposal, String>) -> Arc<Self> {
-                let asked = std::sync::Mutex::default();
-                Arc::new(Self { answer, asked })
-            }
-
-            fn proposing() -> Arc<Self> {
-                Self::answering(Ok(LedgerProposal {
-                    review_url: REVIEW_URL.to_string(),
-                    intent_id: Some("int-1".to_string()),
-                    sender: Some("Sender1".to_string()),
-                }))
-            }
-
-            fn asked(&self) -> Vec<LedgerTransfer> {
-                self.asked.lock().unwrap().clone()
-            }
-        }
-
-        impl LedgerAgentIntent for FakeLedger {
-            fn propose(
-                &self,
-                transfer: &LedgerTransfer,
-                is_cancelled: &dyn Fn() -> bool,
-            ) -> Result<LedgerProposal, String> {
-                if is_cancelled() {
-                    return Err("cancelled".to_string());
-                }
-                self.asked.lock().unwrap().push(transfer.clone());
-                self.answer.clone()
-            }
+        fn flows(proposals: &Arc<FakeProposals>) -> TopupFlows {
+            let mut flows = TopupFlows::default();
+            flows.add(proposals.clone());
+            flows
         }
 
         fn pay_scope() -> crate::context::CallScope {
@@ -612,10 +456,10 @@ mod tests {
         async fn call(
             params: Params,
             scope: &crate::context::CallScope,
-            ledger: &Arc<FakeLedger>,
+            proposals: &Arc<FakeProposals>,
         ) -> Result<serde_json::Value, String> {
-            let ledger: Arc<dyn LedgerAgentIntent> = ledger.clone();
-            read(run(params, scope, Some(ledger), || false).await.unwrap())
+            let flows = flows(proposals);
+            read(run(params, scope, &flows, || false).await.unwrap())
         }
 
         fn read(result: CallToolResult) -> Result<serde_json::Value, String> {
@@ -629,8 +473,8 @@ mod tests {
 
         #[tokio::test]
         async fn proposes_a_transfer_to_the_pay_account() {
-            let ledger = FakeLedger::proposing();
-            let json = call(params(), &pay_scope(), &ledger).await.unwrap();
+            let proposals = proposing();
+            let json = call(params(), &pay_scope(), &proposals).await.unwrap();
 
             assert_eq!(json["method"], "ledger_agent_intent");
             assert_eq!(json["account"], "default");
@@ -639,88 +483,86 @@ mod tests {
             assert_eq!(json["intent_id"], "int-1");
             assert_eq!(json["sender"], "Sender1");
             assert_eq!(json["amount_usdc"], 5.0);
-            let instructions = json["instructions"].as_str().unwrap();
-            assert!(instructions.contains("get_balance"));
-            assert!(
-                instructions.contains("If they rejected it, do not propose another"),
-                "{instructions}"
-            );
-            let transfer = LedgerTransfer {
-                recipient: PAY_ADDRESS.to_string(),
-                amount_usdc: "5".to_string(),
-                mint: USDC_MINT,
-                profile: Some("p1".to_string()),
-                sender: Some("solana-1".to_string()),
+            assert_eq!(json["instructions"], "Approve it.");
+            let transfer = TopupRequest {
+                address: PAY_ADDRESS.to_string(),
+                amount_usdc: 5.0,
+                onramp: None,
+                ledger_profile: Some("p1".to_string()),
+                ledger_account: Some("solana-1".to_string()),
             };
-            assert_eq!(ledger.asked(), [transfer]);
+            assert_eq!(proposals.asked(), [transfer]);
         }
 
         #[tokio::test]
-        async fn is_refused_where_no_ledger_can_propose() {
-            let result = run(params(), &pay_scope(), None, || false).await.unwrap();
+        async fn is_refused_where_the_flow_is_missing() {
+            let result = run(params(), &pay_scope(), &TopupFlows::default(), || false)
+                .await
+                .unwrap();
             let err = read(result).unwrap_err();
             assert!(err.contains("`mobile_wallet` or `onramp`"), "{err}");
         }
 
         #[tokio::test]
         async fn funds_only_a_configured_pay_account() {
-            let ledger = FakeLedger::proposing();
+            let proposals = proposing();
             let funding = |address: &str| Params {
                 account: Some(address.to_string()),
                 ..params()
             };
-            let err = call(funding(FOREIGN_ADDRESS), &pay_scope(), &ledger)
+            let err = call(funding(FOREIGN_ADDRESS), &pay_scope(), &proposals)
                 .await
                 .unwrap_err();
             assert!(err.contains("configured on this machine only"), "{err}");
-            assert!(ledger.asked().is_empty());
+            assert!(proposals.asked().is_empty());
 
             // Control: the configured account's own address is accepted.
-            call(funding(PAY_ADDRESS), &pay_scope(), &ledger)
+            call(funding(PAY_ADDRESS), &pay_scope(), &proposals)
                 .await
                 .unwrap();
-            assert_eq!(ledger.asked().len(), 1);
+            assert_eq!(proposals.asked().len(), 1);
         }
 
         #[tokio::test]
         async fn needs_an_amount_of_at_least_one_millionth() {
-            let ledger = FakeLedger::proposing();
+            let proposals = proposing();
             let of = |amount| Params {
                 amount_usdc: Some(amount),
                 ..params()
             };
             for amount in [0.0, 0.0000004] {
-                let err = call(of(amount), &pay_scope(), &ledger).await.unwrap_err();
+                let err = call(of(amount), &pay_scope(), &proposals)
+                    .await
+                    .unwrap_err();
                 assert!(err.contains("at least 0.000001"), "{amount}: {err}");
             }
-            assert!(ledger.asked().is_empty());
+            assert!(proposals.asked().is_empty());
 
             // Control: the smallest amount USDC can express is proposed.
-            call(of(0.000001), &pay_scope(), &ledger).await.unwrap();
-            assert_eq!(ledger.asked()[0].amount_usdc, "0.000001");
+            call(of(0.000001), &pay_scope(), &proposals).await.unwrap();
+            assert_eq!(proposals.asked()[0].amount_text(), "0.000001");
         }
 
         #[tokio::test]
         async fn is_mainnet_only() {
-            let ledger = FakeLedger::proposing();
+            let proposals = proposing();
             let localnet = crate::context::CallScope {
                 network_override: Some("localnet".to_string()),
                 ..pay_scope()
             };
-            let err = call(params(), &localnet, &ledger).await.unwrap_err();
+            let err = call(params(), &localnet, &proposals).await.unwrap_err();
             assert!(err.contains("mainnet Pay accounts only"), "{err}");
-            assert!(ledger.asked().is_empty());
+            assert!(proposals.asked().is_empty());
         }
 
         #[tokio::test]
         async fn passes_on_the_cancellation_and_the_failure() {
-            let ledger = FakeLedger::proposing();
-            let proposer: Arc<dyn LedgerAgentIntent> = ledger.clone();
-            let result = run(params(), &pay_scope(), Some(proposer), || true).await;
+            let proposals = proposing();
+            let result = run(params(), &pay_scope(), &flows(&proposals), || true).await;
             assert_eq!(read(result.unwrap()).unwrap_err(), "cancelled");
-            assert!(ledger.asked().is_empty());
+            assert!(proposals.asked().is_empty());
 
-            let failing = FakeLedger::answering(Err("no such account".to_string()));
+            let failing = FakeProposals::answering(Err("no such account".to_string()));
             let err = call(params(), &pay_scope(), &failing).await.unwrap_err();
             assert_eq!(err, "no such account");
         }
@@ -739,35 +581,12 @@ mod tests {
     }
 
     #[test]
-    fn mobile_wallet_url_matches_tui_topup_shape() {
-        let url = solana_pay_url("11111111111111111111111111111111", 5.0);
-
-        assert_eq!(
-            url,
-            "solana:11111111111111111111111111111111?amount=5&spl-token=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
-        );
-    }
-
-    #[test]
-    fn mobile_wallet_url_can_omit_amount() {
-        let url = solana_pay_url("11111111111111111111111111111111", 0.0);
-
-        assert_eq!(
-            url,
-            "solana:11111111111111111111111111111111?spl-token=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
-        );
-    }
-
-    #[test]
-    fn ledger_keeps_its_review_link_when_the_qr_png_cannot_be_saved() {
+    fn a_proposal_keeps_its_link_when_the_qr_png_cannot_be_saved() {
         let failed = || Err(std::io::Error::other("disk full"));
-        assert_eq!(
-            png_path_or_error(failed(), TopupMethod::LedgerAgentIntent),
-            Ok(None)
-        );
+        assert_eq!(png_path_or_error(failed(), TopupEffect::Proposal), Ok(None));
 
-        // Control: other methods still report the failure.
-        let err = png_path_or_error(failed(), TopupMethod::MobileWallet).unwrap_err();
+        // Control: a link the user can ask for again still report the failure.
+        let err = png_path_or_error(failed(), TopupEffect::Link).unwrap_err();
         assert_eq!(err, "Failed to write QR PNG: disk full");
     }
 

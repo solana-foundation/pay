@@ -4,33 +4,34 @@ mod auth;
 mod catalog_reach;
 pub mod context;
 pub mod detached;
-mod ledger;
 pub mod permissions;
 pub mod policy;
 mod server;
 mod tools;
+mod topup;
 
 pub use auth::ElicitationAuth;
 pub use context::{
     ApprovalHold, ApprovalPolicy, CallScope, CurlReach, EarlyAnswer, LocalContext, LocalFiles,
     PayContext, PendingApproval,
 };
-pub use ledger::{LedgerAgentIntent, LedgerProposal, LedgerTransfer};
 pub use permissions::{ApprovedRecipients, McpPermissions, PermissionConfig};
 
 use rmcp::ServiceExt;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader, DuplexStream};
 
 pub use server::PayMcp;
+pub use topup::{
+    OnrampProvider, TopupEffect, TopupFlow, TopupLink, TopupMethod, TopupRequest, USDC_MINT,
+};
 
 /// Options for the MCP server.
 #[derive(Default)]
 pub struct McpOptions {
     /// Optional fail-closed payment permissions for this MCP process.
     pub permissions: Option<McpPermissions>,
-    /// Proposes top-ups from the user's Ledger. Without it, `topup` does not
-    /// list `ledger_agent_intent`.
-    pub ledger: Option<std::sync::Arc<dyn LedgerAgentIntent>>,
+    /// Ways to top up beyond those every server has.
+    pub topups: Vec<std::sync::Arc<dyn TopupFlow>>,
 }
 
 /// Start the MCP server on stdio.
@@ -56,8 +57,8 @@ pub async fn run_server(opts: &McpOptions) -> Result<(), String> {
     let stdin_forwarder = tokio::spawn(forward_compatible_stdio(tokio::io::stdin(), feeder));
     let context = LocalContext::new().with_permissions(opts.permissions.clone());
     let mut server = PayMcp::with_context(std::sync::Arc::new(context));
-    if let Some(ledger) = opts.ledger.clone() {
-        server = server.with_ledger(ledger);
+    for flow in &opts.topups {
+        server = server.with_topup(flow.clone());
     }
     let service = server
         .serve((server_input, tokio::io::stdout()))

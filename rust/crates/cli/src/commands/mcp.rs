@@ -38,12 +38,10 @@ impl McpCommand {
             || self.max_payment.is_some()
             || self.unlimited_amount
             || self.allow_any_asset;
-        let ledger: Option<Arc<dyn pay_mcp::LedgerAgentIntent>> =
-            Some(Arc::new(crate::wallet_cli::WalletCliTopups));
         if self.permissions.is_none() && !has_inline {
             return Ok(pay_mcp::McpOptions {
                 permissions: None,
-                ledger,
+                topups: topups(),
             });
         }
 
@@ -75,14 +73,29 @@ impl McpCommand {
 
         Ok(pay_mcp::McpOptions {
             permissions: Some(pay_mcp::McpPermissions::from_config(&config)?),
-            ledger,
+            topups: topups(),
         })
     }
+}
+
+/// The ways to top up that need this machine, by Cargo feature.
+fn topups() -> Vec<Arc<dyn pay_mcp::TopupFlow>> {
+    vec![
+        #[cfg(feature = "ledger-agent-intent")]
+        Arc::new(crate::wallet_cli::LedgerAgentIntent),
+    ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ledger_agent_intent_follows_its_cargo_feature() {
+        let methods: Vec<_> = topups().iter().map(|flow| flow.method()).collect();
+        let offered = methods.contains(&pay_mcp::TopupMethod::LedgerAgentIntent);
+        assert_eq!(offered, cfg!(feature = "ledger-agent-intent"));
+    }
 
     #[test]
     fn no_flags_preserve_the_existing_interactive_behavior() {

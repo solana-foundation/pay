@@ -14,6 +14,7 @@ mod observability;
 mod output;
 pub mod system;
 pub mod tui;
+#[cfg(feature = "ledger-agent-intent")]
 mod wallet_cli;
 
 use clap::{CommandFactory, FromArgMatches, Parser};
