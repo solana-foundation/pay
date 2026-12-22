@@ -1,5 +1,5 @@
 //! The user's own `wallet-cli`, which proposes Ledger Agent Intent transfers
-//! for `topup` with `method: "ledger"`. `agent-intent send` only proposes:
+//! for `topup` with `method: "ledger_agent_intent"`. `agent-intent send` only proposes:
 //! the user approves on their Ledger. Pay never installs `wallet-cli`.
 
 use std::ffi::OsStr;
@@ -101,30 +101,14 @@ struct FailureDetail {
 }
 
 impl WalletCli {
-    /// The `wallet-cli` on `PATH`, when it has an enrolled Agent Intent profile.
-    // TODO: runs wallet-cli synchronously (~1s, up to the 15s list timeout);
-    // move it off `pay mcp` startup if it delays MCP handshakes.
-    pub(crate) fn detect() -> Option<Self> {
-        let wallet_cli = Self::find_in(&std::env::var_os("PATH")?)?.with_defaults(
+    /// The user's `wallet-cli`, looked up on each Ledger top-up, so one
+    /// installed while `pay mcp` runs is found.
+    pub(crate) fn on_path() -> Option<Self> {
+        let wallet_cli = Self::find_in(&std::env::var_os("PATH")?)?;
+        Some(wallet_cli.with_defaults(
             crate::context::env_non_empty("PAY_LEDGER_PROFILE"),
             crate::context::env_non_empty("PAY_LEDGER_ACCOUNT"),
-        );
-        match wallet_cli.enrolled_profiles() {
-            Ok(profiles) if !profiles.is_empty() => {
-                tracing::info!(program = %wallet_cli.program.display(), "Ledger top-ups enabled");
-                Some(wallet_cli)
-            }
-            Ok(_) => {
-                tracing::info!(
-                    "wallet-cli has no enrolled Agent Intent profile; Ledger top-ups off"
-                );
-                None
-            }
-            Err(error) => {
-                tracing::info!(%error, "wallet-cli unusable; Ledger top-ups off");
-                None
-            }
-        }
+        ))
     }
 
     /// The `wallet-cli` in a `PATH`-style list. Relative entries are skipped:

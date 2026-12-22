@@ -15,8 +15,9 @@ const DEFAULT_AMOUNT_USDC: f64 = 5.0;
 const DEFAULT_PIXELS_PER_MODULE: u32 = 8;
 const QUIET_ZONE_MODULES: u32 = 4;
 
-const LEDGER_UNAVAILABLE: &str = "Ledger top-ups need `wallet-cli` with an enrolled Agent Intent \
-     profile on the machine running `pay mcp`. Use `mobile_wallet` or `onramp` instead.";
+/// Ends a refusal the user can act on, without pushing the setup on them.
+const LEDGER_SETUP: &str = "Setup: https://developers.ledger.com/docs/ai-tools/agent-intent. \
+     `mobile_wallet` and `onramp` work without it.";
 const LEDGER_INSTRUCTIONS: &str = "Send the user target_url to approve the transfer on their Ledger; \
      when they reply, call get_balance before retrying the paid call. If they rejected it, do not \
      propose another unless they ask.";
@@ -27,7 +28,7 @@ const LEDGER_DESCRIPTION: &str = "Top up Pay";
 pub enum TopupMethod {
     MobileWallet,
     Onramp,
-    Ledger,
+    LedgerAgentIntent,
 }
 
 impl TopupMethod {
@@ -35,7 +36,7 @@ impl TopupMethod {
         match self {
             Self::MobileWallet => "mobile_wallet",
             Self::Onramp => "onramp",
-            Self::Ledger => "ledger",
+            Self::LedgerAgentIntent => "ledger_agent_intent",
         }
     }
 }
@@ -68,25 +69,23 @@ impl OnrampProvider {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct Params {
-    /// Top-up flow. Use mobile_wallet for a Solana Pay USDC request, onramp for a provider URL,
-    /// or ledger to propose a USDC transfer the user approves on their Ledger.
+    /// Top-up flow the user chose; the tool description says what each does.
     pub method: TopupMethod,
     /// Required when method is onramp. Supported values: coinbase, paypal, venmo.
     #[serde(default)]
     pub onramp: Option<OnrampProvider>,
     /// Account name or Solana address to fund. Defaults to the active/default mainnet Pay account.
-    /// With ledger, only a mainnet Pay account configured on this machine.
     #[serde(default)]
     pub account: Option<String>,
-    /// USDC amount for mobile_wallet and ledger. Defaults to 5. Use 0 to omit the amount
-    /// (mobile_wallet only).
+    /// USDC amount to request. Defaults to 5. Use 0 with mobile_wallet to omit the amount.
     #[serde(default)]
     pub amount_usdc: Option<f64>,
-    /// Ledger only: Agent Intent profile id. Optional when only one is enrolled.
+    /// ledger_agent_intent only: Agent Intent profile id. Defaults to
+    /// `PAY_LEDGER_PROFILE`, else the only enrolled one; with several, the tool lists them.
     #[serde(default)]
     pub ledger_profile: Option<String>,
-    /// Ledger only: sending Solana account on the user's Ledger, as a wallet-cli label such as
-    /// solana-1. Defaults to `PAY_LEDGER_ACCOUNT`, else the only Solana account; with several,
+    /// ledger_agent_intent only: sending Solana account on the user's Ledger, as a wallet-cli
+    /// label such as solana-1. Defaults to `PAY_LEDGER_ACCOUNT`, else the only Solana account; with several,
     /// the tool lists them.
     #[serde(default)]
     pub ledger_account: Option<String>,
@@ -108,10 +107,10 @@ struct TopupResponse {
     mime_type: &'static str,
     amount_usdc: Option<f64>,
     instructions: &'static str,
-    /// Ledger only: the Agent Intent proposal, when the service returned its id.
+    /// ledger_agent_intent only: the Agent Intent proposal, when the service returned its id.
     #[serde(skip_serializing_if = "Option::is_none")]
     intent_id: Option<String>,
-    /// Ledger only: the address on the user's Ledger that sends the funds.
+    /// ledger_agent_intent only: the address on the user's Ledger that sends the funds.
     #[serde(skip_serializing_if = "Option::is_none")]
     sender: Option<String>,
 }
@@ -124,7 +123,7 @@ struct ResolvedAccount {
 pub async fn run(
     params: Params,
     scope: &crate::context::CallScope,
-    wallet_cli: Option<&WalletCli>,
+    find_wallet_cli: impl FnOnce() -> Option<WalletCli>,
     is_cancelled: impl Fn() -> bool + Send + 'static,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
     let accounts = match scope.accounts.load() {
@@ -178,11 +177,11 @@ pub async fn run(
                 "Open the onramp provider, buy USDC or another supported stablecoin, then withdraw/send to the funding address.",
             )
         }
-        TopupMethod::Ledger => {
+        TopupMethod::LedgerAgentIntent => {
             let proposed = match propose_ledger_topup(
                 &params,
                 scope,
-                wallet_cli,
+                find_wallet_cli,
                 &accounts,
                 &account,
                 amount_usdc,
@@ -256,15 +255,12 @@ pub async fn run(
 async fn propose_ledger_topup(
     params: &Params,
     scope: &crate::context::CallScope,
-    wallet_cli: Option<&WalletCli>,
+    find_wallet_cli: impl FnOnce() -> Option<WalletCli>,
     accounts: &pay_core::accounts::AccountsFile,
     account: &ResolvedAccount,
     amount_usdc: f64,
     is_cancelled: impl Fn() -> bool + Send + 'static,
 ) -> Result<ProposedTransfer, String> {
-    let Some(wallet_cli) = wallet_cli.cloned() else {
-        return Err(LEDGER_UNAVAILABLE.to_string());
-    };
     let mainnet = pay_core::accounts::MAINNET_NETWORK;
     if let Some(network) = scope.network_override.as_deref().filter(|n| *n != mainnet) {
         return Err(format!(
@@ -280,9 +276,17 @@ async fn propose_ledger_topup(
     }
     let amount = format_usdc_amount(amount_usdc);
     if amount == "0" {
-        return Err("`amount_usdc` must be at least 0.000001 for `ledger`".to_string());
+        return Err(
+            "`amount_usdc` must be at least 0.000001 for `ledger_agent_intent`".to_string(),
+        );
     }
 
+    let wallet_cli = find_wallet_cli().ok_or_else(|| {
+        format!(
+            "`ledger_agent_intent` needs Ledger's `wallet-cli` on the `PATH` of `pay mcp`, and \
+             none was found. {LEDGER_SETUP}"
+        )
+    })?;
     let profile = (params.ledger_profile.as_deref())
         .or(wallet_cli.default_profile())
         .map(str::to_string);
@@ -340,22 +344,16 @@ fn is_configured_mainnet_address(
 }
 
 /// The requested profile when it is enrolled, or the only enrolled one.
-fn choose_profile(requested: Option<String>, enrolled: Vec<Profile>) -> Result<String, String> {
+fn choose_profile(requested: Option<String>, mut enrolled: Vec<Profile>) -> Result<String, String> {
     if enrolled.is_empty() {
-        return Err(
-            "No Agent Intent profile is enrolled in `wallet-cli` any more. Use `mobile_wallet` \
-             or `onramp` instead."
-                .to_string(),
-        );
+        return Err(format!(
+            "No Agent Intent profile is enrolled in `wallet-cli`. {LEDGER_SETUP}"
+        ));
     }
     let choices = describe_profiles(&enrolled);
     match requested {
         Some(profile) if enrolled.iter().any(|p| p.id == profile) => Ok(profile),
-        None if enrolled.len() == 1 => Ok(enrolled
-            .into_iter()
-            .next()
-            .map(|p| p.id)
-            .unwrap_or_default()),
+        None if enrolled.len() == 1 => Ok(enrolled.remove(0).id),
         Some(profile) => Err(format!(
             "`{profile}` is not an enrolled Agent Intent profile. Ask the user which one to use: \
              {choices}. Pass its id as `ledger_profile`, or set `PAY_LEDGER_PROFILE` for `pay mcp`."
@@ -483,7 +481,7 @@ fn png_path_or_error(
 ) -> Result<Option<String>, String> {
     match saved {
         Ok(path) => Ok(Some(path.to_string_lossy().to_string())),
-        Err(error) if matches!(method, TopupMethod::Ledger) => {
+        Err(error) if matches!(method, TopupMethod::LedgerAgentIntent) => {
             tracing::warn!(%error, "Failed to write the Ledger top-up QR PNG");
             Ok(None)
         }
@@ -595,7 +593,14 @@ mod tests {
             ledger_account: None,
             pixels_per_module: None,
         };
-        let result = run(params, scope, None, || false).await.unwrap();
+        let result = run(
+            params,
+            scope,
+            || panic!("only Ledger top-ups look for wallet-cli"),
+            || false,
+        )
+        .await
+        .unwrap();
         assert_ne!(result.is_error, Some(true));
         assert!(result.content[1].as_image().is_some());
         serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap()
@@ -709,7 +714,7 @@ mod tests {
 
         fn params() -> Params {
             Params {
-                method: TopupMethod::Ledger,
+                method: TopupMethod::LedgerAgentIntent,
                 onramp: None,
                 account: None,
                 amount_usdc: None,
@@ -733,7 +738,8 @@ mod tests {
             cli: Option<&WalletCli>,
             is_cancelled: impl Fn() -> bool + Send + 'static,
         ) -> Result<serde_json::Value, String> {
-            let result = run(params, scope, cli, is_cancelled).await.unwrap();
+            let cli = cli.cloned();
+            let result = run(params, scope, || cli, is_cancelled).await.unwrap();
             let text = result.content[0].as_text().unwrap().text.clone();
             if result.is_error == Some(true) {
                 return Err(text);
@@ -752,7 +758,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            assert_eq!(json["method"], "ledger");
+            assert_eq!(json["method"], "ledger_agent_intent");
             assert_eq!(json["account"], "default");
             assert_eq!(json["funding_address"], PAY_ADDRESS);
             assert_eq!(json["target_url"], "https://app.agents.ledger.com/i/int-1");
@@ -789,7 +795,22 @@ mod tests {
         #[tokio::test]
         async fn without_wallet_cli_points_to_the_other_methods() {
             let err = call(params(), &pay_scope(), None).await.unwrap_err();
-            assert!(err.contains("`mobile_wallet` or `onramp`"), "{err}");
+            assert!(err.contains("`mobile_wallet` and `onramp` work"), "{err}");
+            assert!(
+                !err.contains("npm"),
+                "never tells the agent to install: {err}"
+            );
+        }
+
+        #[tokio::test]
+        async fn without_an_enrolled_profile_points_to_the_other_methods() {
+            let fake = FakeWalletCli::new(r#"{"status":"success","profiles":[]}"#, "{}", 0);
+            let err = call(params(), &pay_scope(), Some(&fake.cli()))
+                .await
+                .unwrap_err();
+            assert!(err.contains("No Agent Intent profile"), "{err}");
+            assert!(err.contains("`mobile_wallet` and `onramp` work"), "{err}");
+            assert!(fake.sends().is_empty());
         }
 
         #[tokio::test]
@@ -1002,8 +1023,8 @@ mod tests {
         #[tokio::test]
         #[ignore = "requires a local wallet-cli with an enrolled Agent Intent profile"]
         async fn real_wallet_cli_dry_run() {
-            let cli = WalletCli::detect()
-                .expect("wallet-cli with an enrolled profile")
+            let cli = WalletCli::on_path()
+                .expect("wallet-cli on PATH")
                 .with_dry_run();
             let real = Params {
                 amount_usdc: Some(1.0),
@@ -1013,7 +1034,7 @@ mod tests {
             };
             let json = call(real, &pay_scope(), Some(&cli)).await.unwrap();
             println!("{}", serde_json::to_string_pretty(&json).unwrap());
-            assert_eq!(json["method"], "ledger");
+            assert_eq!(json["method"], "ledger_agent_intent");
             assert_eq!(json["funding_address"], PAY_ADDRESS);
         }
     }
@@ -1053,7 +1074,10 @@ mod tests {
     #[test]
     fn ledger_keeps_its_review_link_when_the_qr_png_cannot_be_saved() {
         let failed = || Err(std::io::Error::other("disk full"));
-        assert_eq!(png_path_or_error(failed(), TopupMethod::Ledger), Ok(None));
+        assert_eq!(
+            png_path_or_error(failed(), TopupMethod::LedgerAgentIntent),
+            Ok(None)
+        );
 
         // Control: other methods still report the failure.
         let err = png_path_or_error(failed(), TopupMethod::MobileWallet).unwrap_err();

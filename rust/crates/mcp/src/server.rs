@@ -26,8 +26,6 @@ pub struct PayMcp {
     detached: Arc<Detached>,
     /// Where this server runs, which decides how `curl` is listed.
     hosting: Hosting,
-    /// The user's `wallet-cli`, when it can propose Ledger top-ups.
-    ledger_topup: Option<WalletCli>,
 }
 
 /// Where a server runs: on the user's machine, or as mcp.pay.sh.
@@ -161,7 +159,6 @@ impl PayMcp {
             catalog_outbound: OutboundPolicy::Unrestricted,
             detached: Arc::new(Detached::default()),
             hosting: Hosting::Local,
-            ledger_topup: None,
         };
         for tool in HOSTED_ONLY_TOOLS {
             server.tool_router.disable_route(*tool);
@@ -190,31 +187,6 @@ impl PayMcp {
         server.catalog_outbound = OutboundPolicy::PublicInternetOnly;
         server.hosting = Hosting::Hosted;
         server
-    }
-
-    /// Offer Ledger top-ups when this machine's `wallet-cli` has an enrolled
-    /// Agent Intent profile. Runs `wallet-cli`, so only `pay mcp` calls it.
-    pub(crate) fn with_detected_ledger_topup(mut self) -> Self {
-        self.ledger_topup = ledger_topup_for(
-            crate::context::enforced_network().as_deref(),
-            WalletCli::detect,
-        );
-        self
-    }
-
-    fn instructions(&self) -> String {
-        let base = if self.tool_router.has_route("sell_inference") {
-            pay_core::instructions::INSTRUCTIONS
-        } else {
-            pay_core::instructions::HOSTED_INSTRUCTIONS
-        };
-        match self.ledger_topup {
-            Some(_) => format!(
-                "{base}\n{}",
-                pay_core::instructions::LEDGER_TOPUP_INSTRUCTIONS
-            ),
-            None => base.to_string(),
-        }
     }
 
     #[tool(
@@ -406,13 +378,7 @@ fees and setup costs. Use this to check available funds before making paid API c
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let scope = self.context.scope(&ctx)?;
-        tools::get_balance::run(
-            params,
-            &scope,
-            self.tool_router.has_route("sell_inference"),
-            self.ledger_topup.is_some(),
-        )
-        .await
+        tools::get_balance::run(params, &scope, self.tool_router.has_route("sell_inference")).await
     }
 
     #[tool(
@@ -428,12 +394,12 @@ fees and setup costs. Use this to check available funds before making paid API c
 
 Use this when the user asks to top up, fund, add money, deposit stablecoins, or
 create a QR code for adding funds to Pay. The user must choose the top-up method:
-`mobile_wallet` for a Solana Pay USDC QR code, `onramp` for a provider QR
-code, or `ledger` to propose a USDC transfer from their Ledger (only when the
-server instructions say Ledger top-ups are set up). When `method` is `onramp`,
-the user must also specify the provider (`coinbase`, `paypal`, or `venmo`).
-This tool never moves funds: it returns a QR PNG and the funding address, and
-`ledger` only proposes a transfer the user approves on their Ledger.
+`mobile_wallet` for a Solana Pay USDC QR code, `onramp` for a provider QR code,
+or `ledger_agent_intent` for a USDC transfer proposed to the user's Ledger
+through their `wallet-cli`. When `method` is `onramp`, the user must also
+specify the provider (`coinbase`, `paypal`, or `venmo`). This tool never moves
+funds: it renders a QR PNG and returns the funding address, and a proposed
+transfer moves nothing until the user approves it on their Ledger.
 "#
     )]
     async fn topup(
@@ -443,7 +409,7 @@ This tool never moves funds: it returns a QR PNG and the funding address, and
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let scope = self.context.scope(&ctx)?;
         let ct = ctx.ct;
-        tools::topup::run(params, &scope, self.ledger_topup.as_ref(), move || {
+        tools::topup::run(params, &scope, WalletCli::on_path, move || {
             ct.is_cancelled()
         })
         .await
@@ -572,7 +538,11 @@ impl ServerHandler for PayMcp {
                     .with_website_url("https://pay.sh")
                     .with_icons(pay_icons()),
             )
-            .with_instructions(self.instructions())
+            .with_instructions(if self.tool_router.has_route("sell_inference") {
+                pay_core::instructions::INSTRUCTIONS
+            } else {
+                pay_core::instructions::HOSTED_INSTRUCTIONS
+            })
     }
 }
 
@@ -588,21 +558,6 @@ fn pay_icons() -> Vec<rmcp::model::Icon> {
             .with_mime_type("image/png")
             .with_sizes(vec!["512x512".to_string()]),
     ]
-}
-
-/// Ledger top-ups fund mainnet only: a session forced onto another network
-/// neither offers them nor runs `wallet-cli`.
-fn ledger_topup_for(
-    enforced_network: Option<&str>,
-    detect: impl FnOnce() -> Option<WalletCli>,
-) -> Option<WalletCli> {
-    match enforced_network {
-        Some(network) if network != pay_core::accounts::MAINNET_NETWORK => {
-            tracing::info!(%network, "Ledger top-ups off: they fund mainnet only");
-            None
-        }
-        _ => detect(),
-    }
 }
 
 #[cfg(test)]
@@ -666,6 +621,21 @@ mod tests {
         }
         for local_only in ["sell_inference", "create_skill", "body_file", "pay fetch"] {
             assert!(!instructions.contains(local_only), "{local_only} is local");
+        }
+    }
+
+    /// Ledger is one of the `topup` methods the user can pick, never something
+    /// the server tells agents to reach for.
+    #[test]
+    fn instructions_do_not_promote_a_topup_method() {
+        for server in [
+            PayMcp::new(),
+            PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default()),
+        ] {
+            let instructions = server.get_info().instructions.expect("instructions");
+            assert!(!instructions.to_lowercase().contains("ledger"));
+            assert!(!instructions.contains("wallet-cli"));
+            assert!(instructions.contains("`topup`"), "control: names the tool");
         }
     }
 
@@ -902,37 +872,6 @@ mod tests {
                     .contains("sell_inference")
             );
         }
-    }
-
-    #[test]
-    fn ledger_topup_instructions_only_when_wallet_cli_was_detected() {
-        let section = "# Ledger Top-Up";
-        let mut local = PayMcp::with_context(Arc::new(LocalContext::new()));
-        assert!(!local.get_info().instructions.unwrap().contains(section));
-
-        local.ledger_topup = Some(WalletCli::at("/usr/local/bin/wallet-cli"));
-        let instructions = local.get_info().instructions.unwrap();
-        assert!(instructions.contains(section));
-        assert!(instructions.contains("sell_inference"), "local text kept");
-
-        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default());
-        assert!(hosted.ledger_topup.is_none());
-        assert!(!hosted.get_info().instructions.unwrap().contains(section));
-    }
-
-    #[test]
-    fn ledger_topup_is_off_when_another_network_is_enforced() {
-        for network in ["localnet", "devnet"] {
-            let detected = ledger_topup_for(Some(network), || {
-                panic!("wallet-cli must not run when {network} is enforced")
-            });
-            assert!(detected.is_none());
-        }
-
-        // Control: mainnet, or no enforced network, still detects.
-        let found = || Some(WalletCli::at("/usr/local/bin/wallet-cli"));
-        assert!(ledger_topup_for(Some("mainnet"), found).is_some());
-        assert!(ledger_topup_for(None, found).is_some());
     }
 
     #[test]

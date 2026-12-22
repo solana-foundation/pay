@@ -282,11 +282,6 @@ impl LocalContext {
     }
 }
 
-/// The network `pay` forced for this process (`--sandbox` and friends), if any.
-pub(crate) fn enforced_network() -> Option<String> {
-    env_non_empty("PAY_NETWORK_ENFORCED")
-}
-
 pub(crate) fn env_non_empty(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
@@ -300,7 +295,7 @@ impl PayContext for LocalContext {
         // process, and tests set them on the fly.
         Ok(CallScope {
             accounts: self.accounts.clone(),
-            network_override: enforced_network(),
+            network_override: env_non_empty("PAY_NETWORK_ENFORCED"),
             account_override: env_non_empty("PAY_ACTIVE_ACCOUNT"),
             rpc_url_override: env_non_empty("PAY_RPC_URL"),
             approval: Arc::new(LocalApproval),
