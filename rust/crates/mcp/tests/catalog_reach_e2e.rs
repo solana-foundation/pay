@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pay_core::accounts::MemoryAccountsStore;
-use pay_mcp::{ApprovalPolicy, CallScope, CurlReach, PayContext, PayMcp, ToolSurface};
+use pay_mcp::{ApprovalPolicy, CallScope, CurlReach, PayContext, PayMcp};
 use rmcp::{
     ServiceExt,
     model::CallToolRequestParams,
@@ -21,10 +21,9 @@ impl ApprovalPolicy for NoPayment {
     }
 }
 
-/// A hosted caller whose `curl` has `reach`, offered `surface`.
+/// A hosted caller whose `curl` has `reach`.
 struct HostedCaller {
     reach: CurlReach,
-    surface: ToolSurface,
 }
 
 impl PayContext for HostedCaller {
@@ -45,10 +44,6 @@ impl PayContext for HostedCaller {
     fn curl_reach(&self, _: &RequestContext<RoleServer>) -> CurlReach {
         self.reach
     }
-
-    fn tool_surface(&self, _: &RequestContext<RoleServer>) -> ToolSurface {
-        self.surface
-    }
 }
 
 async fn connect(
@@ -57,19 +52,9 @@ async fn connect(
     rmcp::service::RunningService<RoleServer, PayMcp>,
     rmcp::service::RunningService<rmcp::RoleClient, ()>,
 ) {
-    connect_offered(reach, ToolSurface::Router).await
-}
-
-async fn connect_offered(
-    reach: CurlReach,
-    surface: ToolSurface,
-) -> (
-    rmcp::service::RunningService<RoleServer, PayMcp>,
-    rmcp::service::RunningService<rmcp::RoleClient, ()>,
-) {
     let (server_transport, client_transport) = tokio::io::duplex(65536);
     let (server, client) = tokio::join!(
-        PayMcp::with_hosted_context(Arc::new(HostedCaller { reach, surface }), Arc::default())
+        PayMcp::with_hosted_context(Arc::new(HostedCaller { reach }), Arc::default())
             .serve(server_transport),
         ().serve(client_transport),
     );
@@ -167,88 +152,4 @@ async fn a_catalog_only_caller_cannot_curl_an_address_outside_it() {
         "{text}"
     );
     assert_eq!(accepted.load(Ordering::SeqCst), 0, "no request was made");
-}
-
-/// ChatGPT's surface through real MCP: the named API tools and the three
-/// router tools that pay nothing, ChatGPT's own instructions, and every
-/// other router tool refused even when called by name.
-#[tokio::test]
-async fn a_named_api_caller_is_offered_one_tool_per_api_and_nothing_else() {
-    let (server, client) = connect_offered(CurlReach::PayCatalogOnly, ToolSurface::NamedApis).await;
-    let instructions = client
-        .peer_info()
-        .and_then(|info| info.instructions.clone())
-        .expect("instructions");
-    assert!(instructions.contains("`web_search`"));
-    assert!(!instructions.contains("`curl`"), "no tool it is not listed");
-    assert!(!instructions.contains("search_catalog"));
-
-    let tools = client.list_all_tools().await.unwrap();
-    let mut names: Vec<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
-    names.sort();
-    assert_eq!(
-        names,
-        [
-            "find_places",
-            "get_balance",
-            "get_payment_result",
-            "read_image_text",
-            "read_webpage",
-            "topup",
-            "translate_text",
-            "validate_address",
-            "web_search",
-        ]
-    );
-
-    for hidden in [
-        "curl",
-        "search_catalog",
-        "list_catalog",
-        "get_catalog_entry",
-    ] {
-        let refused = client
-            .call_tool(
-                CallToolRequestParams::new(hidden).with_arguments(
-                    json!({ "url": "https://api.exa.ai/search", "query": "x" })
-                        .as_object()
-                        .unwrap()
-                        .clone(),
-                ),
-            )
-            .await;
-        assert!(refused.is_err(), "{hidden} is not callable");
-    }
-    // Arguments outside a named tool's bounds never become a request.
-    let refused = client
-        .call_tool(
-            CallToolRequestParams::new("web_search").with_arguments(
-                json!({ "query": "x", "max_results": 1000 })
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            ),
-        )
-        .await;
-    assert!(refused.is_err());
-
-    client.cancel().await.unwrap();
-    server.cancel().await.unwrap();
-}
-
-/// Everyone else neither sees nor can call the named API tools.
-#[tokio::test]
-async fn a_router_caller_cannot_call_a_named_api_tool() {
-    let (server, client) = connect(CurlReach::PayCatalogOnly).await;
-    let tools = client.list_all_tools().await.unwrap();
-    assert!(tools.iter().all(|tool| tool.name != "web_search"));
-    let refused = client
-        .call_tool(
-            CallToolRequestParams::new("web_search")
-                .with_arguments(json!({ "query": "x" }).as_object().unwrap().clone()),
-        )
-        .await;
-    assert!(refused.is_err());
-    client.cancel().await.unwrap();
-    server.cancel().await.unwrap();
 }

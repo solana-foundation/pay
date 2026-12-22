@@ -20,7 +20,7 @@ use hmac::{Hmac, Mac};
 use pay_core::accounts::{Account, AccountsFile, AccountsStore, BackendKind, MAINNET_NETWORK};
 use pay_core::keystore::{AuthIntent, USD_MINOR_UNITS_PER_DOLLAR};
 use pay_core::remote::{CredentialSource, MemoryCredentials};
-use pay_mcp::context::{CallScope, CurlReach, PayContext, ToolSurface};
+use pay_mcp::context::{CallScope, CurlReach, PayContext};
 use pay_mcp::policy::{MemoryLedger, PolicyGate, Reserved, SpendLedger, SpendPolicy};
 use rmcp::service::{RequestContext, RoleServer};
 use serde::{Deserialize, Serialize};
@@ -1177,21 +1177,7 @@ fn resolved_of(call: &RequestContext<RoleServer>) -> Option<ResolvedTenant> {
 fn curl_reach_of(app: &crate::approval::App) -> CurlReach {
     match crate::hosts::by_id(&app.host).tool_scope {
         crate::hosts::ToolScope::General => CurlReach::AnyUrl,
-        crate::hosts::ToolScope::ProductOnly | crate::hosts::ToolScope::NamedApisOnly => {
-            CurlReach::PayCatalogOnly
-        }
-    }
-}
-
-/// Which tools calls through `app` are offered: one per curated paid API
-/// for a host whose directory wants each operation exposed upfront
-/// (ChatGPT's), the router's otherwise.
-fn tool_surface_of(app: &crate::approval::App) -> ToolSurface {
-    match crate::hosts::by_id(&app.host).tool_scope {
-        crate::hosts::ToolScope::General | crate::hosts::ToolScope::ProductOnly => {
-            ToolSurface::Router
-        }
-        crate::hosts::ToolScope::NamedApisOnly => ToolSurface::NamedApis,
+        crate::hosts::ToolScope::ProductOnly => CurlReach::PayCatalogOnly,
     }
 }
 
@@ -1217,16 +1203,6 @@ impl PayContext for CloudContext {
             // No tenant was resolved (a server without a resolver): `scope`
             // refuses every call, so the listing stays as it always was.
             None => CurlReach::AnyUrl,
-        }
-    }
-
-    fn tool_surface(&self, call: &RequestContext<RoleServer>) -> ToolSurface {
-        match resolved_of(call) {
-            Some(ResolvedTenant::Bound { app, .. } | ResolvedTenant::NoWallet { app, .. }) => {
-                tool_surface_of(&app)
-            }
-            // As for `curl_reach`: `scope` refuses every call anyway.
-            None => ToolSurface::Router,
         }
     }
 }
@@ -1396,12 +1372,6 @@ mod tests {
             ("unknown-host", CurlReach::AnyUrl),
         ] {
             assert_eq!(curl_reach_of(&app_on(host)), reach, "{host}");
-            let surface = if host == "chatgpt" {
-                ToolSurface::NamedApis
-            } else {
-                ToolSurface::Router
-            };
-            assert_eq!(tool_surface_of(&app_on(host)), surface, "{host}");
             let Ok(scope) = context.scope_for(&tenant, app_on(host)) else {
                 panic!("{host}: a bound tenant has a scope");
             };
