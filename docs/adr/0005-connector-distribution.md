@@ -257,7 +257,7 @@ Researched 2026-12-16 from each vendor's documentation; links are the sources.
   `sell_inference` and `create_skill` are destructive (they spend, publish or
   write a file); every other hosted tool, `topup` included, is read-only.
   `topup` lists the `TopupFlow`s its server holds
-  (`rust/crates/mcp/src/topup.rs`), and stops claiming to be read-only once
+  (`rust/crates/topup`), and stops claiming to be read-only once
   one submits a proposal. `pay mcp` adds such a flow, `ledger_agent_intent`,
   when built with the `ledger-agent-intent` feature; pay-connect adds none.
   `PayMcp::list_tools` rewords `curl` for a caller whose reach is Pay's

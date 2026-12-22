@@ -79,10 +79,10 @@ impl McpCommand {
 }
 
 /// The ways to top up that need this machine, by Cargo feature.
-fn topups() -> Vec<Arc<dyn pay_mcp::TopupFlow>> {
+fn topups() -> Vec<Arc<dyn pay_topup::TopupFlow>> {
     vec![
         #[cfg(feature = "ledger-agent-intent")]
-        Arc::new(crate::wallet_cli::LedgerAgentIntent),
+        Arc::new(pay_topup::LedgerAgentIntent),
     ]
 }
 
@@ -93,7 +93,7 @@ mod tests {
     #[test]
     fn ledger_agent_intent_follows_its_cargo_feature() {
         let methods: Vec<_> = topups().iter().map(|flow| flow.method()).collect();
-        let offered = methods.contains(&pay_mcp::TopupMethod::LedgerAgentIntent);
+        let offered = methods.contains(&pay_topup::TopupMethod::LedgerAgentIntent);
         assert_eq!(offered, cfg!(feature = "ledger-agent-intent"));
     }
 

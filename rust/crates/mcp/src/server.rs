@@ -11,8 +11,9 @@ use std::sync::Arc;
 use crate::context::{CurlReach, LocalContext, PayContext};
 use crate::detached::Detached;
 use crate::tools;
-use crate::topup::{TopupFlow, TopupFlows};
+use crate::topup::TopupFlows;
 use pay_core::client::fetch::OutboundPolicy;
+use pay_topup::TopupFlow;
 
 pub struct PayMcp {
     tool_router: rmcp::handler::server::router::tool::ToolRouter<Self>,

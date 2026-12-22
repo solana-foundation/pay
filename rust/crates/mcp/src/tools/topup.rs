@@ -8,7 +8,8 @@ use rmcp::schemars;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::topup::{OnrampProvider, TopupEffect, TopupFlows, TopupMethod, TopupRequest};
+use crate::topup::TopupFlows;
+use pay_topup::{OnrampProvider, TopupEffect, TopupMethod, TopupRequest};
 
 const DEFAULT_AMOUNT_USDC: f64 = 5.0;
 const DEFAULT_PIXELS_PER_MODULE: u32 = 8;
@@ -389,8 +390,8 @@ mod tests {
 
     mod proposals {
         use super::*;
-        use crate::topup::TopupLink;
         use crate::topup::tests::FakeProposals;
+        use pay_topup::TopupLink;
         use std::sync::Arc;
 
         const PAY_ADDRESS: &str = "So11111111111111111111111111111111111111112";

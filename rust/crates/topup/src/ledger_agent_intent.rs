@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use pay_mcp::{TopupEffect, TopupFlow, TopupLink, TopupMethod, TopupRequest, USDC_MINT};
+use crate::{TopupEffect, TopupFlow, TopupLink, TopupMethod, TopupRequest, USDC_MINT};
 use serde::Deserialize;
 
 /// The Agent Intent review app, for a proposal whose link `send` did not return.

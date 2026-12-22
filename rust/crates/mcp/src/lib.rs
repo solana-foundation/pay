@@ -21,9 +21,6 @@ use rmcp::ServiceExt;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader, DuplexStream};
 
 pub use server::PayMcp;
-pub use topup::{
-    OnrampProvider, TopupEffect, TopupFlow, TopupLink, TopupMethod, TopupRequest, USDC_MINT,
-};
 
 /// Options for the MCP server.
 #[derive(Default)]
@@ -31,7 +28,7 @@ pub struct McpOptions {
     /// Optional fail-closed payment permissions for this MCP process.
     pub permissions: Option<McpPermissions>,
     /// Ways to top up beyond those every server has.
-    pub topups: Vec<std::sync::Arc<dyn TopupFlow>>,
+    pub topups: Vec<std::sync::Arc<dyn pay_topup::TopupFlow>>,
 }
 
 /// Start the MCP server on stdio.

@@ -1,0 +1,31 @@
+[package]
+name = "pay-topup"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "pay_topup"
+path = "src/lib.rs"
+
+[features]
+default = []
+# `LedgerAgentIntent`, which runs the user's `wallet-cli`. Only for programs
+# on the user's machine. Off by default until it is tried on a device.
+ledger-agent-intent = ["dep:libc", "dep:serde_json", "dep:tracing"]
+
+[dependencies]
+# The version rmcp derives tool schemas with.
+schemars = "1.2"
+serde = { workspace = true }
+serde_json = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = { workspace = true }
