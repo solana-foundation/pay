@@ -159,6 +159,8 @@ Prefer to keep no key on the machine at all? `pay` can also sign through an [Ope
 pay account new agent --backend openfort   # connect an existing Openfort backend wallet (acc_…)
 ```
 
+When an agent runs `pay mcp`, a Ledger can also fund the Pay account: with Ledger's `wallet-cli` and an [Agent Intent](https://developers.ledger.com/docs/ai-tools/agent-intent) profile set up, choose `ledger_agent_intent` as the top-up method and approve the USDC transfer on the device. `PAY_LEDGER_PROFILE` and `PAY_LEDGER_ACCOUNT` set the defaults.
+
 ### 📚 Open Source Catalog
 
 The paid API catalog is open source in the [`pay-skills`](https://github.com/solana-foundation/pay-skills) repo.
