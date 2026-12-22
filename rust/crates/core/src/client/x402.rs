@@ -2201,6 +2201,8 @@ mod tests {
         // The kit reads each term from its x402 field only (RULINGS X1).
         let mut extra = extra.unwrap_or_else(|| serde_json::json!({}));
         extra["recentBlockhash"] = bs58::encode([blockhash_seed; 32]).into_string().into();
+        // The kit refuses an exact offer that names no fee payer.
+        extra["feePayer"] = "AepWpq3GQwL8CeKMtZyKtKPa7W91Coygh3ropAJapVdU".into();
         Challenge {
             x402_version: pay_kit::x402::X402_VERSION_V2,
             requirements: serde_json::from_value(serde_json::json!({

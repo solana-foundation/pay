@@ -852,6 +852,7 @@ mod tests {
                     "decimals": 6,
                     "tokenProgram": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
                     "recentBlockhash": "11111111111111111111111111111111",
+                    "feePayer": "AepWpq3GQwL8CeKMtZyKtKPa7W91Coygh3ropAJapVdU",
                 },
             }],
             "extensions": {
@@ -957,6 +958,7 @@ mod tests {
                     "decimals": 6,
                     "tokenProgram": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
                     "recentBlockhash": "11111111111111111111111111111111",
+                    "feePayer": "AepWpq3GQwL8CeKMtZyKtKPa7W91Coygh3ropAJapVdU",
                 },
             }))
             .unwrap();
