@@ -139,10 +139,11 @@ Researched 2026-12-16 from each vendor's documentation; links are the sources.
   check`, run in CI, builds the ChatGPT package and fails on that wording.
 - **Exposed operations:** the 2026-12-18 review flagged `curl` and the
   catalog tools as appearing to "execute operations that are not individually
-  exposed", the same concern as Claude's general-purpose finding. ChatGPT
-  sessions therefore get the catalog-only `curl` described under Claude, and
-  the catalog tools say they only look up the catalog, calling no API and
-  making no payment. The hosted server instructions describe only the tools a
+  exposed". The catalog tools now say they only look up the catalog, calling
+  no API and making no payment. OpenAI then accepted the plugin, and ChatGPT
+  sessions keep the general `curl` and the catalog tools (`ToolScope::General`):
+  a set of one tool per curated paid API, built for this finding, was dropped
+  before release. The hosted server instructions describe only the tools a
   hosted session is listed; local files, `pay fetch`, inference selling and
   provider authoring are in `instructions-local.md`, sent by local servers
   only.
@@ -165,10 +166,9 @@ Researched 2026-12-16 from each vendor's documentation; links are the sources.
   automatically ([plugins](https://claude.com/docs/plugins/submit)).
 - **Claude Code marketplace:** this repository, live on merge.
 - **No general-purpose tool.** The plugin review refused one general tool in
-  a scoped product (fetch any address, run any code), so for Claude (and
-  ChatGPT, above) sessions `curl` only calls APIs in Pay's catalog. The host
-  profiles `claude`, `claude-code` and `chatgpt` (`hosts.rs`) carry
-  `ToolScope::ProductOnly`;
+  a scoped product (fetch any address, run any code), so for Claude
+  sessions `curl` only calls APIs in Pay's catalog. The host profiles
+  `claude` and `claude-code` (`hosts.rs`) carry `ToolScope::ProductOnly`;
   `CloudContext` turns that into `CurlReach::PayCatalogOnly`, and `curl`
   refuses, before reading a body, sending or paying, any URL whose origin
   (scheme, host, port, matched exactly, never by suffix) is not a catalog

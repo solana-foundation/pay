@@ -659,7 +659,7 @@ mod tests {
         let hosted_server =
             PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default());
         let hosted = hosted_server.tool_router.list_all();
-        // What a Claude or ChatGPT session on mcp.pay.sh is listed.
+        // What a Claude session on mcp.pay.sh is listed.
         let catalog_only = hosted_server.listed_tools(CurlReach::PayCatalogOnly);
         // Local `pay mcp` and mcp.pay.sh list different tools; both are checked.
         assert!(local.iter().any(|tool| tool.name == "sell_inference"));

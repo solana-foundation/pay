@@ -63,8 +63,7 @@ pub enum ToolScope {
     /// The directory does not accept a general-purpose tool (fetch any
     /// address, run any code) in a scoped product, so tools stay within
     /// Pay's own product: `curl` only calls APIs in Pay's catalog. Claude's
-    /// directory asked for this when it reviewed the pay.sh plugin, and
-    /// ChatGPT's review asks for each operation to be exposed upfront.
+    /// directory asked for this when it reviewed the pay.sh plugin.
     ProductOnly,
 }
 
@@ -195,7 +194,7 @@ pub static HOSTS: &[HostProfile] = &[
     HostProfile {
         id: "chatgpt",
         display_name: "ChatGPT",
-        tool_scope: ToolScope::ProductOnly,
+        tool_scope: ToolScope::General,
         // Not "Codex": Codex CLI registers under that name with a loopback
         // callback. Codex through ChatGPT is recognised by ChatGPT's own
         // callbacks below.
@@ -553,10 +552,6 @@ mod tests {
         );
     }
 
-    /// Hosts whose directory reviews the connector and refuses a
-    /// general-purpose tool.
-    const DIRECTORY_REVIEWED: &[&str] = &["claude", "claude-code", "chatgpt"];
-
     /// Codex CLI registers as "Codex" with a loopback callback and keeps
     /// general access; the same name with ChatGPT's callback is ChatGPT.
     #[test]
@@ -571,14 +566,13 @@ mod tests {
     }
 
     #[test]
-    fn only_directory_reviewed_hosts_keep_tools_within_pay() {
+    fn only_claude_hosts_keep_tools_within_pay() {
         // Claude on the web and desktop, and Claude Code (and Claude Desktop
-        // through mcp-remote): Claude's directory reviews them all. ChatGPT
-        // (and Codex through it): OpenAI's plugin review.
-        for id in DIRECTORY_REVIEWED {
+        // through mcp-remote): Claude's directory reviews them all.
+        for id in ["claude", "claude-code"] {
             assert_eq!(by_id(id).tool_scope, ToolScope::ProductOnly, "{id}");
         }
-        for host in HOSTS.iter().filter(|h| !DIRECTORY_REVIEWED.contains(&h.id)) {
+        for host in HOSTS.iter().filter(|h| !h.id.starts_with("claude")) {
             assert_eq!(host.tool_scope, ToolScope::General, "{}", host.id);
         }
         assert_eq!(GENERIC.tool_scope, ToolScope::General);

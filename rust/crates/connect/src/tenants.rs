@@ -1173,7 +1173,7 @@ fn resolved_of(call: &RequestContext<RoleServer>) -> Option<ResolvedTenant> {
 
 /// Which URLs `curl` may request for calls through `app`: Pay's catalog
 /// only, for a host whose connector directory asks tools to stay within
-/// the product (Claude's and ChatGPT's).
+/// the product (Claude's).
 fn curl_reach_of(app: &crate::approval::App) -> CurlReach {
     match crate::hosts::by_id(&app.host).tool_scope {
         crate::hosts::ToolScope::General => CurlReach::AnyUrl,
@@ -1348,11 +1348,10 @@ mod tests {
         }
     }
 
-    /// Claude's directory and ChatGPT's review refuse a general fetch tool,
-    /// so their calls' `curl` reaches only catalog APIs; every other host
-    /// keeps public APIs.
+    /// Claude's directory refuses a general fetch tool, so a Claude call's
+    /// `curl` reaches only catalog APIs; every other host keeps public APIs.
     #[test]
-    fn only_directory_reviewed_calls_are_limited_to_the_catalog() {
+    fn only_claude_calls_are_limited_to_the_catalog() {
         let kv = Kv::memory();
         let context = CloudContext::new(Arc::new(TenantRegistry::new()), Arc::new(FixedHistory(0)))
             .with_owner_signing(OwnerSigning {
@@ -1364,7 +1363,7 @@ mod tests {
         for (host, reach) in [
             ("claude", CurlReach::PayCatalogOnly),
             ("claude-code", CurlReach::PayCatalogOnly),
-            ("chatgpt", CurlReach::PayCatalogOnly),
+            ("chatgpt", CurlReach::AnyUrl),
             ("grok", CurlReach::AnyUrl),
             ("cursor", CurlReach::AnyUrl),
             ("generic", CurlReach::AnyUrl),
