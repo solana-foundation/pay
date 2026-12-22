@@ -49,8 +49,9 @@ describe('encodeURL', () => {
             expect(String(encodeURL({ recipient, amount: 19.99 * 7 }))).toBe(`solana:${recipient}?amount=139.93`);
             expect(String(encodeURL({ recipient, amount: 0.1 * 3 }))).toBe(`solana:${recipient}?amount=0.3`);
             expect(String(encodeURL({ recipient, amount: 100.1 - 100 }))).toBe(`solana:${recipient}?amount=0.1`);
+            // Without the mint's decimals, noise can't be told from real digits, so a token amount is kept as given.
             expect(String(encodeURL({ recipient, amount: 0.1 * 3, splToken }))).toBe(
-                `solana:${recipient}?amount=0.3&spl-token=${splToken}`,
+                `solana:${recipient}?amount=0.30000000000000004&spl-token=${splToken}`,
             );
         });
 
@@ -89,8 +90,9 @@ describe('encodeURL', () => {
             [1.0000000001, '1.0000000001'],
             [1e-10, '0.0000000001'],
             [10 / 3, '3.3333333333333335'],
-            // 15 significant digits, so not float noise, even though it is within float tolerance of 9 decimals.
+            // Within float tolerance of 9 decimals, yet real units of a mint with more decimals.
             [65536.1234567891, '65536.1234567891'],
+            [65536.12345678912, '65536.12345678912'],
             [1.12345678901234, '1.12345678901234'],
         ])('encodes a token amount %p with more than 9 decimal places exactly', (amount, expected) => {
             const recipient = address('mvines9iiHiQTysrwkJjGf2gb9Ex9jXJX8ns3qwf2kN');
