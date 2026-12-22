@@ -484,6 +484,8 @@ fn args(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| item.to_string()).collect()
 }
 
+/// Stop the child and what it started: `wallet-cli` is a shim that runs a
+/// native binary, which could otherwise still submit after a timeout.
 fn kill(child: &mut Child) {
     #[cfg(unix)]
     if let Ok(pid) = libc::pid_t::try_from(child.id()) {
@@ -491,8 +493,28 @@ fn kill(child: &mut Child) {
         // and is not reaped yet, so the group id cannot belong to anyone else.
         unsafe { libc::kill(-pid, libc::SIGKILL) };
     }
+    #[cfg(windows)]
+    kill_tree(child.id());
+    // Both fail only when the child is already gone, which is the goal.
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Stop `pid` and its descendants. The child is not reaped yet, so its id
+/// cannot belong to another process. By full path, never through `PATH`.
+#[cfg(windows)]
+fn kill_tree(pid: u32) {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let taskkill = PathBuf::from(root).join("System32").join("taskkill.exe");
+    let stopped = Command::new(taskkill)
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if !stopped.as_ref().is_ok_and(|status| status.success()) {
+        tracing::warn!(pid, ?stopped, "could not stop every wallet-cli process");
+    }
 }
 
 /// A child's pipe, read on its own thread so a chatty child cannot block.
