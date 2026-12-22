@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use clap::Args;
 
@@ -37,8 +38,13 @@ impl McpCommand {
             || self.max_payment.is_some()
             || self.unlimited_amount
             || self.allow_any_asset;
+        let ledger: Option<Arc<dyn pay_mcp::LedgerAgentIntent>> =
+            Some(Arc::new(crate::wallet_cli::WalletCliTopups));
         if self.permissions.is_none() && !has_inline {
-            return Ok(pay_mcp::McpOptions::default());
+            return Ok(pay_mcp::McpOptions {
+                permissions: None,
+                ledger,
+            });
         }
 
         let mut config = match &self.permissions {
@@ -69,6 +75,7 @@ impl McpCommand {
 
         Ok(pay_mcp::McpOptions {
             permissions: Some(pay_mcp::McpPermissions::from_config(&config)?),
+            ledger,
         })
     }
 }

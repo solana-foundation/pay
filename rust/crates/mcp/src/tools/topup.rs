@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose};
 use flate2::{Compression, write::ZlibEncoder};
@@ -8,20 +9,16 @@ use rmcp::schemars;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::wallet_cli::{Profile, ProposedTransfer, TransferProposal, WalletCli};
+use crate::ledger::{LedgerAgentIntent, LedgerProposal, LedgerTransfer};
 
 const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const DEFAULT_AMOUNT_USDC: f64 = 5.0;
 const DEFAULT_PIXELS_PER_MODULE: u32 = 8;
 const QUIET_ZONE_MODULES: u32 = 4;
 
-/// Ends a refusal the user can act on, without pushing the setup on them.
-const LEDGER_SETUP: &str = "Setup: https://developers.ledger.com/docs/ai-tools/agent-intent. \
-     `mobile_wallet` and `onramp` work without it.";
 const LEDGER_INSTRUCTIONS: &str = "Send the user target_url to approve the transfer on their Ledger; \
      when they reply, call get_balance before retrying the paid call. If they rejected it, do not \
      propose another unless they ask.";
-const LEDGER_DESCRIPTION: &str = "Top up Pay";
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -94,6 +91,29 @@ pub struct Params {
     pub pixels_per_module: Option<u32>,
 }
 
+/// `topup`'s input `schema` for a server that cannot propose Ledger
+/// transfers: no Ledger method, nor the parameters only it takes.
+pub(crate) fn without_ledger(schema: &rmcp::model::JsonObject) -> rmcp::model::JsonObject {
+    let mut schema = schema.clone();
+    let properties = schema
+        .get_mut("properties")
+        .and_then(|properties| properties.as_object_mut())
+        .expect("topup's schema has properties");
+    for parameter in ["ledger_profile", "ledger_account"] {
+        let removed = properties.remove(parameter);
+        assert!(removed.is_some(), "topup declares {parameter}");
+    }
+    let methods = schema
+        .get_mut("$defs")
+        .and_then(|definitions| definitions.pointer_mut("/TopupMethod/enum"))
+        .and_then(|methods| methods.as_array_mut())
+        .expect("topup's schema lists its methods");
+    let declared = methods.len();
+    methods.retain(|method| method != TopupMethod::LedgerAgentIntent.as_str());
+    assert_eq!(methods.len() + 1, declared, "topup declares the method");
+    schema
+}
+
 #[derive(Debug, Serialize)]
 struct TopupResponse {
     method: &'static str,
@@ -123,7 +143,7 @@ struct ResolvedAccount {
 pub async fn run(
     params: Params,
     scope: &crate::context::CallScope,
-    find_wallet_cli: impl FnOnce() -> Option<WalletCli>,
+    ledger: Option<Arc<dyn LedgerAgentIntent>>,
     is_cancelled: impl Fn() -> bool + Send + 'static,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
     let accounts = match scope.accounts.load() {
@@ -181,7 +201,7 @@ pub async fn run(
             let proposed = match propose_ledger_topup(
                 &params,
                 scope,
-                find_wallet_cli,
+                ledger,
                 &accounts,
                 &account,
                 amount_usdc,
@@ -196,9 +216,7 @@ pub async fn run(
             sender = proposed.sender;
             (
                 None,
-                proposed
-                    .deeplink
-                    .unwrap_or_else(|| crate::wallet_cli::REVIEW_APP_URL.to_string()),
+                proposed.review_url,
                 Some(amount_usdc),
                 LEDGER_INSTRUCTIONS,
             )
@@ -255,12 +273,19 @@ pub async fn run(
 async fn propose_ledger_topup(
     params: &Params,
     scope: &crate::context::CallScope,
-    find_wallet_cli: impl FnOnce() -> Option<WalletCli>,
+    ledger: Option<Arc<dyn LedgerAgentIntent>>,
     accounts: &pay_core::accounts::AccountsFile,
     account: &ResolvedAccount,
     amount_usdc: f64,
     is_cancelled: impl Fn() -> bool + Send + 'static,
-) -> Result<ProposedTransfer, String> {
+) -> Result<LedgerProposal, String> {
+    let Some(ledger) = ledger else {
+        return Err(
+            "`ledger_agent_intent` is not available on this server. Use `mobile_wallet` or \
+             `onramp`."
+                .to_string(),
+        );
+    };
     let mainnet = pay_core::accounts::MAINNET_NETWORK;
     if let Some(network) = scope.network_override.as_deref().filter(|n| *n != mainnet) {
         return Err(format!(
@@ -281,52 +306,18 @@ async fn propose_ledger_topup(
         );
     }
 
-    let wallet_cli = find_wallet_cli().ok_or_else(|| {
-        format!(
-            "`ledger_agent_intent` needs Ledger's `wallet-cli` on the `PATH` of `pay mcp`, and \
-             none was found. {LEDGER_SETUP}"
-        )
-    })?;
-    let profile = (params.ledger_profile.as_deref())
-        .or(wallet_cli.default_profile())
-        .map(str::to_string);
-    let sender = (params.ledger_account.as_deref())
-        .or(wallet_cli.default_account())
-        .map(str::to_string);
-    let recipient = account.address.clone();
-    tokio::task::spawn_blocking(move || {
-        let profile = choose_profile(profile, wallet_cli.enrolled_profiles()?)?;
-        let sender = match sender {
-            Some(sender) => sender,
-            None => only_solana_account(wallet_cli.solana_accounts()?, &profile)?,
-        };
-        // rmcp drops the response of a cancelled call without stopping this
-        // task, and a proposal nobody receives the link for invites a duplicate.
-        if is_cancelled() {
-            return Err("The call was cancelled; nothing was proposed.".to_string());
-        }
-        let proposed = wallet_cli.propose(&TransferProposal {
-            profile: &profile,
-            account: &sender,
-            recipient: &recipient,
-            amount: &amount,
-            ticker: "USDC",
-            mint: USDC_MINT,
-            description: LEDGER_DESCRIPTION,
-        });
-        // Cancelled mid-send: an intent may exist that nobody will see.
-        if is_cancelled() {
-            tracing::warn!(
-                %profile,
-                outcome = ?proposed.as_ref().map(|proposed| &proposed.intent_id),
-                "Ledger top-up proposed for a cancelled call; reject it in the Agent Intent \
-                 app or with `wallet-cli agent-intent cancel`"
-            );
-        }
-        proposed
-    })
-    .await
-    .map_err(|err| format!("Ledger top-up failed: {err}"))?
+    let transfer = LedgerTransfer {
+        recipient: account.address.clone(),
+        amount_usdc: amount,
+        mint: USDC_MINT,
+        profile: params.ledger_profile.clone(),
+        sender: params.ledger_account.clone(),
+    };
+    // rmcp drops the response of a cancelled call without stopping this task,
+    // so the proposer checks for itself.
+    tokio::task::spawn_blocking(move || ledger.propose(&transfer, &is_cancelled))
+        .await
+        .map_err(|err| format!("Ledger top-up failed: {err}"))?
 }
 
 fn is_configured_mainnet_address(
@@ -341,72 +332,6 @@ fn is_configured_mainnet_address(
                 .values()
                 .any(|account| account.pubkey.as_deref() == Some(address))
         })
-}
-
-/// The requested profile when it is enrolled, or the only enrolled one.
-fn choose_profile(requested: Option<String>, mut enrolled: Vec<Profile>) -> Result<String, String> {
-    if enrolled.is_empty() {
-        return Err(format!(
-            "No Agent Intent profile is enrolled in `wallet-cli`. {LEDGER_SETUP}"
-        ));
-    }
-    let choices = describe_profiles(&enrolled);
-    match requested {
-        Some(profile) if enrolled.iter().any(|p| p.id == profile) => Ok(profile),
-        None if enrolled.len() == 1 => Ok(enrolled.remove(0).id),
-        Some(profile) => Err(format!(
-            "`{profile}` is not an enrolled Agent Intent profile. Ask the user which one to use: \
-             {choices}. Pass its id as `ledger_profile`, or set `PAY_LEDGER_PROFILE` for `pay mcp`."
-        )),
-        None => Err(format!(
-            "Several Agent Intent profiles are enrolled. Ask the user which one to use: \
-             {choices}. Pass its id as `ledger_profile`, or set `PAY_LEDGER_PROFILE` for `pay mcp`."
-        )),
-    }
-}
-
-/// `id (name, source, date)` for each profile, as `wallet-cli` lists them.
-fn describe_profiles(profiles: &[Profile]) -> String {
-    let described: Vec<String> = profiles
-        .iter()
-        .map(|profile| {
-            let date = profile
-                .created_at
-                .as_deref()
-                .map(|at| at.get(..10).unwrap_or(at));
-            let details: Vec<&str> = [
-                profile.display_name.as_deref(),
-                profile.source.as_deref(),
-                date,
-            ]
-            .into_iter()
-            .flatten()
-            .filter(|detail| !detail.is_empty())
-            .collect();
-            if details.is_empty() {
-                profile.id.clone()
-            } else {
-                format!("{} ({})", profile.id, details.join(", "))
-            }
-        })
-        .collect();
-    described.join("; ")
-}
-
-/// The only Solana account in the `wallet-cli` session.
-fn only_solana_account(mut accounts: Vec<String>, profile: &str) -> Result<String, String> {
-    match accounts.len() {
-        1 => Ok(accounts.remove(0)),
-        0 => Err(format!(
-            "No Solana account is in the `wallet-cli` session. Run `wallet-cli agent-intent sync \
-             --profile {profile}`, then call `topup` again."
-        )),
-        _ => Err(format!(
-            "Ask the user which Ledger account sends the USDC: {}. Pass it as `ledger_account` \
-             with `ledger_profile` `{profile}`, or set `PAY_LEDGER_ACCOUNT` for `pay mcp`.",
-            accounts.join(", ")
-        )),
-    }
 }
 
 fn resolve_account(
@@ -593,96 +518,56 @@ mod tests {
             ledger_account: None,
             pixels_per_module: None,
         };
-        let result = run(
-            params,
-            scope,
-            || panic!("only Ledger top-ups look for wallet-cli"),
-            || false,
-        )
-        .await
-        .unwrap();
+        let result = run(params, scope, None, || false).await.unwrap();
         assert_ne!(result.is_error, Some(true));
         assert!(result.content[1].as_image().is_some());
         serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap()
     }
 
-    #[cfg(unix)]
     mod ledger {
         use super::*;
 
         const PAY_ADDRESS: &str = "So11111111111111111111111111111111111111112";
         const FOREIGN_ADDRESS: &str = "11111111111111111111111111111111";
-        const ONE_PROFILE: &str = r#"{"status":"success","profiles":[
-            {"profileId":"p1","profileStatus":"enrolled","environment":"production"},
-            {"profileId":"old","profileStatus":"expired","environment":"production"}]}"#;
-        const TWO_PROFILES: &str = r#"{"status":"success","profiles":[
-            {"profileId":"p1","displayName":"Laptop agent","source":"claude-code",
-             "createdAt":"2026-10-26T09:00:00Z","profileStatus":"enrolled","environment":"production"},
-            {"profileId":"p2","displayName":"VPS agent","source":"openclaw",
-             "createdAt":"2026-11-26T09:00:00Z","profileStatus":"enrolled","environment":"production"}]}"#;
-        const ONE_SOLANA_ACCOUNT: &str = r#"{"status":"success","accounts":[
-            {"label":"ethereum-1","descriptor":"account:2:address:ethereum:0xabc:m/44h/60h/0h/0/0"},
-            {"label":"solana-1","descriptor":"account:2:address:solana:Sender1:m/44h/501h/0h/0h"}]}"#;
-        const SESSION: &str = r#"{"status":"success","accounts":[
-            {"label":"ethereum-1","descriptor":"account:2:address:ethereum:0xabc:m/44h/60h/0h/0/0"},
-            {"label":"solana-1","descriptor":"account:2:address:solana:Sender1:m/44h/501h/0h/0h"},
-            {"label":"solana-2","descriptor":"account:2:address:solana:Sender2:m/44h/501h/1h/0h"}]}"#;
+        const REVIEW_URL: &str = "https://ledger.example/i/int-1";
 
-        /// A fake `wallet-cli` answering `list`, `session view` and `send`,
-        /// recording every call's arguments.
-        struct FakeWalletCli {
-            dir: tempfile::TempDir,
+        /// Records what it is asked to propose, and answers `answer`.
+        struct FakeLedger {
+            answer: Result<LedgerProposal, String>,
+            asked: std::sync::Mutex<Vec<LedgerTransfer>>,
         }
 
-        impl FakeWalletCli {
-            fn new(profiles: &str, send: &str, send_exit: i32) -> Self {
-                Self::with_session(profiles, SESSION, send, send_exit)
+        impl FakeLedger {
+            fn answering(answer: Result<LedgerProposal, String>) -> Arc<Self> {
+                let asked = std::sync::Mutex::default();
+                Arc::new(Self { answer, asked })
             }
 
-            fn with_session(profiles: &str, session: &str, send: &str, send_exit: i32) -> Self {
-                let dir = tempfile::tempdir().unwrap();
-                let calls = dir.path().join("calls");
-                let script = format!(
-                    "#!/bin/sh\necho \"$*\" >> '{calls}'\ncase \"$1 $2\" in\n\
-                     'agent-intent list') cat <<'JSON'\n{profiles}\nJSON\n;;\n\
-                     'session view') cat <<'JSON'\n{session}\nJSON\n;;\n\
-                     'agent-intent send') cat <<'JSON'\n{send}\nJSON\nexit {send_exit};;\n\
-                     esac\n",
-                    calls = calls.display()
-                );
-                crate::wallet_cli::install_fake_program(&dir.path().join("wallet-cli"), &script);
-                Self { dir }
+            fn proposing() -> Arc<Self> {
+                Self::answering(Ok(LedgerProposal {
+                    review_url: REVIEW_URL.to_string(),
+                    intent_id: Some("int-1".to_string()),
+                    sender: Some("Sender1".to_string()),
+                }))
             }
 
-            fn proposing(send: &str) -> Self {
-                Self::new(ONE_PROFILE, send, 0)
-            }
-
-            fn cli(&self) -> WalletCli {
-                WalletCli::at(self.dir.path().join("wallet-cli"))
-            }
-
-            fn calls(&self) -> Vec<String> {
-                std::fs::read_to_string(self.dir.path().join("calls"))
-                    .unwrap_or_default()
-                    .lines()
-                    .map(str::to_string)
-                    .collect()
-            }
-
-            fn sends(&self) -> Vec<String> {
-                self.calls()
-                    .into_iter()
-                    .filter(|call| call.starts_with("agent-intent send"))
-                    .collect()
+            fn asked(&self) -> Vec<LedgerTransfer> {
+                self.asked.lock().unwrap().clone()
             }
         }
 
-        fn proposed(intent_id: &str, deeplink: &str) -> String {
-            format!(
-                r#"{{"status":"success","intentId":{intent_id},"deeplink":{deeplink},
-                "sender":"Sender1","recipient":"{PAY_ADDRESS}","displayAmount":"5","submitted":true}}"#
-            )
+        impl LedgerAgentIntent for FakeLedger {
+            fn propose(
+                &self,
+                transfer: &LedgerTransfer,
+                is_cancelled: &dyn Fn() -> bool,
+            ) -> Result<LedgerProposal, String> {
+                if is_cancelled() {
+                    return Err("cancelled".to_string());
+                }
+                self.asked.lock().unwrap().push(transfer.clone());
+                self.answer.clone()
+            }
         }
 
         fn pay_scope() -> crate::context::CallScope {
@@ -718,7 +603,7 @@ mod tests {
                 onramp: None,
                 account: None,
                 amount_usdc: None,
-                ledger_profile: None,
+                ledger_profile: Some("p1".to_string()),
                 ledger_account: Some("solana-1".to_string()),
                 pixels_per_module: None,
             }
@@ -727,19 +612,13 @@ mod tests {
         async fn call(
             params: Params,
             scope: &crate::context::CallScope,
-            cli: Option<&WalletCli>,
+            ledger: &Arc<FakeLedger>,
         ) -> Result<serde_json::Value, String> {
-            call_cancellable(params, scope, cli, || false).await
+            let ledger: Arc<dyn LedgerAgentIntent> = ledger.clone();
+            read(run(params, scope, Some(ledger), || false).await.unwrap())
         }
 
-        async fn call_cancellable(
-            params: Params,
-            scope: &crate::context::CallScope,
-            cli: Option<&WalletCli>,
-            is_cancelled: impl Fn() -> bool + Send + 'static,
-        ) -> Result<serde_json::Value, String> {
-            let cli = cli.cloned();
-            let result = run(params, scope, || cli, is_cancelled).await.unwrap();
+        fn read(result: CallToolResult) -> Result<serde_json::Value, String> {
             let text = result.content[0].as_text().unwrap().text.clone();
             if result.is_error == Some(true) {
                 return Err(text);
@@ -750,18 +629,13 @@ mod tests {
 
         #[tokio::test]
         async fn proposes_a_transfer_to_the_pay_account() {
-            let fake = FakeWalletCli::proposing(&proposed(
-                r#""int-1""#,
-                r#""https://app.agents.ledger.com/i/int-1""#,
-            ));
-            let json = call(params(), &pay_scope(), Some(&fake.cli()))
-                .await
-                .unwrap();
+            let ledger = FakeLedger::proposing();
+            let json = call(params(), &pay_scope(), &ledger).await.unwrap();
 
             assert_eq!(json["method"], "ledger_agent_intent");
             assert_eq!(json["account"], "default");
             assert_eq!(json["funding_address"], PAY_ADDRESS);
-            assert_eq!(json["target_url"], "https://app.agents.ledger.com/i/int-1");
+            assert_eq!(json["target_url"], REVIEW_URL);
             assert_eq!(json["intent_id"], "int-1");
             assert_eq!(json["sender"], "Sender1");
             assert_eq!(json["amount_usdc"], 5.0);
@@ -771,271 +645,84 @@ mod tests {
                 instructions.contains("If they rejected it, do not propose another"),
                 "{instructions}"
             );
-            assert_eq!(
-                fake.sends(),
-                [format!(
-                    "agent-intent send --profile=p1 --account=solana-1 --to={PAY_ADDRESS} \
-                     --amount=5 USDC --token={USDC_MINT} --description={LEDGER_DESCRIPTION} \
-                     --output=json"
-                )]
-            );
+            let transfer = LedgerTransfer {
+                recipient: PAY_ADDRESS.to_string(),
+                amount_usdc: "5".to_string(),
+                mint: USDC_MINT,
+                profile: Some("p1".to_string()),
+                sender: Some("solana-1".to_string()),
+            };
+            assert_eq!(ledger.asked(), [transfer]);
         }
 
         #[tokio::test]
-        async fn falls_back_to_the_review_app_without_id_or_link() {
-            let fake = FakeWalletCli::proposing(&proposed("null", "null"));
-            let json = call(params(), &pay_scope(), Some(&fake.cli()))
-                .await
-                .unwrap();
-
-            assert_eq!(json["target_url"], crate::wallet_cli::REVIEW_APP_URL);
-            assert!(json.get("intent_id").is_none(), "{json}");
-        }
-
-        #[tokio::test]
-        async fn without_wallet_cli_points_to_the_other_methods() {
-            let err = call(params(), &pay_scope(), None).await.unwrap_err();
-            assert!(err.contains("`mobile_wallet` and `onramp` work"), "{err}");
-            assert!(
-                !err.contains("npm"),
-                "never tells the agent to install: {err}"
-            );
-        }
-
-        #[tokio::test]
-        async fn without_an_enrolled_profile_points_to_the_other_methods() {
-            let fake = FakeWalletCli::new(r#"{"status":"success","profiles":[]}"#, "{}", 0);
-            let err = call(params(), &pay_scope(), Some(&fake.cli()))
-                .await
-                .unwrap_err();
-            assert!(err.contains("No Agent Intent profile"), "{err}");
-            assert!(err.contains("`mobile_wallet` and `onramp` work"), "{err}");
-            assert!(fake.sends().is_empty());
+        async fn is_refused_where_no_ledger_can_propose() {
+            let result = run(params(), &pay_scope(), None, || false).await.unwrap();
+            let err = read(result).unwrap_err();
+            assert!(err.contains("`mobile_wallet` or `onramp`"), "{err}");
         }
 
         #[tokio::test]
         async fn funds_only_a_configured_pay_account() {
-            let fake = FakeWalletCli::proposing(&proposed(r#""int-1""#, r#""https://x""#));
-            let foreign = Params {
-                account: Some(FOREIGN_ADDRESS.to_string()),
+            let ledger = FakeLedger::proposing();
+            let funding = |address: &str| Params {
+                account: Some(address.to_string()),
                 ..params()
             };
-            let err = call(foreign, &pay_scope(), Some(&fake.cli()))
+            let err = call(funding(FOREIGN_ADDRESS), &pay_scope(), &ledger)
                 .await
                 .unwrap_err();
             assert!(err.contains("configured on this machine only"), "{err}");
-            assert!(fake.calls().is_empty(), "wallet-cli must not run");
+            assert!(ledger.asked().is_empty());
 
             // Control: the configured account's own address is accepted.
-            let own = Params {
-                account: Some(PAY_ADDRESS.to_string()),
-                ..params()
-            };
-            call(own, &pay_scope(), Some(&fake.cli())).await.unwrap();
-            assert_eq!(fake.sends().len(), 1);
+            call(funding(PAY_ADDRESS), &pay_scope(), &ledger)
+                .await
+                .unwrap();
+            assert_eq!(ledger.asked().len(), 1);
         }
 
         #[tokio::test]
         async fn needs_an_amount_of_at_least_one_millionth() {
-            let fake = FakeWalletCli::proposing(&proposed(r#""int-1""#, r#""https://x""#));
-            for amount in [0.0, 0.0000004] {
-                let tiny = Params {
-                    amount_usdc: Some(amount),
-                    ..params()
-                };
-                let err = call(tiny, &pay_scope(), Some(&fake.cli()))
-                    .await
-                    .unwrap_err();
-                assert!(err.contains("at least 0.000001"), "{amount}: {err}");
-            }
-            assert!(fake.calls().is_empty());
-
-            // Control: the smallest amount wallet-cli can express is proposed.
-            let smallest = Params {
-                amount_usdc: Some(0.000001),
+            let ledger = FakeLedger::proposing();
+            let of = |amount| Params {
+                amount_usdc: Some(amount),
                 ..params()
             };
-            call(smallest, &pay_scope(), Some(&fake.cli()))
-                .await
-                .unwrap();
-            assert!(fake.sends()[0].contains("--amount=0.000001 USDC"));
+            for amount in [0.0, 0.0000004] {
+                let err = call(of(amount), &pay_scope(), &ledger).await.unwrap_err();
+                assert!(err.contains("at least 0.000001"), "{amount}: {err}");
+            }
+            assert!(ledger.asked().is_empty());
+
+            // Control: the smallest amount USDC can express is proposed.
+            call(of(0.000001), &pay_scope(), &ledger).await.unwrap();
+            assert_eq!(ledger.asked()[0].amount_usdc, "0.000001");
         }
 
         #[tokio::test]
         async fn is_mainnet_only() {
-            let fake = FakeWalletCli::proposing(&proposed(r#""int-1""#, r#""https://x""#));
+            let ledger = FakeLedger::proposing();
             let localnet = crate::context::CallScope {
                 network_override: Some("localnet".to_string()),
                 ..pay_scope()
             };
-            let err = call(params(), &localnet, Some(&fake.cli()))
-                .await
-                .unwrap_err();
+            let err = call(params(), &localnet, &ledger).await.unwrap_err();
             assert!(err.contains("mainnet Pay accounts only"), "{err}");
-            assert!(fake.calls().is_empty());
+            assert!(ledger.asked().is_empty());
         }
 
         #[tokio::test]
-        async fn asks_for_a_profile_when_several_are_enrolled() {
-            let fake = FakeWalletCli::new(TWO_PROFILES, "{}", 0);
-            let err = call(params(), &pay_scope(), Some(&fake.cli()))
-                .await
-                .unwrap_err();
-            assert!(
-                err.contains(
-                    "p2 (VPS agent, openclaw, 2026-11-26); p1 (Laptop agent, claude-code, \
-                     2026-10-26)"
-                ) && err.contains("`ledger_profile`")
-                    && err.contains("PAY_LEDGER_PROFILE"),
-                "{err}"
-            );
-            assert!(fake.sends().is_empty());
+        async fn passes_on_the_cancellation_and_the_failure() {
+            let ledger = FakeLedger::proposing();
+            let proposer: Arc<dyn LedgerAgentIntent> = ledger.clone();
+            let result = run(params(), &pay_scope(), Some(proposer), || true).await;
+            assert_eq!(read(result.unwrap()).unwrap_err(), "cancelled");
+            assert!(ledger.asked().is_empty());
 
-            // Control: naming an enrolled one proposes with it.
-            let fake = FakeWalletCli::new(TWO_PROFILES, &proposed("null", "null"), 0);
-            let chosen = Params {
-                ledger_profile: Some("p2".to_string()),
-                ..params()
-            };
-            call(chosen, &pay_scope(), Some(&fake.cli())).await.unwrap();
-            assert!(fake.sends()[0].contains("--profile=p2"));
-        }
-
-        #[tokio::test]
-        async fn refuses_a_profile_that_is_not_enrolled() {
-            let fake = FakeWalletCli::proposing(&proposed(r#""int-1""#, r#""https://x""#));
-            let expired = Params {
-                ledger_profile: Some("old".to_string()),
-                ..params()
-            };
-            let err = call(expired, &pay_scope(), Some(&fake.cli()))
-                .await
-                .unwrap_err();
-            assert!(err.contains("`old` is not an enrolled"), "{err}");
-            assert!(fake.sends().is_empty());
-        }
-
-        #[tokio::test]
-        async fn asks_for_the_sender_account() {
-            let fake = FakeWalletCli::proposing(&proposed(r#""int-1""#, r#""https://x""#));
-            let no_sender = Params {
-                ledger_account: None,
-                ..params()
-            };
-            let err = call(no_sender, &pay_scope(), Some(&fake.cli()))
-                .await
-                .unwrap_err();
-            assert!(
-                err.contains(": solana-1, solana-2.") && err.contains("`ledger_account`"),
-                "{err}"
-            );
-            assert!(!err.contains("ethereum-1"), "{err}");
-            assert!(fake.sends().is_empty());
-        }
-
-        #[tokio::test]
-        async fn proposes_nothing_once_the_call_is_cancelled() {
-            let fake = FakeWalletCli::proposing(&proposed(r#""int-1""#, r#""https://x""#));
-            let err = call_cancellable(params(), &pay_scope(), Some(&fake.cli()), || true)
-                .await
-                .unwrap_err();
-            assert!(err.contains("nothing was proposed"), "{err}");
-            // The check runs after listing profiles, right before `send`.
-            assert!(
-                fake.calls()
-                    .iter()
-                    .any(|call| call.starts_with("agent-intent list")),
-                "{:?}",
-                fake.calls()
-            );
-            assert!(fake.sends().is_empty(), "{:?}", fake.calls());
-        }
-
-        #[tokio::test]
-        async fn sends_from_the_only_solana_account() {
-            let fake = FakeWalletCli::with_session(
-                ONE_PROFILE,
-                ONE_SOLANA_ACCOUNT,
-                &proposed(r#""int-1""#, r#""https://x""#),
-                0,
-            );
-            let unnamed = Params {
-                ledger_account: None,
-                ..params()
-            };
-            call(unnamed, &pay_scope(), Some(&fake.cli()))
-                .await
-                .unwrap();
-            assert!(
-                fake.sends()[0].contains("--account=solana-1"),
-                "{:?}",
-                fake.sends()
-            );
-        }
-
-        #[tokio::test]
-        async fn uses_the_pay_ledger_defaults_unless_the_call_names_others() {
-            let fake =
-                FakeWalletCli::new(TWO_PROFILES, &proposed(r#""int-1""#, r#""https://x""#), 0);
-            let cli = fake
-                .cli()
-                .with_defaults(Some("p2".to_string()), Some("solana-2".to_string()));
-            let unnamed = Params {
-                ledger_account: None,
-                ..params()
-            };
-            call(unnamed, &pay_scope(), Some(&cli)).await.unwrap();
-            assert!(
-                fake.sends()[0].contains("--profile=p2 --account=solana-2"),
-                "{:?}",
-                fake.sends()
-            );
-
-            // Control: the call's own choice wins over the defaults.
-            let named = Params {
-                ledger_profile: Some("p1".to_string()),
-                ledger_account: Some("solana-1".to_string()),
-                ..params()
-            };
-            call(named, &pay_scope(), Some(&cli)).await.unwrap();
-            assert!(
-                fake.sends()[1].contains("--profile=p1 --account=solana-1"),
-                "{:?}",
-                fake.sends()
-            );
-        }
-
-        #[tokio::test]
-        async fn reports_a_wallet_cli_failure() {
-            let fake = FakeWalletCli::new(
-                ONE_PROFILE,
-                r#"{"ok":false,"error":{"message":"No account labeled \"solana-1\" in session."}}"#,
-                1,
-            );
-            let err = call(params(), &pay_scope(), Some(&fake.cli()))
-                .await
-                .unwrap_err();
-            assert!(err.contains("No account labeled"), "{err}");
-        }
-
-        /// Through the real `wallet-cli` with `send --dry-run`, so nothing is
-        /// submitted. Set `PAY_LEDGER_E2E_PROFILE` and `PAY_LEDGER_E2E_ACCOUNT`.
-        #[tokio::test]
-        #[ignore = "requires a local wallet-cli with an enrolled Agent Intent profile"]
-        async fn real_wallet_cli_dry_run() {
-            let cli = WalletCli::on_path()
-                .expect("wallet-cli on PATH")
-                .with_dry_run();
-            let real = Params {
-                amount_usdc: Some(1.0),
-                ledger_profile: std::env::var("PAY_LEDGER_E2E_PROFILE").ok(),
-                ledger_account: std::env::var("PAY_LEDGER_E2E_ACCOUNT").ok(),
-                ..params()
-            };
-            let json = call(real, &pay_scope(), Some(&cli)).await.unwrap();
-            println!("{}", serde_json::to_string_pretty(&json).unwrap());
-            assert_eq!(json["method"], "ledger_agent_intent");
-            assert_eq!(json["funding_address"], PAY_ADDRESS);
+            let failing = FakeLedger::answering(Err("no such account".to_string()));
+            let err = call(params(), &pay_scope(), &failing).await.unwrap_err();
+            assert_eq!(err, "no such account");
         }
     }
 

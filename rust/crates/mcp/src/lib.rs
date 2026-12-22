@@ -4,17 +4,18 @@ mod auth;
 mod catalog_reach;
 pub mod context;
 pub mod detached;
+mod ledger;
 pub mod permissions;
 pub mod policy;
 mod server;
 mod tools;
-mod wallet_cli;
 
 pub use auth::ElicitationAuth;
 pub use context::{
     ApprovalHold, ApprovalPolicy, CallScope, CurlReach, EarlyAnswer, LocalContext, LocalFiles,
     PayContext, PendingApproval,
 };
+pub use ledger::{LedgerAgentIntent, LedgerProposal, LedgerTransfer};
 pub use permissions::{ApprovedRecipients, McpPermissions, PermissionConfig};
 
 use rmcp::ServiceExt;
@@ -27,6 +28,9 @@ pub use server::PayMcp;
 pub struct McpOptions {
     /// Optional fail-closed payment permissions for this MCP process.
     pub permissions: Option<McpPermissions>,
+    /// Proposes top-ups from the user's Ledger. Without it, `topup` does not
+    /// list `ledger_agent_intent`.
+    pub ledger: Option<std::sync::Arc<dyn LedgerAgentIntent>>,
 }
 
 /// Start the MCP server on stdio.
@@ -51,7 +55,11 @@ pub async fn run_server(opts: &McpOptions) -> Result<(), String> {
     let (server_input, feeder) = tokio::io::duplex(64 * 1024);
     let stdin_forwarder = tokio::spawn(forward_compatible_stdio(tokio::io::stdin(), feeder));
     let context = LocalContext::new().with_permissions(opts.permissions.clone());
-    let service = PayMcp::with_context(std::sync::Arc::new(context))
+    let mut server = PayMcp::with_context(std::sync::Arc::new(context));
+    if let Some(ledger) = opts.ledger.clone() {
+        server = server.with_ledger(ledger);
+    }
+    let service = server
         .serve((server_input, tokio::io::stdout()))
         .await
         .inspect_err(|e| {

@@ -282,7 +282,7 @@ impl LocalContext {
     }
 }
 
-pub(crate) fn env_non_empty(name: &str) -> Option<String> {
+fn env_non_empty(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .map(|v| v.trim().to_string())
