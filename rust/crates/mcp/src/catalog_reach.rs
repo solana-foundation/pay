@@ -1,8 +1,8 @@
 //! Which URLs `curl` may request when a caller's reach is Pay's catalog.
 //!
-//! Claude's connector directory and ChatGPT's plugin review do not accept a
-//! general-purpose fetch tool in a scoped product, so for their sessions
-//! `curl` only calls APIs in Pay's catalog ([`CurlReach::PayCatalogOnly`]). A URL is admitted when its
+//! Claude's connector directory does not accept a general-purpose fetch tool
+//! in a scoped product, so for Claude sessions `curl` only calls APIs in
+//! Pay's catalog ([`CurlReach::PayCatalogOnly`]). A URL is admitted when its
 //! origin (scheme, host, port) is exactly the origin of a catalog provider's
 //! `service_url` or `sandbox_service_url`: the bases every catalog endpoint
 //! URL is built on (`pay_core::skills::build_endpoint_url`).
