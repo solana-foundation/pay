@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "pay": {
+      "url": "https://mcp.pay.sh/connect"
+    }
+  }
+}

@@ -8,19 +8,200 @@ use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use std::sync::Arc;
 
-use crate::context::{LocalContext, PayContext};
+use crate::context::{CurlReach, LocalContext, PayContext, ToolSurface};
+use crate::detached::Detached;
+use crate::named_apis::NamedApi;
 use crate::tools;
+use pay_core::client::fetch::OutboundPolicy;
 
 pub struct PayMcp {
     tool_router: rmcp::handler::server::router::tool::ToolRouter<Self>,
     session_cache: Arc<tools::curl::SessionCache>,
     context: Arc<dyn PayContext>,
+    /// Where catalog tools may send provider-detail requests. Their URLs
+    /// come from remote catalog data, so a hosted server keeps them on the
+    /// public internet.
+    catalog_outbound: OutboundPolicy,
+    /// Paid calls that answered early with an approval link.
+    detached: Arc<Detached>,
+    /// Where this server runs, which decides how `curl` is listed.
+    hosting: Hosting,
 }
+
+/// Where a server runs: on the user's machine, or as mcp.pay.sh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hosting {
+    /// `pay mcp`: it can read the user's files (`body_file`).
+    Local,
+    /// mcp.pay.sh: no files, so `curl` lists no `body_file`.
+    Hosted,
+}
+
+/// Tools the hosted connector never lists or dispatches.
+const HOSTED_DISABLED_TOOLS: &[&str] = &["sell_inference", "create_skill"];
+
+/// Tools only the hosted connector serves: a local server signs with the
+/// user's own key and never answers a paid call early.
+const HOSTED_ONLY_TOOLS: &[&str] = &["get_payment_result"];
 
 impl Default for PayMcp {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// `curl`'s title for a caller whose `curl` only calls catalog APIs.
+const CATALOG_CURL_TITLE: &str = "Call a Pay catalog API";
+
+/// How a hosted `curl` reaches APIs, for a caller whose `curl` only calls
+/// catalog APIs ([`CurlReach::PayCatalogOnly`]), so the listing says what the
+/// tool can and cannot do.
+const CATALOG_CURL_REACH: &str = r#"Call an API from Pay's catalog, paying when it answers HTTP 402 Payment Required.
+
+This tool only calls APIs listed in Pay's catalog: the URL must be on the host
+of a catalog provider, as returned by `search_catalog` or `get_catalog_entry`.
+It cannot fetch arbitrary web addresses; any other URL is refused before
+anything is sent or paid. Find a provider with `search_catalog` first, then
+copy the endpoint `url` it returns exactly; do not replace it with an upstream
+API host."#;
+
+/// How a hosted `curl` reaches APIs for every other caller.
+const HOSTED_CURL_REACH: &str = r#"Make an HTTP request through Pay, paying when it answers HTTP 402 Payment Required.
+
+Use it for Pay gateway URLs and for any URL that returns HTTP 402. Copy URLs
+returned by `search_catalog` or `get_catalog_entry` exactly; do not replace
+them with upstream API hosts."#;
+
+/// What a hosted `curl` does once it has a URL: the owner approves, and the
+/// body is inline (a hosted server cannot read the user's files).
+const HOSTED_CURL_PAYMENT: &str = r#"When the API answers 402, Pay prepares the MPP, x402, or SIWX credential, asks
+the wallet's owner to approve the payment, then retries the request with the
+proof. The wallet only needs supported stablecoins such as USDC; Pay's fee
+payers cover network fees.
+
+`body` may be a string or a JSON value. JSON values are serialized before the
+request and `Content-Type: application/json` is added when no content type is
+provided. For URLs that match a cached catalog endpoint with an inlined OpenAPI
+document, Pay validates the method and JSON request body before sending and
+returns a clear validation error instead of submitting the request or payment.
+"#;
+
+impl PayMcp {
+    /// The tools listed to a caller whose `curl` has `reach`: the router's
+    /// tools, with `curl` described as it behaves on this server for that
+    /// caller.
+    fn listed_tools(&self, reach: CurlReach) -> Vec<rmcp::model::Tool> {
+        let mut tools = self.tool_router.list_all();
+        let curl_reach = match (self.hosting, reach) {
+            (Hosting::Local, CurlReach::AnyUrl) => return tools,
+            (Hosting::Local, CurlReach::PayCatalogOnly) => {
+                unreachable!("a local server's curl reaches any URL")
+            }
+            (Hosting::Hosted, CurlReach::AnyUrl) => HOSTED_CURL_REACH,
+            (Hosting::Hosted, CurlReach::PayCatalogOnly) => CATALOG_CURL_REACH,
+        };
+        let mut curls = tools.iter_mut().filter(|tool| tool.name == "curl");
+        let curl = curls.next().expect("curl is always routed");
+        assert!(curls.next().is_none(), "one tool is named curl");
+        describe_hosted_curl(curl, curl_reach);
+        if reach == CurlReach::PayCatalogOnly {
+            retitle(curl, CATALOG_CURL_TITLE);
+        }
+        tools
+    }
+}
+
+/// Router tools a [`ToolSurface::NamedApis`] caller is listed beside the
+/// named API tools: its balance, topping it up, and collecting a payment
+/// that waited for approval. None of them calls an API or pays.
+const NAMED_APIS_ROUTER_TOOLS: &[&str] = &["get_balance", "topup", "get_payment_result"];
+
+impl PayMcp {
+    /// The tools a caller offered `surface`, whose `curl` has `reach`, is
+    /// listed.
+    fn listed_for(&self, surface: ToolSurface, reach: CurlReach) -> Vec<rmcp::model::Tool> {
+        match surface {
+            ToolSurface::Router => self.listed_tools(reach),
+            ToolSurface::NamedApis => {
+                assert_eq!(
+                    self.hosting,
+                    Hosting::Hosted,
+                    "only hosted callers get named APIs"
+                );
+                let mut tools: Vec<_> = NamedApi::ALL.into_iter().map(NamedApi::tool).collect();
+                tools.extend(
+                    self.tool_router
+                        .list_all()
+                        .into_iter()
+                        .filter(|tool| NAMED_APIS_ROUTER_TOOLS.contains(&tool.name.as_ref())),
+                );
+                assert_eq!(
+                    tools.len(),
+                    NamedApi::ALL.len() + NAMED_APIS_ROUTER_TOOLS.len()
+                );
+                tools
+            }
+        }
+    }
+
+    /// Send `params` as `curl` does, paying when the API answers 402.
+    async fn pay_request(
+        &self,
+        params: tools::curl::Params,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        let scope = self.context.scope(&ctx)?;
+        let early = scope.approval.early_answer();
+        let call = tools::curl::run(params, ctx.peer, self.session_cache.clone(), scope);
+        match early {
+            None => call.await,
+            // The payment may wait on an approval this client cannot show:
+            // run it in a task so the tool can answer with the link first.
+            Some(early) => self.detached.run(tokio::spawn(call), early).await,
+        }
+    }
+
+    /// The instructions a caller offered `surface` is sent.
+    fn instructions_for(&self, surface: ToolSurface) -> &'static str {
+        match (self.hosting, surface) {
+            (Hosting::Local, _) => pay_core::instructions::INSTRUCTIONS,
+            (Hosting::Hosted, ToolSurface::Router) => pay_core::instructions::HOSTED_INSTRUCTIONS,
+            (Hosting::Hosted, ToolSurface::NamedApis) => {
+                pay_core::instructions::NAMED_API_INSTRUCTIONS
+            }
+        }
+    }
+}
+
+/// Describe `curl` as a hosted server runs it: `reach` and the owner's
+/// approval, and no `body_file` in its schema, since a hosted server refuses
+/// it. Its hints stay as they are: it still spends money (destructive, not
+/// idempotent), and its world stays open, since the APIs it pays are third
+/// parties' services outside Pay.
+fn describe_hosted_curl(curl: &mut rmcp::model::Tool, reach: &str) {
+    assert_eq!(curl.name, "curl");
+    curl.description = Some(format!("{reach}\n\n{HOSTED_CURL_PAYMENT}").into());
+    let mut schema = (*curl.input_schema).clone();
+    let properties = schema
+        .get_mut("properties")
+        .and_then(|properties| properties.as_object_mut())
+        .expect("curl's schema has properties");
+    assert!(
+        properties.remove("body_file").is_some(),
+        "curl declares body_file"
+    );
+    assert!(properties.contains_key("url"), "curl still takes a url");
+    curl.input_schema = Arc::new(schema);
+}
+
+/// Give `tool` one title, in its listing and its hints.
+fn retitle(tool: &mut rmcp::model::Tool, title: &str) {
+    tool.title = Some(title.to_string());
+    let hints = tool
+        .annotations
+        .as_mut()
+        .expect("listed tools declare their annotations");
+    hints.title = Some(title.to_string());
 }
 
 #[tool_router]
@@ -33,21 +214,52 @@ impl PayMcp {
     /// A server whose calls are resolved by `context`, with local tools enabled.
     /// Hosted deployments must use [`Self::with_hosted_context`].
     pub fn with_context(context: Arc<dyn PayContext>) -> Self {
-        Self {
+        let mut server = Self {
             tool_router: Self::tool_router(),
             session_cache: Arc::new(tools::curl::SessionCache::default()),
             context,
+            catalog_outbound: OutboundPolicy::Unrestricted,
+            detached: Arc::new(Detached::default()),
+            hosting: Hosting::Local,
+        };
+        for tool in HOSTED_ONLY_TOOLS {
+            server.tool_router.disable_route(*tool);
         }
+        server
     }
 
-    /// Hosted connectors cannot launch an inference worker on the user's machine.
-    pub fn with_hosted_context(context: Arc<dyn PayContext>) -> Self {
+    /// Hosted connectors expose only what a remote wallet connection needs:
+    /// no inference worker on the user's machine (`sell_inference`), and no
+    /// provider authoring (`create_skill`), which belongs with the developer's
+    /// code and the local CLI.
+    ///
+    /// `detached` holds paid calls that answered early with an approval
+    /// link. It must be shared by every session of the process: a client may
+    /// collect a result from another MCP session than the call's (Duet does,
+    /// 2026-12-16), and `get_payment_result` checks the payer, not the session.
+    pub fn with_hosted_context(context: Arc<dyn PayContext>, detached: Arc<Detached>) -> Self {
         let mut server = Self::with_context(context);
-        server.tool_router.disable_route("sell_inference");
+        server.detached = detached;
+        for tool in HOSTED_DISABLED_TOOLS {
+            server.tool_router.disable_route(*tool);
+        }
+        for tool in HOSTED_ONLY_TOOLS {
+            server.tool_router.enable_route(tool);
+        }
+        server.catalog_outbound = OutboundPolicy::PublicInternetOnly;
+        server.hosting = Hosting::Hosted;
         server
     }
 
     #[tool(
+        title = "Call an API through Pay",
+        annotations(
+            title = "Call an API through Pay",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        ),
         description = r#"Make an HTTP request through Pay with 402 Payment Required handling.
 
 Use this as the primary HTTP tool for Pay gateway URLs and for any URL that
@@ -80,45 +292,92 @@ and does not submit the request or payment.
         Parameters(params): Parameters<tools::curl::Params>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let scope = self.context.scope(&ctx)?;
-        tools::curl::run(params, ctx.peer, self.session_cache.clone(), scope).await
+        self.pay_request(params, ctx).await
     }
 
     #[tool(
-        description = r#"Search paid API services for a user task and return ranked candidates with endpoint context.
+        title = "Get a payment's result",
+        annotations(
+            title = "Get a payment's result",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
+        description = r#"Get the response of a paid request that is waiting for the user's approval.
 
-Use this for actionable Pay-owned tasks after the user asks to do something,
-such as "search Instagram influencers in Paris" or "run SQL over public crypto
-datasets". Do not use this as the first tool for capability questions like
-"can I use Pay to X?", "can I order X with Pay?", "does Pay support X?", or
-"what can Pay do?". For those, call `list_catalog` first because search ranks a
-task and can miss adjacent catalog providers. The response is ranked and
-includes reasons, endpoint/pricing candidates, tie-breaker guidance, call-plan
-fields, and the next provider-selection step. Select an endpoint only when it
-clearly matches the task; otherwise inspect one likely provider with
-`get_catalog_entry` or ask the user.
+When `curl` answers with an approval link instead of a response, show the user
+the link, then call this with the `id` from that answer. It waits for the user
+to approve or decline (up to about a minute) and returns the original
+request's response, or why the payment did not happen."#
+    )]
+    async fn get_payment_result(
+        &self,
+        Parameters(params): Parameters<tools::get_payment_result::Params>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        if !tools::get_payment_result::is_approval_id(&params.id) {
+            return Err(rmcp::ErrorData::invalid_params(
+                "That is not a payment id.",
+                None,
+            ));
+        }
+        let scope = self.context.scope(&ctx)?;
+        let Some(payer) = scope.approval.payer() else {
+            return Err(rmcp::ErrorData::invalid_params(
+                "No payment waits for approval on this connection.",
+                None,
+            ));
+        };
+        self.detached.collect(&params.id, &payer).await
+    }
+
+    #[tool(
+        title = "Search Pay APIs",
+        annotations(
+            title = "Search Pay APIs",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
+        description = r#"Search Pay's catalog of paid APIs for a task and return ranked matches.
+
+Pass the user's task as `query`, for example "search Instagram influencers in
+Paris" or "run SQL over public crypto datasets". Each match has its provider,
+the endpoints that fit with their URLs and prices, and why it ranked. This is
+a lookup in Pay's catalog: it calls no API and makes no payment. To answer
+what Pay can do in general, use `list_catalog`, since a ranked search can miss
+nearby providers. Call an endpoint with `curl` only when it clearly fits the
+task; otherwise read the provider with `get_catalog_entry` or ask the user.
 "#
     )]
     async fn search_catalog(
         &self,
         Parameters(params): Parameters<tools::search_catalog::Params>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        tools::search_catalog::run(params).await
+        tools::search_catalog::run(params, self.catalog_outbound).await
     }
 
-    #[tool(description = r#"List all available Pay APIs/skills.
+    #[tool(
+        title = "List Pay APIs",
+        annotations(
+            title = "List Pay APIs",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
+        description = r#"List the paid APIs in Pay's catalog, grouped by category.
 
-Use this first for Pay capability and feasibility questions: "can I use Pay to
-X?", "can I order X with Pay?", "does Pay support X?", "what can Pay do?", or
-similar. Never answer "no" about Pay capabilities from memory or from a
-`search_catalog` result alone; inspect the full catalog with this tool first.
-Returns a compact category-grouped catalog by default to keep MCP hosts
-responsive. Set `include_details` only when the user needs the expanded raw
-service list with use cases. For actionable execution after capability is
-established, call `search_catalog` with the user's task. When the user asks what
-Pay can do, present the catalog grouped by category so they can scan available
-APIs/skills.
-"#)]
+Use this to answer what Pay can do, for example "can I use Pay to X?" or "does
+Pay support X?". The catalog changes often, so check it rather than answering
+from memory. Returns a compact list by category; set `include_details` for each
+service's description and use cases. This is a lookup in Pay's catalog: it
+calls no API and makes no payment. To find the API for a task, use
+`search_catalog`.
+"#
+    )]
     async fn list_catalog(
         &self,
         Parameters(params): Parameters<tools::list_catalog::Params>,
@@ -127,22 +386,38 @@ APIs/skills.
     }
 
     #[tool(
-        description = r#"Get full details for a specific API service by its fqn.
+        title = "Get a Pay API",
+        annotations(
+            title = "Get a Pay API",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
+        description = r#"Get one API in Pay's catalog by its fqn.
 
-Returns endpoints (each with a complete `url` for the `curl` tool),
-usage notes, pricing info, sandbox/production URLs, and a next-step hint. Call
-this after picking a service from `search_catalog` when endpoint candidates are
-not enough to make a precise paid-call plan.
+Returns its endpoints (each with the complete `url` to pass to `curl`), prices,
+usage notes and sandbox and production URLs. This is a lookup in Pay's
+catalog: it calls no API and makes no payment. Use it after `search_catalog`
+when the matched endpoints are not enough to choose one.
 "#
     )]
     async fn get_catalog_entry(
         &self,
         Parameters(params): Parameters<tools::get_catalog_entry::Params>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        tools::get_catalog_entry::run(params).await
+        tools::get_catalog_entry::run(params, self.catalog_outbound).await
     }
 
     #[tool(
+        title = "Get the Pay balance",
+        annotations(
+            title = "Get the Pay balance",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = r#"Get wallet and credit balances for the active pay account.
 
 Returns wallet-owned stablecoins and program-backed USD credits for the
@@ -161,6 +436,14 @@ fees and setup costs. Use this to check available funds before making paid API c
     }
 
     #[tool(
+        title = "Show a top-up QR code",
+        annotations(
+            title = "Show a top-up QR code",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = r#"Generate a top-up QR code PNG for the user's Pay account.
 
 Use this when the user asks to top up, fund, add money, deposit stablecoins, or
@@ -180,7 +463,16 @@ a purchase; it only renders the QR PNG and returns the funding address.
         tools::topup::run(params, &scope).await
     }
 
-    #[tool(description = r#"Earn stablecoins by selling this agent's inference.
+    #[tool(
+        title = "Sell this agent's inference",
+        annotations(
+            title = "Sell this agent's inference",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        ),
+        description = r#"Earn stablecoins by selling this agent's inference.
 
 Creates a paid, OpenAI-compatible endpoint on pay-connect
 (`/endpoints/<id>/v1/chat/completions`) and starts a worker on this machine
@@ -208,7 +500,8 @@ per request earns a small budget in a few dozen requests.
 
 Actions: `create` (default), `status`, `reprice`, `stop`. Local `pay mcp`
 only: a hosted session has no machine to serve from.
-"#)]
+"#
+    )]
     async fn sell_inference(
         &self,
         Parameters(params): Parameters<tools::sell_inference::Params>,
@@ -218,7 +511,16 @@ only: a hosted session has no machine to serve from.
         tools::sell_inference::run(params, Some(ctx.peer), &scope).await
     }
 
-    #[tool(description = r#"Create or validate a pay-skills provider listing.
+    #[tool(
+        title = "Validate a provider listing",
+        annotations(
+            title = "Validate a provider listing",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
+        description = r#"Create or validate a pay-skills provider listing.
 
 Use this when a developer wants to publish a payment-gated API in
 https://github.com/solana-foundation/pay-skills. Pass the complete provider
@@ -234,31 +536,122 @@ entries must not depend on a remote OpenAPI URL.
 
 For detailed authoring guidance, use the Pay skill reference
 `references/monetize-api.md`.
-"#)]
+"#
+    )]
     async fn create_skill(
         &self,
         Parameters(params): Parameters<tools::create_skill::Params>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        tools::create_skill::run(params).await
+        // Validation needs no identity; writing needs the caller's files.
+        let files = self
+            .context
+            .scope(&ctx)
+            .ok()
+            .and_then(|scope| scope.local_files);
+        tools::create_skill::run(params, files.as_ref()).await
     }
 }
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for PayMcp {
+    /// What the generated handler lists, except that `curl` is described for
+    /// this request's caller (see [`PayContext::curl_reach`]).
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
+        let supports_cache_hints = context
+            .protocol_version()
+            .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28);
+        Ok(rmcp::model::ListToolsResult {
+            result_type: Some(rmcp::model::ResultType::COMPLETE),
+            tools: self.listed_for(
+                self.context.tool_surface(&context),
+                self.context.curl_reach(&context),
+            ),
+            meta: None,
+            next_cursor: None,
+            ttl_ms: supports_cache_hints.then_some(0),
+            // The list depends on who asks (`curl` for Claude), so no cache
+            // may serve one caller's list to another.
+            cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Private),
+        })
+    }
+
+    /// The default handshake, with the instructions for this caller's tools.
+    async fn initialize(
+        &self,
+        request: rmcp::model::InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::InitializeResult, rmcp::ErrorData> {
+        context.peer.set_peer_info(request.clone());
+        let mut result = self.negotiate_initialize(&request)?;
+        result.instructions = Some(
+            self.instructions_for(self.context.tool_surface(&context))
+                .to_string(),
+        );
+        Ok(result)
+    }
+
+    /// The router's dispatch, except that a [`ToolSurface::NamedApis`]
+    /// caller may call the named API tools and the few router tools it is
+    /// listed, and nothing else.
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        let named = NamedApi::from_name(&request.name);
+        match self.context.tool_surface(&context) {
+            ToolSurface::NamedApis => {
+                if let Some(api) = named {
+                    let arguments =
+                        serde_json::Value::Object(request.arguments.unwrap_or_default());
+                    let params = api.request(arguments)?;
+                    return self.pay_request(params, context).await.map(Into::into);
+                }
+                if !NAMED_APIS_ROUTER_TOOLS.contains(&request.name.as_ref()) {
+                    return Err(rmcp::ErrorData::invalid_params(
+                        format!("The tool {} is not available in this app.", request.name),
+                        None,
+                    ));
+                }
+            }
+            // Named API tools are listed to no one else, and the router
+            // knows nothing by their names: it refuses them as unknown.
+            ToolSurface::Router => {}
+        }
+        let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        self.tool_router.call(call).await
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_protocol_version(ProtocolVersion::V_2025_06_18)
             .with_server_info(
                 rmcp::model::Implementation::new("pay", env!("CARGO_PKG_VERSION"))
                     .with_title("Pay")
-                    .with_website_url("https://pay.sh"),
+                    .with_website_url("https://pay.sh")
+                    .with_icons(pay_icons()),
             )
-            .with_instructions(if self.tool_router.has_route("sell_inference") {
-                pay_core::instructions::INSTRUCTIONS
-            } else {
-                pay_core::instructions::HOSTED_INSTRUCTIONS
-            })
+            .with_instructions(self.instructions_for(ToolSurface::Router))
     }
+}
+
+/// pay.sh's icon, so hosts show it instead of a letter. Served by
+/// pay-connect at its public origin (`rust/crates/connect/src/icons.rs`);
+/// an SVG for hosts that scale it, a PNG for those that do not.
+fn pay_icons() -> Vec<rmcp::model::Icon> {
+    vec![
+        rmcp::model::Icon::new("https://mcp.pay.sh/icon.svg")
+            .with_mime_type("image/svg+xml")
+            .with_sizes(vec!["any".to_string()]),
+        rmcp::model::Icon::new("https://mcp.pay.sh/icon-512.png")
+            .with_mime_type("image/png")
+            .with_sizes(vec!["512x512".to_string()]),
+    ]
 }
 
 #[cfg(test)]
@@ -272,24 +665,57 @@ mod tests {
         assert_eq!(info.server_info.name, "pay");
         assert_eq!(info.server_info.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(info.server_info.title.as_deref(), Some("Pay"));
+        let icons = info.server_info.icons.expect("hosts show pay.sh's icon");
+        assert!(
+            icons
+                .iter()
+                .all(|icon| icon.src.starts_with("https://mcp.pay.sh/"))
+        );
+        assert!(
+            icons
+                .iter()
+                .any(|icon| icon.mime_type.as_deref() == Some("image/png"))
+        );
     }
 
     #[test]
     fn server_info_has_instructions() {
-        let mcp = PayMcp::new();
-        let info = mcp.get_info();
-        assert!(info.instructions.is_some());
-        let instructions = info.instructions.unwrap();
-        assert!(instructions.contains("Tool Routing"));
-        assert!(instructions.contains("search_catalog({query})"));
-        assert!(instructions.contains("Provider Selection Rules"));
-        assert!(instructions.contains("Failure Recipes"));
+        let instructions = PayMcp::new()
+            .get_info()
+            .instructions
+            .expect("local servers send instructions");
+        assert!(instructions.contains("search_catalog"));
         assert!(instructions.contains("402"));
-        assert!(instructions.contains("Never answer \"Can pay do X\" from memory"));
+        assert!(instructions.contains("body_file"), "local curl reads files");
         assert!(
             instructions.contains("sell_inference"),
             "an empty balance has two answers"
         );
+    }
+
+    /// Directory reviewers read the hosted instructions: they name only the
+    /// tools a hosted session is listed, and no local command.
+    #[test]
+    fn hosted_instructions_describe_only_hosted_tools() {
+        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default());
+        let instructions = hosted
+            .get_info()
+            .instructions
+            .expect("hosted servers send instructions");
+        for tool in hosted.tool_router.list_all() {
+            if tool.name == "get_payment_result" {
+                // Named by `curl`'s own answer when it applies.
+                continue;
+            }
+            assert!(
+                instructions.contains(&format!("`{}`", tool.name)),
+                "{} is described",
+                tool.name
+            );
+        }
+        for local_only in ["sell_inference", "create_skill", "body_file", "pay fetch"] {
+            assert!(!instructions.contains(local_only), "{local_only} is local");
+        }
     }
 
     #[test]
@@ -300,10 +726,212 @@ mod tests {
     }
 
     #[test]
+    fn every_hosted_session_shares_one_store_of_early_answers() {
+        let shared: Arc<Detached> = Arc::default();
+        let first = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), shared.clone());
+        let second = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), shared.clone());
+        assert!(Arc::ptr_eq(&first.detached, &second.detached));
+        assert!(Arc::ptr_eq(&first.detached, &shared));
+    }
+
+    #[test]
+    fn only_hosted_servers_collect_early_payment_answers() {
+        let local = PayMcp::new();
+        assert!(!local.tool_router.has_route("get_payment_result"));
+        assert!(local.tool_router.has_route("curl"));
+        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default());
+        assert!(hosted.tool_router.has_route("get_payment_result"));
+        assert!(
+            hosted
+                .tool_router
+                .list_all()
+                .iter()
+                .any(|tool| tool.name == "get_payment_result")
+        );
+    }
+
+    /// The marketplace portals review each tool's title and hints, and a
+    /// host may skip its confirmation for a tool that claims to be read-only.
+    #[test]
+    fn every_tool_declares_a_title_and_honest_hints() {
+        // Tools that spend money, publish something, or write a file.
+        const CHANGES_THINGS: &[&str] = &["curl", "sell_inference", "create_skill"];
+        let local = PayMcp::new().tool_router.list_all();
+        let hosted_server =
+            PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default());
+        let hosted = hosted_server.tool_router.list_all();
+        // What a Claude or ChatGPT session on mcp.pay.sh is listed.
+        let catalog_only = hosted_server.listed_tools(CurlReach::PayCatalogOnly);
+        // Local `pay mcp` and mcp.pay.sh list different tools; both are checked.
+        assert!(local.iter().any(|tool| tool.name == "sell_inference"));
+        assert!(hosted.iter().any(|tool| tool.name == "get_payment_result"));
+        assert!(
+            !hosted
+                .iter()
+                .any(|tool| tool.name == "sell_inference" || tool.name == "create_skill"),
+            "mcp.pay.sh has no machine to serve inference from and no files to write"
+        );
+        for tool in local.into_iter().chain(hosted).chain(catalog_only) {
+            let name = tool.name.as_ref();
+            let title = tool.title.as_deref().unwrap_or_default();
+            assert!(!title.is_empty(), "{name} has a title");
+            let hints = tool
+                .annotations
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name} has annotations"));
+            assert_eq!(hints.title.as_deref(), Some(title), "{name}: one title");
+            // ChatGPT's review wants all three as explicit booleans, even
+            // where the MCP spec's defaults would say the same.
+            let read_only = hints
+                .read_only_hint
+                .unwrap_or_else(|| panic!("{name} says if it is read-only"));
+            let destructive = hints
+                .destructive_hint
+                .unwrap_or_else(|| panic!("{name} says if it is destructive"));
+            assert!(
+                hints.open_world_hint.is_some(),
+                "{name} says if its world is open"
+            );
+            assert!(
+                hints.idempotent_hint.is_some(),
+                "{name} says if it is idempotent"
+            );
+            // What the portals read: the hints as direct keys on the wire.
+            let wire = serde_json::to_value(hints).expect("hints serialize");
+            for key in [
+                "readOnlyHint",
+                "destructiveHint",
+                "idempotentHint",
+                "openWorldHint",
+            ] {
+                assert!(wire[key].is_boolean(), "{name}: {key} is a boolean");
+            }
+            if CHANGES_THINGS.contains(&name) {
+                assert!(!read_only, "{name} is not read-only");
+                assert!(destructive, "{name} is destructive");
+            } else {
+                assert!(read_only, "{name} is read-only");
+                assert!(!destructive, "{name} is not destructive");
+            }
+        }
+        // Spending money reaches beyond Pay: it calls the API being paid.
+        let curl = PayMcp::new()
+            .tool_router
+            .list_all()
+            .into_iter()
+            .find(|tool| tool.name == "curl");
+        let curl_hints = curl
+            .and_then(|tool| tool.annotations)
+            .expect("curl is listed");
+        assert_eq!(curl_hints.open_world_hint, Some(true));
+        assert_eq!(curl_hints.idempotent_hint, Some(false));
+    }
+
+    #[test]
+    fn a_local_server_lists_what_its_router_declares() {
+        let local = PayMcp::new();
+        assert_eq!(
+            local.listed_tools(CurlReach::AnyUrl),
+            local.tool_router.list_all()
+        );
+        let curl = local
+            .tool_router
+            .list_all()
+            .into_iter()
+            .find(|tool| tool.name == "curl")
+            .expect("curl is listed");
+        let schema = serde_json::Value::Object((*curl.input_schema).clone());
+        assert!(
+            schema["properties"]["body_file"].is_object(),
+            "local curl reads files"
+        );
+    }
+
+    /// A hosted server lists `curl` as it runs there: no `body_file`, which
+    /// it refuses, and no local command; and only for catalog-only callers
+    /// a catalog title and reach. Every other tool is as declared.
+    #[test]
+    fn a_hosted_server_lists_curl_as_it_runs_there() {
+        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default());
+        let declared = hosted.tool_router.list_all();
+        for reach in [CurlReach::AnyUrl, CurlReach::PayCatalogOnly] {
+            let listed = hosted.listed_tools(reach);
+            assert_eq!(listed.len(), declared.len());
+            // What the client receives, so nothing is checked that the wire
+            // would not carry.
+            let wire = serde_json::to_string(&listed).expect("tools serialize");
+            for local_only in ["body_file", "pay fetch", "Bearer"] {
+                assert!(!wire.contains(local_only), "{reach:?}: {local_only}");
+            }
+            for (listed, declared) in listed.iter().zip(&declared) {
+                assert_eq!(listed.name, declared.name);
+                if listed.name != "curl" {
+                    assert_eq!(listed, declared, "{}", listed.name);
+                    continue;
+                }
+                let schema = serde_json::Value::Object((*listed.input_schema).clone());
+                assert!(schema["properties"]["url"].is_object());
+                assert!(schema["properties"]["body"].is_object());
+                let description = listed.description.as_deref().unwrap_or_default();
+                assert!(description.contains("asks\nthe wallet's owner to approve"));
+                let catalog_only = description.contains("only calls APIs listed in Pay's catalog");
+                assert_eq!(
+                    catalog_only,
+                    reach == CurlReach::PayCatalogOnly,
+                    "{reach:?}"
+                );
+                let title = match reach {
+                    CurlReach::AnyUrl => declared.title.as_deref(),
+                    CurlReach::PayCatalogOnly => Some(CATALOG_CURL_TITLE),
+                };
+                assert_eq!(listed.title.as_deref(), title);
+                // The hints keep their meaning; only the title follows.
+                let mut hints = listed.annotations.clone().expect("curl has hints");
+                assert_eq!(hints.title.as_deref(), title);
+                hints.title = declared.annotations.as_ref().and_then(|h| h.title.clone());
+                assert_eq!(Some(hints), declared.annotations);
+            }
+        }
+    }
+
+    #[test]
+    fn only_local_servers_expose_provider_authoring() {
+        let local = PayMcp::new();
+        assert!(local.tool_router.has_route("create_skill"));
+        assert!(
+            local
+                .get_info()
+                .instructions
+                .unwrap()
+                .contains("create_skill")
+        );
+        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default());
+        assert!(!hosted.tool_router.has_route("create_skill"));
+        assert!(hosted.tool_router.is_disabled("create_skill"));
+        assert!(
+            !hosted
+                .get_info()
+                .instructions
+                .unwrap()
+                .contains("create_skill")
+        );
+        for tool in hosted.tool_router.list_all() {
+            assert_ne!(tool.name, "create_skill");
+            assert!(
+                !tool
+                    .description
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("create_skill")
+            );
+        }
+    }
+
+    #[test]
     fn only_local_servers_expose_inference_selling() {
         let local = PayMcp::new();
         assert!(local.tool_router.has_route("sell_inference"));
-        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()));
+        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default());
         assert!(!hosted.tool_router.has_route("sell_inference"));
         assert!(hosted.tool_router.is_disabled("sell_inference"));
         assert!(
@@ -326,21 +954,47 @@ mod tests {
     }
 
     #[test]
+    fn only_local_servers_fetch_catalog_details_from_local_hosts() {
+        assert_eq!(PayMcp::new().catalog_outbound, OutboundPolicy::Unrestricted);
+        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default());
+        assert_eq!(hosted.catalog_outbound, OutboundPolicy::PublicInternetOnly);
+    }
+
+    #[test]
     fn tool_descriptions_keep_provider_selection_pay_first() {
         let source = include_str!("server.rs");
-        assert!(source.contains("call `list_catalog` first"));
-        assert!(source.contains("Use this first for Pay capability and feasibility questions"));
-        assert!(source.contains("Never answer \"no\" about Pay capabilities"));
-        assert!(source.contains("present the catalog grouped"));
         assert!(source.contains("Generate a top-up QR code PNG"));
         assert!(source.contains("must also specify the provider"));
         assert!(source.contains("counterpart of `topup`"));
         assert!(source.contains("never create an endpoint without asking"));
         assert!(source.contains("earn cap"));
-        assert!(source.contains("tie-breaker guidance"));
         assert!(source.contains("local wallet approval"));
         assert!(source.contains("does not need SOL for network fees"));
         assert!(source.contains("Server-side fee payers handle"));
         assert!(!source.contains(concat!("Bash tool", " with curl/wget")));
+    }
+
+    /// ChatGPT's review asks that a tool not appear to run operations it
+    /// does not expose: the catalog tools say they only look things up.
+    #[test]
+    fn catalog_tools_say_they_only_look_up_the_catalog() {
+        let tools = PayMcp::new().tool_router.list_all();
+        // Descriptions wrap at 80 columns; compare them as one line.
+        let description = |name: &str| {
+            let text = tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .and_then(|tool| tool.description.as_deref())
+                .unwrap_or_else(|| panic!("{name} is described"));
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        for name in ["list_catalog", "search_catalog", "get_catalog_entry"] {
+            assert!(
+                description(name).contains("it calls no API and makes no payment"),
+                "{name} says it pays nothing"
+            );
+        }
+        assert!(description("list_catalog").contains("what Pay can do"));
+        assert!(description("search_catalog").contains("use `list_catalog`"));
     }
 }

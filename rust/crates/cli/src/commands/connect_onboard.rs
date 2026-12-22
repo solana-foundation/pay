@@ -48,7 +48,7 @@ const CONNECT_URL_ENV: &str = "PAY_CONNECT_URL";
 /// on its default port. `PAY_CONNECT_URL` wins when both are set.
 const CONNECT_LOCAL_ENV: &str = "PAY_CONNECT_LOCAL";
 /// Production pay-connect.
-const DEFAULT_CONNECT_URL: &str = "https://connect.pay.sh";
+const DEFAULT_CONNECT_URL: &str = "https://mcp.pay.sh";
 /// Where `cargo run -p pay-connect` listens by default.
 const LOCAL_CONNECT_URL: &str = "http://127.0.0.1:8402";
 

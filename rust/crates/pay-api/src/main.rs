@@ -32,6 +32,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // periodic orphan sweep) against the server's configured network.
     let state = Arc::new(AppState::new(&config).await?);
 
+    endpoints::redeem::legacy_index::initialize(&state)
+        .await
+        // Error's Debug representation may include the provider credential URL.
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+
     let app = Router::new()
         .route("/health", get(endpoints::health::handler))
         .route("/v1/onramp/start", get(endpoints::onramp::handler))

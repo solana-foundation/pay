@@ -1,0 +1,214 @@
+name: Connectors
+
+# Packages the hosted Pay connector (https://mcp.pay.sh/connect) for every
+# marketplace from agent-plugins/pay. See docs/adr/0005-connector-distribution.md.
+#
+# - Every PR and push to main: build, validate, upload the artifacts.
+# - Tag `connectors-v<version>` (or dispatch from main): also publish a GitHub
+#   release with the ZIPs and publish server.json to the MCP Registry.
+# The Claude Code marketplace publishes by merging to main; the hosts with
+# portals (ChatGPT, Claude directory, Google, Muse) take the release ZIP and
+# SUBMISSIONS.md by hand, since none offers an upload API.
+
+on:
+  pull_request:
+    paths:
+      - "agent-plugins/**"
+      - ".claude-plugin/**"
+      - ".github/workflows/connectors.yml"
+  push:
+    branches: [main]
+    paths:
+      - "agent-plugins/**"
+      - ".claude-plugin/**"
+      - ".github/workflows/connectors.yml"
+    tags: ["connectors-v*"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish the release and the MCP Registry entry (main only)"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: connectors-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Pinned so a new validator rule cannot fail an unrelated PR.
+  CLAUDE_CODE_VERSION: 2.1.350
+  MCP_PUBLISHER_VERSION: v1.8.28
+
+jobs:
+  package:
+    name: Build and validate
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      - name: Resolve version and whether to publish
+        id: version
+        run: |
+          version="$(node -p 'require("./agent-plugins/pay/plugin.json").version')"
+          publish=false
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            if [ "${GITHUB_REF_NAME}" != "connectors-v${version}" ]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match plugin.json version ${version}"
+              exit 1
+            fi
+            publish=true
+          elif [ "${{ inputs.publish }}" = "true" ]; then
+            if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+              echo "::error::Publish must be dispatched from main, not ${GITHUB_REF}"
+              exit 1
+            fi
+            publish=true
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "publish=${publish}" >> "$GITHUB_OUTPUT"
+          echo "### pay connector ${version} (publish: ${publish})" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build artifacts (fails if committed derived files are stale)
+        run: node agent-plugins/build.mjs dist dist/connectors
+
+      - name: Validate the Claude Code plugin and marketplace
+        run: |
+          npx --yes "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" plugin validate --strict --profile directory agent-plugins/claude
+          npx --yes "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" plugin validate --strict .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pay-connectors-${{ steps.version.outputs.version }}
+          path: dist/connectors
+          if-no-files-found: error
+
+  # Store reviewers open these links; a 404 is an automatic rejection, so a
+  # release with a dead listing URL is not worth cutting.
+  listing-urls:
+    name: Check listing URLs and OAuth endpoints
+    needs: package
+    if: needs.package.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pay-connectors-${{ needs.package.outputs.version }}
+          path: dist/connectors
+      # ChatGPT uses the endpoints in its ZIP, not the server's metadata, so
+      # a route that moved in pay-connect would break sign-in silently.
+      - name: The ChatGPT ZIP's OAuth endpoints match the live server's metadata
+        env:
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          unzip -p "dist/connectors/pay-chatgpt-${VERSION}.zip" mcp.json > chatgpt-mcp.json
+          node - <<'JS'
+          const assert = require("node:assert/strict");
+          const fs = require("node:fs");
+          const [server] = Object.values(JSON.parse(fs.readFileSync("chatgpt-mcp.json", "utf8")).mcpServers);
+          const auth = server.extensions["com.openai"].auth;
+          const origin = new URL(server.url).origin;
+          fetch(`${origin}/.well-known/oauth-authorization-server`, { signal: AbortSignal.timeout(20000) })
+            .then((response) => {
+              assert.equal(response.status, 200, "authorization server metadata");
+              return response.json();
+            })
+            .then((metadata) => {
+              assert.equal(auth.authorizationUrl, metadata.authorization_endpoint);
+              assert.equal(auth.tokenUrl, metadata.token_endpoint);
+              assert.equal(auth.registrationUrl, metadata.registration_endpoint);
+              console.log("OAuth endpoints match", origin);
+            });
+          JS
+      # Fails only on a page that is gone or broken. solana.com sits behind
+      # Vercel's bot checkpoint, which answers scripts 429 while browsers
+      # (and reviewers) get the page, so any other status is a warning.
+      - name: No listing URL is missing or broken
+        run: |
+          urls="$(node -p 'const i = require("./agent-plugins/pay/plugin.json").extensions["com.openai"].interface; [i.websiteURL, i.supportURL, i.privacyPolicyURL, i.termsOfServiceURL].join("\n")')"
+          failed=0
+          for url in ${urls}; do
+            status="$(curl --silent --output /dev/null --write-out '%{http_code}' --location --max-redirs 3 --max-time 20 "${url}" || true)"
+            echo "${status} ${url}"
+            case "${status}" in
+              200) ;;
+              000|404|410|5??)
+                echo "::error::${url} answered ${status}"
+                failed=1
+                ;;
+              *) echo "::warning::${url} answered ${status}; check it in a browser" ;;
+            esac
+          done
+          exit "${failed}"
+
+  release:
+    name: GitHub release
+    needs: [package, listing-urls]
+    if: needs.package.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pay-connectors-${{ needs.package.outputs.version }}
+          path: dist/connectors
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          tag="connectors-v${VERSION}"
+          gh release create "${tag}" dist/connectors/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --title "Pay connector ${VERSION}" \
+            --notes "Marketplace packages for the hosted Pay connector (https://mcp.pay.sh/connect). Upload pay-chatgpt-${VERSION}.zip to ChatGPT; fill the other portals from SUBMISSIONS.md. See docs/adr/0005-connector-distribution.md."
+
+  # GitHub OIDC proves this repository owns io.github.solana-foundation/*;
+  # no secret is stored. Independent of listing URLs: the registry lists the
+  # endpoint, not a store page.
+  mcp-registry:
+    name: Publish to the MCP Registry
+    needs: package
+    if: needs.package.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pay-connectors-${{ needs.package.outputs.version }}
+          path: dist/connectors
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl --fail --location --silent --show-error --output "${archive}" "${base_url}/${archive}"
+          curl --fail --location --silent --show-error --output "${archive}.sigstore.json" "${base_url}/${archive}.sigstore.json"
+          cosign verify-blob \
+            --bundle "${archive}.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "${archive}"
+          tar xzf "${archive}" mcp-publisher
+      - name: Publish
+        run: |
+          ./mcp-publisher login github-oidc
+          # An identical, already-published version is a no-op; a changed
+          # server.json under the same version fails, as it should.
+          ./mcp-publisher publish --skip-existing dist/connectors/server.json

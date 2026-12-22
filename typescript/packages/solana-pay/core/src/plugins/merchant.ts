@@ -24,7 +24,8 @@ import type { TransactionRequestURLFields, TransferRequestURLFields } from '../e
 import { encodeURL } from '../encodeURL.js';
 import type { ConfirmedSignatureInfo, FindReferenceOptions } from '../findReference.js';
 import { findReference } from '../findReference.js';
-import type { Finality, Reference, TransferFields } from '../types.js';
+import type { Reference, TransferFields } from '../types.js';
+import type { ValidateTransferOptions } from '../validateTransfer.js';
 import { validateTransfer } from '../validateTransfer.js';
 import type { WatchReferenceOptions, WatchReferenceResult } from '../watchReference.js';
 import { watchReference } from '../watchReference.js';
@@ -64,7 +65,7 @@ export interface SolanaPayMerchantMethods {
         validateTransfer(
             signature: Signature,
             fields: TransferFields,
-            options?: { commitment?: Finality },
+            options?: ValidateTransferOptions,
         ): Promise<Awaited<ReturnType<typeof validateTransfer>>>;
         buildTransaction(feePayer: Address, instructions: Instruction[], options?: BuildTransactionOptions): string;
     };
@@ -99,7 +100,7 @@ export function solanaPayMerchant() {
             async watchReference(reference: Reference, options?: WatchReferenceOptions): Promise<WatchReferenceResult> {
                 return await watchReference(client.rpcSubscriptions, reference, options);
             },
-            async validateTransfer(signature: Signature, fields: TransferFields, options?: { commitment?: Finality }) {
+            async validateTransfer(signature: Signature, fields: TransferFields, options?: ValidateTransferOptions) {
                 return await validateTransfer(client.rpc, signature, fields, options);
             },
             buildTransaction(

@@ -1,28 +1,30 @@
-//! Privy as the connector's identity and wallet.
+//! Privy as the connector's identity, and the custodian of its users' wallets.
 //!
 //! A browser-only MCP user has no CLI and no keychain. With Privy the
-//! consent page signs them in (email, passkey, social), Privy holds the
-//! wallet, and pay-connect keeps nothing secret per user:
+//! consent page signs them in (passkey, email), Privy holds the wallet for
+//! them, and pay-connect holds nothing that can sign for it:
 //!
 //! 1. The page obtains a Privy access token and posts it with Approve.
 //! 2. pay-connect verifies the token offline (ES256, the app's verification
 //!    key from the dashboard) and takes the user's DID as identity.
-//! 3. It finds the user's Solana wallet, or creates one owned by the user
-//!    with pay's key quorum as an additional signer and the configured
-//!    policy, and binds a tenant to it.
-//! 4. Tool calls sign through pay-core's `privy` provider with the app's
-//!    three operator credentials; Privy's policy and pay's spend policy
-//!    both apply.
+//! 3. It looks up the user's embedded Solana wallet, which the page created
+//!    in the browser, and binds a tenant to its address. A wallet that
+//!    lists any signer besides its owner is refused: nobody but the owner
+//!    may be able to sign for a wallet pay-connect hosts.
+//! 4. A payment is signed by the owner on connect.pay.sh (see
+//!    [`crate::approval`]). pay-connect never calls Privy to sign.
+//!
+//! The app secret is used for two reads only: the user and their wallet.
+//! pay-connect has no authorization key and no key quorum.
 //!
 //! Everything pay-connect needs is in the environment: `PRIVY_APP_ID`,
-//! `PRIVY_APP_SECRET`, `PRIVY_AUTHORIZATION_PRIVATE_KEY` (`wallet-auth:…`),
-//! `PRIVY_SIGNER_ID` (that key's quorum id), optionally `PRIVY_POLICY_ID`,
-//! `PRIVY_API_BASE_URL`, and one of `PRIVY_VERIFICATION_KEY` (a single PEM,
-//! `\n` escapes accepted) or `PRIVY_JWKS_URL` (default: the app's JWKS at
-//! auth.privy.io; it can hold several keys during a rotation). The JWKS is
-//! refetched every few minutes and replaced wholesale, so a key Privy
-//! retires stops verifying; keys that cannot be refreshed for an hour stop
-//! verifying too.
+//! `PRIVY_APP_SECRET`, `PRIVY_API_BASE_URL`, and one of
+//! `PRIVY_VERIFICATION_KEY` (a single PEM, `\n` escapes accepted) or
+//! `PRIVY_JWKS_URL` (default: the app's JWKS at auth.privy.io; it can hold
+//! several keys during a rotation). The JWKS is refetched every few minutes
+//! and replaced wholesale, so a key Privy retires stops verifying; keys due
+//! for a refetch that fails stop verifying too, and a `kid` the current set
+//! does not name never verifies.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
@@ -31,16 +33,13 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::tenants::TenantRecord;
+use crate::tenants::{LoginSession, TenantRecord};
 
 pub const PROVIDER_ID: &str = "privy";
 pub const APP_ID_ENV: &str = "PRIVY_APP_ID";
 pub const APP_SECRET_ENV: &str = "PRIVY_APP_SECRET";
 pub const VERIFICATION_KEY_ENV: &str = "PRIVY_VERIFICATION_KEY";
 pub const JWKS_URL_ENV: &str = "PRIVY_JWKS_URL";
-pub const AUTHORIZATION_KEY_ENV: &str = "PRIVY_AUTHORIZATION_PRIVATE_KEY";
-pub const SIGNER_ID_ENV: &str = "PRIVY_SIGNER_ID";
-pub const POLICY_ID_ENV: &str = "PRIVY_POLICY_ID";
 pub const API_BASE_ENV: &str = "PRIVY_API_BASE_URL";
 const DEFAULT_API_BASE: &str = "https://api.privy.io/v1";
 /// `iss` of every Privy access token.
@@ -49,14 +48,6 @@ const ISSUER: &str = "privy.io";
 const JWKS_REFRESH_AFTER: Duration = Duration::from_secs(5 * 60);
 /// Least time between refetches, so unknown `kid`s cannot hammer Privy.
 const JWKS_RETRY_AFTER: Duration = Duration::from_secs(30);
-/// Beyond this age without a successful refetch the keys are not trusted.
-const JWKS_MAX_AGE: Duration = Duration::from_secs(60 * 60);
-/// How long a revoked session is remembered: past the lifetime of any
-/// access token issued for it.
-const REVOKED_SESSION_TTL: Duration = Duration::from_secs(2 * 60 * 60);
-/// Most revoked sessions remembered at once.
-const MAX_REVOKED_SESSIONS: usize = 4096;
-
 #[derive(Clone)]
 pub struct Config {
     pub app_id: String,
@@ -65,12 +56,6 @@ pub struct Config {
     /// app's JWKS from `jwks_url` instead.
     pub verification_key: Option<String>,
     pub jwks_url: String,
-    /// `wallet-auth:` P-256 private key; signs every wallet RPC.
-    pub authorization_key: String,
-    /// Key quorum id of that key, as Privy lists it on wallets.
-    pub signer_id: String,
-    /// Policy attached to wallets pay-connect creates.
-    pub policy_id: Option<String>,
     pub api_base: String,
 }
 
@@ -110,9 +95,6 @@ impl Config {
             verification_key: non_empty(std::env::var(VERIFICATION_KEY_ENV).ok())
                 .map(|k| k.replace("\\n", "\n")),
             jwks_url,
-            authorization_key: need(AUTHORIZATION_KEY_ENV)?,
-            signer_id: need(SIGNER_ID_ENV)?,
-            policy_id: non_empty(std::env::var(POLICY_ID_ENV).ok()),
             api_base: non_empty(std::env::var(API_BASE_ENV).ok())
                 .map(|u| u.trim_end_matches('/').to_string())
                 .unwrap_or_else(|| DEFAULT_API_BASE.to_string()),
@@ -130,8 +112,9 @@ pub fn default_jwks_url(app_id: &str) -> String {
 pub struct Identity {
     /// `did:privy:…`, stable for the user in this app.
     pub user_id: String,
-    /// The Privy session (`sid`) the token belongs to; always present.
-    pub session_id: Option<String>,
+    /// The Privy session (`sid`) the token belongs to, and when the token
+    /// was issued.
+    pub session: LoginSession,
 }
 
 #[derive(Deserialize)]
@@ -139,6 +122,18 @@ struct Claims {
     sub: String,
     #[serde(default)]
     sid: Option<String>,
+    /// When the token was issued; a token without it cannot be placed
+    /// against what this process has seen.
+    iat: u64,
+    /// When the token expires.
+    exp: u64,
+}
+
+/// A sign-out request's bearer, verified by [`Privy::identify_for_sign_out`]:
+/// who it proves, and whether the token had already expired.
+pub struct SignOutBearer {
+    pub identity: Identity,
+    pub expired: bool,
 }
 
 /// A user's Solana wallet at Privy.
@@ -146,9 +141,21 @@ struct Claims {
 pub struct Wallet {
     pub id: String,
     pub address: String,
-    /// Whether pay's key quorum is a signer, under the configured policy
-    /// when there is one, so tool calls can sign.
-    pub pay_can_sign: bool,
+    /// Whether the wallet lists no signer besides its owner. Only such a
+    /// wallet is hosted: anyone else able to sign could pay from it without
+    /// the owner's approval.
+    pub owner_is_sole_signer: bool,
+}
+
+/// A Privy user as pay-connect sees them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    pub wallet: Option<Wallet>,
+    /// Whether the user has linked an email address or a phone number.
+    /// Privy lets a user sign up with only a passkey; such an account
+    /// cannot be reached about its wallet or its payments, so it cannot
+    /// connect anything until it adds one.
+    pub has_contact: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -249,10 +256,11 @@ pub struct Privy {
     refresh: tokio::sync::Mutex<Option<Instant>>,
     refresh_after: Duration,
     retry_after: Duration,
-    max_age: Duration,
+    /// The last refetch failed: a set due for one is no longer confirmed.
+    refresh_failed: std::sync::atomic::AtomicBool,
     validation: jsonwebtoken::Validation,
-    /// Sessions signed out here, by `sid`, with when.
-    revoked: std::sync::Mutex<std::collections::HashMap<String, Instant>>,
+    /// [`Privy::validation`] without the expiry check, for sign-outs.
+    sign_out_validation: jsonwebtoken::Validation,
 }
 
 impl Privy {
@@ -291,6 +299,8 @@ impl Privy {
         validation.set_issuer(&[ISSUER]);
         validation.set_audience(&[cfg.app_id.as_str()]);
         validation.set_required_spec_claims(&["exp", "sub", "aud", "iss"]);
+        let mut sign_out_validation = validation.clone();
+        sign_out_validation.validate_exp = false;
         let http = reqwest::Client::builder()
             .use_rustls_tls()
             .timeout(std::time::Duration::from_secs(20))
@@ -303,9 +313,9 @@ impl Privy {
             refresh: tokio::sync::Mutex::new(None),
             refresh_after: JWKS_REFRESH_AFTER,
             retry_after: JWKS_RETRY_AFTER,
-            max_age: JWKS_MAX_AGE,
+            refresh_failed: std::sync::atomic::AtomicBool::new(false),
             validation,
-            revoked: Default::default(),
+            sign_out_validation,
         })
     }
 
@@ -318,8 +328,71 @@ impl Privy {
     }
 
     /// Verify a token against keys refreshed from the JWKS when they have
-    /// aged or do not name the token's `kid`.
-    pub async fn authenticate(&self, access_token: &str) -> Result<Identity, String> {
+    /// aged or do not name the token's `kid`, and refuse it when its login
+    /// session was signed out (`grants` holds every sign-out, durably).
+    pub async fn authenticate(
+        &self,
+        access_token: &str,
+        grants: &crate::grants::Grants,
+    ) -> Result<Identity, String> {
+        self.refresh_keys_for(access_token).await?;
+        let identity = self.decode(access_token, &self.validation)?;
+        let live = grants
+            .session_is_live(&subject_for_user(&identity.user_id), &identity.session)
+            .await
+            .map_err(|error| format!("the session could not be checked: {error}"))?;
+        if !live {
+            return Err("the Privy session was signed out".to_string());
+        }
+        Ok(identity)
+    }
+
+    /// Who asks for "sign out everywhere", and how: [`Privy::authenticate`],
+    /// except that a session the sign-out floor refuses may still finish a
+    /// request that failed halfway (see
+    /// [`crate::grants::Grants::sign_out_everywhere_request`]). The token
+    /// must be unexpired and its session not signed out by itself.
+    pub async fn authenticate_to_sign_out_everywhere(
+        &self,
+        access_token: &str,
+        grants: &crate::grants::Grants,
+    ) -> Result<(Identity, crate::grants::SignOutRequest), String> {
+        self.refresh_keys_for(access_token).await?;
+        let identity = self.decode(access_token, &self.validation)?;
+        let request = grants
+            .sign_out_everywhere_request(
+                &subject_for_user(&identity.user_id),
+                &identity.session,
+                unix_now(),
+            )
+            .await
+            .map_err(|error| format!("the session could not be checked: {error}"))?;
+        match request {
+            crate::grants::SignOutRequest::Refused => {
+                Err("the Privy session was signed out".to_string())
+            }
+            crate::grants::SignOutRequest::Fresh | crate::grants::SignOutRequest::Retry => {
+                Ok((identity, request))
+            }
+        }
+    }
+
+    /// Who a sign-out bearer proves, and which session to end: a token
+    /// Privy signed for this app, refreshing keys as [`Privy::authenticate`]
+    /// does, even when it has expired or its session is already refused
+    /// here. Ending a session needs proof it was the caller's, not that it
+    /// is still live; refusing an expired or signed-out token would leave
+    /// what it approved live.
+    pub async fn identify_for_sign_out(&self, access_token: &str) -> Result<SignOutBearer, String> {
+        self.refresh_keys_for(access_token).await?;
+        let (identity, exp) = self.decode_claims(access_token, &self.sign_out_validation)?;
+        Ok(SignOutBearer {
+            identity,
+            expired: exp <= unix_now(),
+        })
+    }
+
+    async fn refresh_keys_for(&self, access_token: &str) -> Result<(), String> {
         let kid = jsonwebtoken::decode_header(access_token.trim())
             .map_err(|e| e.to_string())?
             .kid;
@@ -329,7 +402,7 @@ impl Privy {
         {
             self.refresh_jwks().await;
         }
-        self.verify(access_token)
+        Ok(())
     }
 
     async fn refresh_jwks(&self) {
@@ -349,12 +422,18 @@ impl Privy {
                     keys,
                     fetched_at: Some(Instant::now()),
                 });
+                self.refresh_failed
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
             }
-            Err(error) => tracing::error!(
-                %error,
-                age_secs = set.fetched_at.map(|at| at.elapsed().as_secs()),
-                "Privy JWKS refresh failed; keeping the last set until it expires"
-            ),
+            Err(error) => {
+                self.refresh_failed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                tracing::error!(
+                    %error,
+                    age_secs = set.fetched_at.map(|at| at.elapsed().as_secs()),
+                    "Privy JWKS refresh failed; sign-ins fail until it succeeds"
+                )
+            }
         }
     }
 
@@ -362,32 +441,46 @@ impl Privy {
         &self.cfg.app_id
     }
 
-    pub fn signer_id(&self) -> &str {
-        &self.cfg.signer_id
+    /// The identity a token signed by the app's keys proves, under
+    /// `validation`, whether or not its session is still live.
+    fn decode(
+        &self,
+        access_token: &str,
+        validation: &jsonwebtoken::Validation,
+    ) -> Result<Identity, String> {
+        self.decode_claims(access_token, validation)
+            .map(|(identity, _)| identity)
     }
 
-    pub fn policy_id(&self) -> Option<&str> {
-        self.cfg.policy_id.as_deref()
-    }
-
-    /// Verify an access token the browser obtained from Privy: signature,
-    /// issuer, audience (this app), expiry. The subject is the user.
-    pub fn verify(&self, access_token: &str) -> Result<Identity, String> {
+    /// [`Self::decode`], with the token's `exp`.
+    fn decode_claims(
+        &self,
+        access_token: &str,
+        validation: &jsonwebtoken::Validation,
+    ) -> Result<(Identity, u64), String> {
         let token = access_token.trim();
         let kid = jsonwebtoken::decode_header(token)
             .map_err(|e| e.to_string())?
             .kid;
         let set = self.key_set();
-        if set
-            .fetched_at
-            .is_some_and(|at| at.elapsed() >= self.max_age)
-        {
-            return Err("the Privy verification keys could not be refreshed".to_string());
+        if let Some(fetched_at) = set.fetched_at {
+            // A set due for a refetch is trusted only while refetches work;
+            // an outage must not keep a key Privy has retired alive.
+            if fetched_at.elapsed() >= self.refresh_after
+                && self
+                    .refresh_failed
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("the Privy verification keys could not be refreshed".to_string());
+            }
+            if kid.is_some() && !set.keys.knows(kid.as_deref()) {
+                return Err("the token's signing key is not in the app's JWKS".to_string());
+            }
         }
         let mut last = String::from("no verification key");
         let mut data = None;
         for key in set.keys.candidates(kid.as_deref()) {
-            match jsonwebtoken::decode::<Claims>(token, key, &self.validation) {
+            match jsonwebtoken::decode::<Claims>(token, key, validation) {
                 Ok(d) => {
                     data = Some(d);
                     break;
@@ -404,50 +497,22 @@ impl Privy {
             .sid
             .filter(|sid| !sid.trim().is_empty())
             .ok_or_else(|| "the token carries no Privy session".to_string())?;
-        if self.is_revoked(&session) {
-            return Err("the Privy session was signed out".to_string());
-        }
-        Ok(Identity {
-            user_id: data.claims.sub,
-            session_id: Some(session),
-        })
-    }
-
-    /// Refuse further sign-ins with `session` for as long as its access
-    /// tokens can live.
-    pub fn revoke_session(&self, session: &str) {
-        let now = Instant::now();
-        let mut revoked = self.revoked.lock().unwrap_or_else(|p| p.into_inner());
-        revoked.retain(|_, at| now.saturating_duration_since(*at) <= REVOKED_SESSION_TTL);
-        if revoked.len() >= MAX_REVOKED_SESSIONS
-            && let Some(oldest) = revoked
-                .iter()
-                .min_by_key(|(_, at)| **at)
-                .map(|(sid, _)| sid.clone())
-        {
-            revoked.remove(&oldest);
-        }
-        revoked.insert(session.to_string(), now);
-    }
-
-    fn is_revoked(&self, session: &str) -> bool {
-        self.revoked
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(session)
-            .is_some_and(|at| at.elapsed() <= REVOKED_SESSION_TTL)
+        let session = LoginSession {
+            id: session,
+            issued_at: data.claims.iat,
+        };
+        Ok((
+            Identity {
+                user_id: data.claims.sub,
+                session,
+            },
+            data.claims.exp,
+        ))
     }
 
     fn get(&self, path: &str) -> reqwest::RequestBuilder {
         self.http
             .get(format!("{}{path}", self.cfg.api_base))
-            .basic_auth(&self.cfg.app_id, Some(&self.cfg.app_secret))
-            .header("privy-app-id", &self.cfg.app_id)
-    }
-
-    fn post(&self, path: &str) -> reqwest::RequestBuilder {
-        self.http
-            .post(format!("{}{path}", self.cfg.api_base))
             .basic_auth(&self.cfg.app_id, Some(&self.cfg.app_secret))
             .header("privy-app-id", &self.cfg.app_id)
     }
@@ -475,9 +540,10 @@ impl Privy {
         serde_json::from_str(&text).map_err(|e| PrivyError::Protocol(format!("{what}: {e}")))
     }
 
-    /// The user's embedded Solana wallet, if they have one, with whether
-    /// pay may sign for it.
-    pub async fn solana_wallet(&self, user_id: &str) -> Result<Option<Wallet>, PrivyError> {
+    /// What pay-connect needs to know about a user, from one read: their
+    /// embedded Solana wallet (with whether its owner is the only one who
+    /// can sign for it) and whether they have a way to be reached.
+    pub async fn account(&self, user_id: &str) -> Result<Account, PrivyError> {
         let path = format!("/users/{}", urlencode(user_id));
         let user: UserResponse = Self::read(self.get(&path).send().await?, "user").await?;
         if user.id.as_deref().is_some_and(|id| id != user_id) {
@@ -485,8 +551,12 @@ impl Privy {
                 "user: the response is for another user".to_string(),
             ));
         }
+        let has_contact = has_contact(&user.linked_accounts);
         let Some(linked) = embedded_solana_wallet(&user.linked_accounts) else {
-            return Ok(None);
+            return Ok(Account {
+                wallet: None,
+                has_contact,
+            });
         };
         let id = linked.id.clone().expect("filtered on id");
         let wallet: WalletResponse = Self::read(
@@ -510,86 +580,40 @@ impl Privy {
                 "wallet: the response does not match the user's linked wallet".to_string(),
             ));
         }
-        Ok(Some(self.wallet_from(wallet)))
-    }
-
-    /// Create a Solana wallet owned by the user, with pay's key quorum as a
-    /// signer and the configured policy. Needs only the app credentials.
-    pub async fn create_wallet(&self, user_id: &str) -> Result<Wallet, PrivyError> {
-        let mut body = json!({
-            "chain_type": "solana",
-            "owner": { "user_id": user_id },
-            "additional_signers": [{ "signer_id": self.cfg.signer_id }],
-        });
-        if let Some(policy) = &self.cfg.policy_id {
-            body["policy_ids"] = json!([policy]);
-        }
-        let wallet: WalletResponse =
-            Self::read(self.post("/wallets").json(&body).send().await?, "wallet").await?;
-        Ok(self.wallet_from(wallet))
-    }
-
-    /// The wallet a tenant for `user_id` signs with: the existing one, or a
-    /// new one.
-    pub async fn wallet_for(&self, user_id: &str) -> Result<Wallet, PrivyError> {
-        match self.solana_wallet(user_id).await? {
-            Some(wallet) => Ok(wallet),
-            None => self.create_wallet(user_id).await,
-        }
+        Ok(Account {
+            wallet: Some(self.wallet_from(wallet)),
+            has_contact,
+        })
     }
 
     fn wallet_from(&self, wallet: WalletResponse) -> Wallet {
-        let signer = wallet
-            .additional_signers
-            .iter()
-            .find(|s| s.id() == self.cfg.signer_id);
-        let is_owner = wallet.owner_id.as_deref() == Some(self.cfg.signer_id.as_str());
-        // With a policy configured, it must govern the wallet, and pay's
-        // signer must not carry overrides that replace it.
-        let policy_bound = match &self.cfg.policy_id {
-            None => true,
-            Some(policy) => {
-                wallet.policy_ids.iter().any(|p| p == policy)
-                    && signer.is_none_or(|s| {
-                        let overrides = s.override_policy_ids();
-                        overrides.is_empty() || overrides == [policy.as_str()]
-                    })
-            }
-        };
-        let pay_can_sign = (signer.is_some() || is_owner) && policy_bound;
         Wallet {
+            owner_is_sole_signer: wallet.additional_signers.is_empty(),
             id: wallet.id,
             address: wallet.address,
-            pay_can_sign,
         }
     }
 
-    /// The tenant record for a user's wallet: pay-core's `privy` provider
-    /// with the app's operator credentials, the same for every tenant.
+    /// The tenant record for a user's wallet. It names the wallet and
+    /// carries nothing that could sign for it.
     pub fn tenant_record(&self, subject: &str, wallet: &Wallet) -> TenantRecord {
-        let mut credentials = BTreeMap::new();
-        credentials.insert(
-            pay_core::remote::privy::APP_ID_FIELD.to_string(),
-            self.cfg.app_id.clone(),
-        );
-        credentials.insert(
-            pay_core::remote::privy::APP_SECRET_FIELD.to_string(),
-            self.cfg.app_secret.clone(),
-        );
-        credentials.insert(
-            pay_core::remote::privy::AUTHORIZATION_KEY_FIELD.to_string(),
-            self.cfg.authorization_key.clone(),
-        );
         TenantRecord {
             subject: subject.to_string(),
             account_name: crate::tenants::CONNECTOR_ACCOUNT.to_string(),
             provider: PROVIDER_ID.to_string(),
             wallet_id: wallet.id.clone(),
             pubkey: wallet.address.clone(),
-            credentials,
             policy: crate::tenants::DEFAULT_POLICY,
+            recipients: crate::tenants::DEFAULT_RECIPIENTS,
         }
     }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 async fn fetch_jwks(http: &reqwest::Client, url: &str) -> Result<String, ConfigError> {
@@ -615,10 +639,13 @@ pub struct OnChainSpendHistory {
     http: reqwest::Client,
 }
 
-/// Signature pages read per wallet; a wallet past this many transactions
+/// Signature pages read per address; an address past this many transactions
 /// today is reported as unknown rather than undercounted.
 const HISTORY_PAGES: usize = 4;
 const HISTORY_PAGE: usize = 1_000;
+/// Newest message version [`ConfirmedTransaction`] reads. Anyone can name a
+/// wallet in a transaction of any live version.
+const MAX_TRANSACTION_VERSION: u8 = 1;
 
 impl OnChainSpendHistory {
     pub fn new(rpc_url: impl Into<String>) -> Self {
@@ -652,6 +679,78 @@ impl OnChainSpendHistory {
     }
 }
 
+impl OnChainSpendHistory {
+    /// The wallet's stablecoin token accounts, under either token program.
+    /// A delegate's transfer names only the token account, never the owner,
+    /// so the owner's own signature index misses it.
+    async fn stablecoin_accounts(&self, wallet: &str) -> Result<Vec<String>, String> {
+        use pay_kit::mpp::protocol::solana::{is_known_stablecoin_mint, programs};
+        let mut accounts = Vec::new();
+        for program in [programs::TOKEN_PROGRAM, programs::TOKEN_2022_PROGRAM] {
+            let found = self
+                .rpc(
+                    "getTokenAccountsByOwner",
+                    json!([wallet, { "programId": program },
+                           { "encoding": "jsonParsed", "commitment": "confirmed" }]),
+                )
+                .await?;
+            let found = found["value"]
+                .as_array()
+                .ok_or("getTokenAccountsByOwner: not a list")?;
+            for entry in found {
+                let pubkey = entry["pubkey"]
+                    .as_str()
+                    .ok_or("getTokenAccountsByOwner: account without pubkey")?;
+                let mint = entry["account"]["data"]["parsed"]["info"]["mint"]
+                    .as_str()
+                    .ok_or_else(|| format!("getTokenAccountsByOwner: {pubkey} has no mint"))?;
+                if is_known_stablecoin_mint(mint) {
+                    accounts.push(pubkey.to_string());
+                }
+            }
+        }
+        Ok(accounts)
+    }
+
+    /// Signatures of `address`'s successful transactions since `day_start`,
+    /// or `None` when there are more than can be read.
+    async fn signatures_today(
+        &self,
+        address: &str,
+        day_start: i64,
+    ) -> Result<Option<Vec<String>>, String> {
+        let mut before: Option<String> = None;
+        let mut signatures = Vec::new();
+        for _ in 0..HISTORY_PAGES {
+            let mut config = json!({ "limit": HISTORY_PAGE, "commitment": "confirmed" });
+            if let Some(before) = &before {
+                config["before"] = json!(before);
+            }
+            let page = self
+                .rpc("getSignaturesForAddress", json!([address, config]))
+                .await?;
+            let page = page
+                .as_array()
+                .ok_or("getSignaturesForAddress: not a list")?;
+            for entry in page {
+                // An unknown block time counts as today.
+                if entry["blockTime"].as_i64().is_some_and(|t| t < day_start) {
+                    return Ok(Some(signatures));
+                }
+                let signature = entry["signature"].as_str().ok_or("signature missing")?;
+                before = Some(signature.to_string());
+                if entry["err"].is_null() {
+                    signatures.push(signature.to_string());
+                }
+            }
+            if page.len() < HISTORY_PAGE {
+                return Ok(Some(signatures));
+            }
+        }
+        Ok(None)
+    }
+}
+
 #[async_trait::async_trait]
 impl crate::tenants::SpendHistory for OnChainSpendHistory {
     async fn spent_today(&self, wallet: &str) -> Result<u64, String> {
@@ -660,45 +759,41 @@ impl crate::tenants::SpendHistory for OnChainSpendHistory {
             .map_err(|e| e.to_string())?
             .as_secs();
         let day_start = (now / 86_400 * 86_400) as i64;
-        let mut before: Option<String> = None;
-        let mut raw = 0_u64;
-        for _ in 0..HISTORY_PAGES {
-            let mut config = json!({ "limit": HISTORY_PAGE, "commitment": "confirmed" });
-            if let Some(before) = &before {
-                config["before"] = json!(before);
-            }
-            let page = self
-                .rpc("getSignaturesForAddress", json!([wallet, config]))
-                .await?;
-            let page = page
-                .as_array()
-                .ok_or("getSignaturesForAddress: not a list")?;
-            for entry in page {
-                // An unknown block time counts as today.
-                if entry["blockTime"].as_i64().is_some_and(|t| t < day_start) {
-                    return Ok(raw.div_ceil(100));
+        // The owner's own transactions, and every transaction touching one of
+        // its stablecoin accounts, each counted once.
+        let mut signatures = std::collections::BTreeSet::new();
+        let mut addresses = vec![wallet.to_string()];
+        addresses.extend(self.stablecoin_accounts(wallet).await?);
+        for address in addresses {
+            match self.signatures_today(&address, day_start).await? {
+                Some(today) => signatures.extend(today),
+                // Anyone can push an address past what can be read by
+                // naming it in cheap transactions. That history is not
+                // unavailable, it is uncountable: today's allowance is
+                // treated as spent, and the wallet still signs in.
+                None => {
+                    tracing::warn!(%address, "too many transactions today to count; no spend left today");
+                    return Ok(crate::tenants::UNCOUNTABLE_SPEND);
                 }
-                let signature = entry["signature"].as_str().ok_or("signature missing")?;
-                before = Some(signature.to_string());
-                if !entry["err"].is_null() {
-                    continue;
-                }
-                let tx = self
-                    .rpc(
-                        "getTransaction",
-                        json!([signature, { "encoding": "json", "commitment": "confirmed",
-                                            "maxSupportedTransactionVersion": 0 }]),
-                    )
-                    .await?;
-                let tx: ConfirmedTransaction = serde_json::from_value(tx)
-                    .map_err(|e| format!("getTransaction {signature}: history unavailable: {e}"))?;
-                raw = raw.saturating_add(tx.stablecoin_outflow(wallet));
-            }
-            if page.len() < HISTORY_PAGE {
-                return Ok(raw.div_ceil(100));
             }
         }
-        Err(format!("{wallet} has too many transactions today to count"))
+        let mut raw = 0_u64;
+        for signature in signatures {
+            let tx = self
+                .rpc(
+                    "getTransaction",
+                    json!([signature, { "encoding": "json", "commitment": "confirmed",
+                                        "maxSupportedTransactionVersion": MAX_TRANSACTION_VERSION }]),
+                )
+                .await?;
+            let tx: ConfirmedTransaction = serde_json::from_value(tx)
+                .map_err(|e| format!("getTransaction {signature}: history unavailable: {e}"))?;
+            let outflow = tx
+                .stablecoin_outflow(wallet)
+                .map_err(|e| format!("getTransaction {signature}: {e}"))?;
+            raw = raw.saturating_add(outflow);
+        }
+        Ok(raw.div_ceil(100))
     }
 }
 
@@ -707,6 +802,7 @@ impl crate::tenants::SpendHistory for OnChainSpendHistory {
 #[derive(Deserialize)]
 struct ConfirmedTransaction {
     meta: TransactionMeta,
+    transaction: TransactionBody,
 }
 
 #[derive(Deserialize)]
@@ -715,13 +811,73 @@ struct TransactionMeta {
     err: Option<serde_json::Value>,
     pre_token_balances: Vec<serde_json::Value>,
     post_token_balances: Vec<serde_json::Value>,
+    #[serde(default)]
+    inner_instructions: Option<Vec<InnerInstructions>>,
+    /// Keys a version-0 transaction loaded from lookup tables.
+    #[serde(default)]
+    loaded_addresses: Option<LoadedAddresses>,
 }
 
+#[derive(Deserialize)]
+struct TransactionBody {
+    message: Message,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Message {
+    header: MessageHeader,
+    account_keys: Vec<String>,
+    instructions: Vec<Instruction>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MessageHeader {
+    /// The first this many account keys signed the transaction.
+    num_required_signatures: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Instruction {
+    program_id_index: usize,
+    /// Base58, as `json` encoding returns it.
+    data: String,
+}
+
+#[derive(Deserialize)]
+struct InnerInstructions {
+    instructions: Vec<Instruction>,
+}
+
+#[derive(Deserialize)]
+struct LoadedAddresses {
+    #[serde(default)]
+    writable: Vec<String>,
+    #[serde(default)]
+    readonly: Vec<String>,
+}
+
+/// Token-2022 instruction tags whose amounts live in encrypted balances:
+/// `ConfidentialTransferExtension`, `ConfidentialTransferFeeExtension`,
+/// `ConfidentialMintBurnExtension`. Public balance deltas do not show them.
+const CONFIDENTIAL_TOKEN_INSTRUCTIONS: [u8; 3] = [27, 37, 42];
+
 impl ConfirmedTransaction {
-    /// Raw six-decimal stablecoin units `owner`'s token accounts lost.
-    fn stablecoin_outflow(&self, owner: &str) -> u64 {
+    /// Raw six-decimal stablecoin units `owner`'s token accounts lost. An
+    /// error when `owner` signed a transaction that moved confidential
+    /// balances, whose amounts cannot be read from it: unknown spend is not
+    /// zero spend. Only the account owner can debit a confidential balance
+    /// (Token-2022 takes no delegate for it), so a confidential instruction
+    /// in a transaction `owner` did not sign, which anyone can send naming
+    /// the wallet or its accounts, spent nothing of theirs.
+    fn stablecoin_outflow(&self, owner: &str) -> Result<u64, String> {
         if self.meta.err.is_some() {
-            return 0;
+            return Ok(0);
+        }
+        if self.signed_by(owner) && self.moves_confidential_balances()? {
+            return Err("confidential token history is not auditable".to_string());
         }
         let balances = |entries: &[serde_json::Value]| -> BTreeMap<u64, u64> {
             entries
@@ -742,9 +898,60 @@ impl ConfirmedTransaction {
         };
         let pre = balances(&self.meta.pre_token_balances);
         let post = balances(&self.meta.post_token_balances);
-        pre.iter()
+        Ok(pre
+            .iter()
             .map(|(index, before)| before.saturating_sub(post.get(index).copied().unwrap_or(0)))
-            .fold(0, u64::saturating_add)
+            .fold(0, u64::saturating_add))
+    }
+
+    /// Whether `key` is one of the transaction's signers.
+    fn signed_by(&self, key: &str) -> bool {
+        let message = &self.transaction.message;
+        message
+            .account_keys
+            .iter()
+            .take(message.header.num_required_signatures)
+            .any(|signer| signer == key)
+    }
+
+    /// Whether any instruction, top-level or inner, is a Token-2022
+    /// confidential-balance instruction. Unreadable instructions count as one.
+    fn moves_confidential_balances(&self) -> Result<bool, String> {
+        let token_2022 = pay_kit::mpp::protocol::solana::programs::TOKEN_2022_PROGRAM;
+        let loaded = self.meta.loaded_addresses.as_ref();
+        let keys: Vec<&str> = self
+            .transaction
+            .message
+            .account_keys
+            .iter()
+            .chain(loaded.into_iter().flat_map(|l| l.writable.iter()))
+            .chain(loaded.into_iter().flat_map(|l| l.readonly.iter()))
+            .map(String::as_str)
+            .collect();
+        let inner = self
+            .meta
+            .inner_instructions
+            .iter()
+            .flatten()
+            .flat_map(|set| set.instructions.iter());
+        for instruction in self.transaction.message.instructions.iter().chain(inner) {
+            let program = keys
+                .get(instruction.program_id_index)
+                .ok_or("an instruction names a program outside the transaction")?;
+            if *program != token_2022 {
+                continue;
+            }
+            let data = bs58::decode(&instruction.data)
+                .into_vec()
+                .map_err(|e| format!("unreadable Token-2022 instruction: {e}"))?;
+            if data
+                .first()
+                .is_none_or(|tag| CONFIDENTIAL_TOKEN_INSTRUCTIONS.contains(tag))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -773,6 +980,10 @@ struct LinkedAccount {
     id: Option<String>,
     #[serde(default)]
     address: Option<String>,
+    /// A phone account's number: `number` in Privy's server API, with the
+    /// client SDK's spellings accepted too. Email accounts use `address`.
+    #[serde(default, alias = "phoneNumber", alias = "phone_number")]
+    number: Option<String>,
     #[serde(default)]
     chain_type: Option<String>,
     #[serde(default)]
@@ -787,6 +998,21 @@ struct LinkedAccount {
 #[cfg(test)]
 fn embedded_solana_wallet_id(accounts: &[LinkedAccount]) -> Option<String> {
     embedded_solana_wallet(accounts).and_then(|a| a.id.clone())
+}
+
+/// Privy's linked-account types that reach a person. A passkey, a wallet
+/// or an unverified identifier does not.
+const CONTACT_ACCOUNT_TYPES: &[&str] = &["email", "phone"];
+
+fn has_contact(accounts: &[LinkedAccount]) -> bool {
+    accounts.iter().any(|account| {
+        CONTACT_ACCOUNT_TYPES.contains(&account.kind.as_str())
+            && account
+                .address
+                .as_deref()
+                .or(account.number.as_deref())
+                .is_some_and(|value| !value.trim().is_empty())
+    })
 }
 
 fn embedded_solana_wallet(accounts: &[LinkedAccount]) -> Option<&LinkedAccount> {
@@ -808,42 +1034,17 @@ struct WalletResponse {
     #[serde(default)]
     chain_type: Option<String>,
     #[serde(default)]
-    owner_id: Option<String>,
-    #[serde(default)]
     additional_signers: Vec<Signer>,
-    #[serde(default)]
-    policy_ids: Vec<String>,
 }
 
-/// Privy has listed signers both as bare ids and as `{ "signer_id": … }`.
+/// A signer listed on a wallet. Privy has written these both as bare ids
+/// and as objects; which signer it is does not matter here, only that there
+/// is one.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Signer {
-    Id(String),
-    Object {
-        signer_id: String,
-        #[serde(default)]
-        override_policy_ids: Vec<String>,
-    },
-}
-
-impl Signer {
-    fn id(&self) -> &str {
-        match self {
-            Signer::Id(id) => id,
-            Signer::Object { signer_id, .. } => signer_id,
-        }
-    }
-
-    fn override_policy_ids(&self) -> Vec<&str> {
-        match self {
-            Signer::Id(_) => Vec::new(),
-            Signer::Object {
-                override_policy_ids,
-                ..
-            } => override_policy_ids.iter().map(String::as_str).collect(),
-        }
-    }
+    Id(#[allow(dead_code)] String),
+    Object(#[allow(dead_code)] serde_json::Value),
 }
 
 #[cfg(test)]
@@ -881,9 +1082,6 @@ pub(crate) mod tests {
                     app_secret: "secret_test".to_string(),
                     verification_key: Some(public),
                     jwks_url: "https://auth.test/jwks.json".to_string(),
-                    authorization_key: "wallet-auth:AAAA".to_string(),
-                    signer_id: SIGNER.to_string(),
-                    policy_id: Some("pol_1".to_string()),
                     api_base: api_base.to_string(),
                 },
             }
@@ -938,7 +1136,19 @@ pub(crate) mod tests {
     pub(crate) struct MockPrivy {
         /// user id → (wallet id, signers)
         pub wallets: Mutex<BTreeMap<String, (String, Vec<String>)>>,
+        /// Wallet-creation requests received. pay-connect makes none: a
+        /// test that finds one here has found pay-connect creating wallets.
         pub created: Mutex<Vec<serde_json::Value>>,
+        /// Stand in for the page: a user looked up for the first time
+        /// already has the wallet their browser created at sign-up, owned
+        /// by them alone.
+        pub browser_creates_wallets: std::sync::atomic::AtomicBool,
+        /// Users who signed up with only a passkey: no email or phone.
+        pub passkey_only: Mutex<std::collections::BTreeSet<String>>,
+        /// When set, how many more user reads show a contact; after that
+        /// every user reads as passkey-only (a contact removed between two
+        /// reads).
+        pub contact_reads: Mutex<Option<usize>>,
     }
 
     /// Mock Privy users and wallets API on an ephemeral port.
@@ -947,14 +1157,34 @@ pub(crate) mod tests {
             State(s): State<Arc<MockPrivy>>,
             Path(id): Path<String>,
         ) -> Json<serde_json::Value> {
-            let wallets = s.wallets.lock().unwrap();
+            let mut wallets = s.wallets.lock().unwrap();
+            if s.browser_creates_wallets
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && !wallets.contains_key(&id)
+            {
+                let wallet_id = format!("w_{}", wallets.len() + 1);
+                wallets.insert(id.clone(), (wallet_id, vec![]));
+            }
+            let lost = match s.contact_reads.lock().unwrap().as_mut() {
+                None => false,
+                Some(0) => true,
+                Some(left) => {
+                    *left -= 1;
+                    false
+                }
+            };
+            let contact = if lost || s.passkey_only.lock().unwrap().contains(&id) {
+                json!({ "type": "passkey", "credential_id": "cred_1" })
+            } else {
+                json!({ "type": "email", "address": "a@b.c" })
+            };
             let accounts = match wallets.get(&id) {
                 Some((wallet_id, _)) => json!([
-                    { "type": "email", "address": "a@b.c" },
+                    contact,
                     { "type": "wallet", "id": wallet_id, "address": ADDRESS, "chain_type": "solana",
                       "wallet_client_type": "privy", "connector_type": "embedded", "wallet_index": 0 }
                 ]),
-                None => json!([{ "type": "email", "address": "a@b.c" }]),
+                None => json!([contact]),
             };
             Json(json!({ "id": id, "linked_accounts": accounts }))
         }
@@ -1006,65 +1236,187 @@ pub(crate) mod tests {
         format!("http://{addr}")
     }
 
+    /// Signature, issuer, audience, expiry and session claims only, as
+    /// [`Privy::authenticate`] checks them before asking the store.
+    fn verify(privy: &Privy, token: &str) -> Result<Identity, String> {
+        privy.decode(token, &privy.validation)
+    }
+
+    /// A process-local store of sign-outs.
+    pub(crate) fn grants() -> crate::grants::Grants {
+        crate::grants::Grants::new(crate::store::Kv::memory())
+    }
+
     #[test]
     fn tokens_are_checked_for_signature_audience_issuer_and_expiry() {
         let app = FakeApp::new("http://unused");
         let privy = Privy::new(app.cfg.clone()).unwrap();
-        let identity = privy.verify(&app.token_for(USER)).unwrap();
+        let identity = verify(&privy, &app.token_for(USER)).unwrap();
         assert_eq!(identity.user_id, USER);
-        assert_eq!(identity.session_id.as_deref(), Some("sess_1"));
+        assert_eq!(identity.session.id, "sess_1");
 
         let other_app = FakeApp::new("http://unused");
         assert!(
-            privy.verify(&other_app.token_for(USER)).is_err(),
+            verify(&privy, &other_app.token_for(USER)).is_err(),
             "other key"
         );
         let wrong_aud = app.token(json!({
             "sub": USER, "aud": "app_other", "iss": ISSUER, "exp": unix() + 60
         }));
-        assert!(privy.verify(&wrong_aud).is_err());
+        assert!(verify(&privy, &wrong_aud).is_err());
         let wrong_iss = app.token(json!({
             "sub": USER, "aud": "app_test", "iss": "evil.io", "exp": unix() + 60
         }));
-        assert!(privy.verify(&wrong_iss).is_err());
+        assert!(verify(&privy, &wrong_iss).is_err());
         let expired = app.token(json!({
             "sub": USER, "aud": "app_test", "iss": ISSUER, "exp": unix() - 120
         }));
-        assert!(privy.verify(&expired).is_err());
+        assert!(verify(&privy, &expired).is_err());
         let not_a_user = app.token(json!({
             "sub": "acct_1", "aud": "app_test", "iss": ISSUER, "exp": unix() + 60
         }));
-        assert!(privy.verify(&not_a_user).is_err());
-        assert!(privy.verify("garbage").is_err());
+        assert!(verify(&privy, &not_a_user).is_err());
+        assert!(verify(&privy, "garbage").is_err());
     }
 
-    #[test]
-    fn tokens_need_a_live_privy_session() {
+    #[tokio::test]
+    async fn tokens_need_a_live_privy_session() {
         let app = FakeApp::new("http://unused");
         let privy = Privy::new(app.cfg.clone()).unwrap();
+        let grants = grants();
         let sessionless = app.token(json!({
             "sub": USER, "aud": "app_test", "iss": ISSUER, "exp": unix() + 60
         }));
-        assert!(privy.verify(&sessionless).is_err());
+        assert!(privy.authenticate(&sessionless, &grants).await.is_err());
         let blank = app.token(json!({
             "sub": USER, "aud": "app_test", "iss": ISSUER, "sid": " ", "exp": unix() + 60
         }));
-        assert!(privy.verify(&blank).is_err());
+        assert!(privy.authenticate(&blank, &grants).await.is_err());
 
         let token = app.token_for(USER);
-        assert!(privy.verify(&token).is_ok());
-        privy.revoke_session("sess_1");
+        assert!(privy.authenticate(&token, &grants).await.is_ok());
+        grants.revoke_session("sess_1").await.unwrap();
         assert!(
-            privy.verify(&token).is_err(),
+            privy.authenticate(&token, &grants).await.is_err(),
             "a signed-out session is refused"
         );
         let other = app.token(json!({
-            "sub": USER, "aud": "app_test", "iss": ISSUER, "sid": "sess_2", "exp": unix() + 60
+            "sub": USER, "aud": "app_test", "iss": ISSUER, "sid": "sess_2", "exp": unix() + 60,
+            "iat": unix()
         }));
         assert!(
-            privy.verify(&other).is_ok(),
+            privy.authenticate(&other, &grants).await.is_ok(),
             "other sessions are unaffected"
         );
+    }
+
+    /// Sign-outs made before the store became durable were held in process
+    /// memory and are lost: a token issued before then is refused rather
+    /// than trusted.
+    #[tokio::test]
+    async fn tokens_from_before_the_store_was_durable_are_refused() {
+        let app = FakeApp::new("http://unused");
+        let privy = Privy::new(app.cfg.clone()).unwrap();
+        let grants = grants();
+        grants.mark_durable_since(unix()).await.unwrap();
+        let token = |iat: u64| {
+            app.token(json!({
+                "sub": USER, "aud": "app_test", "iss": ISSUER, "sid": "sess_1",
+                "exp": unix() + 600, "iat": iat
+            }))
+        };
+        assert!(privy.authenticate(&token(unix()), &grants).await.is_ok());
+        assert!(
+            privy
+                .authenticate(&token(unix() - 120), &grants)
+                .await
+                .is_err()
+        );
+        let undated = app.token(json!({
+            "sub": USER, "aud": "app_test", "iss": ISSUER, "sid": "sess_1", "exp": unix() + 600
+        }));
+        assert!(
+            privy.authenticate(&undated, &grants).await.is_err(),
+            "no iat, no placement"
+        );
+        let cookie_session = |issued_at| LoginSession {
+            id: "sess_1".to_string(),
+            issued_at,
+        };
+        let subject = subject_for_user(USER);
+        assert!(
+            grants
+                .session_is_live(&subject, &cookie_session(unix()))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !grants
+                .session_is_live(&subject, &cookie_session(unix() - 120))
+                .await
+                .unwrap()
+        );
+    }
+
+    /// Every sign-out is its own durable tombstone: many sign-outs never
+    /// push an earlier one out, and never sign anyone else out.
+    #[tokio::test]
+    async fn sign_outs_are_never_forgotten_and_never_spread() {
+        // Far past the old in-process list's per-user share.
+        const SIGN_OUTS: usize = 512;
+        const OTHER: &str = "did:privy:someone-else";
+        let app = FakeApp::new("http://unused");
+        let privy = Privy::new(app.cfg.clone()).unwrap();
+        let grants = grants();
+        let token = |sub: &str, sid: &str| {
+            app.token(json!({
+                "sub": sub, "aud": "app_test", "iss": ISSUER, "sid": sid,
+                "exp": unix() + 600, "iat": unix()
+            }))
+        };
+        let first = token(USER, "sess_0");
+        let untouched = token(USER, "sess_kept");
+        let bystander = token(OTHER, "sess_bystander");
+        for i in 0..SIGN_OUTS {
+            grants.revoke_session(&format!("sess_{i}")).await.unwrap();
+        }
+        assert!(
+            privy.authenticate(&first, &grants).await.is_err(),
+            "the first holds"
+        );
+        assert!(privy.authenticate(&untouched, &grants).await.is_ok());
+        assert!(privy.authenticate(&bystander, &grants).await.is_ok());
+    }
+
+    /// A sign-out proven by an expired token still ends its own session,
+    /// and only that one.
+    #[tokio::test]
+    async fn an_expired_sign_out_bearer_ends_only_its_own_session() {
+        let app = FakeApp::new("http://unused");
+        let privy = Privy::new(app.cfg.clone()).unwrap();
+        let grants = grants();
+        let token = |sid: &str, iat: u64, exp: u64| {
+            app.token(json!({
+                "sub": USER, "aud": "app_test", "iss": ISSUER, "sid": sid,
+                "exp": exp, "iat": iat
+            }))
+        };
+        let live = token("sess_live", unix(), unix() + 600);
+        let leaked = token("sess_old", unix() - 7_200, unix() - 3_600);
+        let bearer = privy.identify_for_sign_out(&leaked).await.unwrap();
+        assert!(bearer.expired);
+        grants
+            .revoke_session(&bearer.identity.session.id)
+            .await
+            .unwrap();
+        assert!(
+            privy
+                .authenticate(&token("sess_old", unix(), unix() + 600), &grants)
+                .await
+                .is_err(),
+            "an expired bearer still ends its own session"
+        );
+        assert!(privy.authenticate(&live, &grants).await.is_ok());
     }
 
     #[test]
@@ -1074,7 +1426,7 @@ pub(crate) mod tests {
         cfg.verification_key = None;
         let privy = Privy::with_jwks(cfg.clone(), &app.jwks()).unwrap();
         assert_eq!(privy.key_count(), 2, "the RSA entry is skipped");
-        assert_eq!(privy.verify(&app.token_for(USER)).unwrap().user_id, USER);
+        assert_eq!(verify(&privy, &app.token_for(USER)).unwrap().user_id, USER);
         // A token with an unknown kid is tried against every key.
         let unlabeled = {
             let pem = app
@@ -1084,17 +1436,14 @@ pub(crate) mod tests {
             let key = jsonwebtoken::EncodingKey::from_ec_pem(pem.as_bytes()).unwrap();
             jsonwebtoken::encode(
                 &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256),
-                &json!({ "sub": USER, "aud": "app_test", "iss": ISSUER, "sid": "sess_1", "exp": unix() + 60 }),
+                &json!({ "sub": USER, "aud": "app_test", "iss": ISSUER, "sid": "sess_1",
+                         "exp": unix() + 60, "iat": unix() }),
                 &key,
             )
             .unwrap()
         };
-        assert!(privy.verify(&unlabeled).is_ok());
-        assert!(
-            privy
-                .verify(&FakeApp::new("http://x").token_for(USER))
-                .is_err()
-        );
+        assert!(verify(&privy, &unlabeled).is_ok());
+        assert!(verify(&privy, &FakeApp::new("http://x").token_for(USER)).is_err());
         assert!(matches!(
             Privy::with_jwks(cfg.clone(), r#"{"keys":[]}"#),
             Err(ConfigError::Jwks { .. })
@@ -1107,7 +1456,7 @@ pub(crate) mod tests {
     }
 
     /// A JWKS endpoint whose document the test can replace or break.
-    async fn mock_jwks(doc: Arc<Mutex<Option<String>>>) -> String {
+    pub(crate) async fn mock_jwks(doc: Arc<Mutex<Option<String>>>) -> String {
         async fn serve(
             State(doc): State<Arc<Mutex<Option<String>>>>,
         ) -> Result<String, axum::http::StatusCode> {
@@ -1127,7 +1476,7 @@ pub(crate) mod tests {
         format!("http://{addr}/jwks.json")
     }
 
-    fn jwk(kid: &str, key: &SigningKey) -> serde_json::Value {
+    pub(crate) fn jwk(kid: &str, key: &SigningKey) -> serde_json::Value {
         use base64::Engine;
         let b64 = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
         let point = key.verifying_key().to_encoded_point(false);
@@ -1135,12 +1484,13 @@ pub(crate) mod tests {
                 "x": b64(point.x().unwrap()), "y": b64(point.y().unwrap()) })
     }
 
-    fn signed_by(key: &SigningKey, kid: &str, user: &str) -> String {
+    pub(crate) fn signed_by(key: &SigningKey, kid: &str, user: &str) -> String {
         let pem = key.to_pkcs8_pem(p256::pkcs8::LineEnding::LF).unwrap();
         let encoding = jsonwebtoken::EncodingKey::from_ec_pem(pem.as_bytes()).unwrap();
         let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
         header.kid = Some(kid.to_string());
-        let claims = json!({ "sub": user, "aud": "app_test", "iss": ISSUER, "sid": "sess_1", "exp": unix() + 600 });
+        let claims = json!({ "sub": user, "aud": "app_test", "iss": ISSUER, "sid": "sess_1",
+                             "exp": unix() + 600, "iat": unix() });
         jsonwebtoken::encode(&header, &claims, &encoding).unwrap()
     }
 
@@ -1159,7 +1509,7 @@ pub(crate) mod tests {
         let victim = "did:privy:victim";
         assert!(
             privy
-                .authenticate(&signed_by(&retired, "kid_retired", victim))
+                .authenticate(&signed_by(&retired, "kid_retired", victim), &grants())
                 .await
                 .is_ok()
         );
@@ -1170,11 +1520,11 @@ pub(crate) mod tests {
         privy.refresh_after = Duration::ZERO;
         privy.retry_after = Duration::ZERO;
         let forged = signed_by(&retired, "kid_retired", victim);
-        assert!(privy.authenticate(&forged).await.is_err());
+        assert!(privy.authenticate(&forged, &grants()).await.is_err());
         assert_eq!(privy.key_count(), 1);
         assert_eq!(
             privy
-                .authenticate(&signed_by(&current, "kid_current", victim))
+                .authenticate(&signed_by(&current, "kid_current", victim), &grants())
                 .await
                 .unwrap()
                 .user_id,
@@ -1196,13 +1546,13 @@ pub(crate) mod tests {
         *doc.lock().unwrap() = Some(json!({ "keys": [jwk("kid_2", &rotated)] }).to_string());
         assert!(
             privy
-                .authenticate(&signed_by(&rotated, "kid_2", USER))
+                .authenticate(&signed_by(&rotated, "kid_2", USER), &grants())
                 .await
                 .is_ok()
         );
         assert!(
             privy
-                .authenticate(&signed_by(&first, "kid_1", USER))
+                .authenticate(&signed_by(&first, "kid_1", USER), &grants())
                 .await
                 .is_err()
         );
@@ -1220,17 +1570,34 @@ pub(crate) mod tests {
         let mut privy = Privy::connect(cfg).await.unwrap();
         let token = signed_by(&key, "kid_1", USER);
         *doc.lock().unwrap() = None;
+        // Keys not yet due for a refetch need no JWKS.
+        assert!(privy.authenticate(&token, &grants()).await.is_ok());
+        // Once due, a failed refetch fails closed: the key may be retired.
         privy.refresh_after = Duration::ZERO;
         privy.retry_after = Duration::ZERO;
-        // A failed refresh keeps the last set while it is young enough.
-        assert!(privy.authenticate(&token).await.is_ok());
-        privy.max_age = Duration::ZERO;
-        assert!(privy.authenticate(&token).await.is_err(), "fails closed");
+        assert!(
+            privy.authenticate(&token, &grants()).await.is_err(),
+            "fails closed"
+        );
+        // Also while refetches are throttled after the failure.
+        privy.retry_after = Duration::from_secs(60);
+        assert!(
+            privy.authenticate(&token, &grants()).await.is_err(),
+            "still closed"
+        );
+        // A working refetch restores sign-ins.
+        privy.retry_after = Duration::ZERO;
+        *doc.lock().unwrap() = Some(json!({ "keys": [jwk("kid_1", &key)] }).to_string());
+        assert!(privy.authenticate(&token, &grants()).await.is_ok());
         // A configured PEM never ages.
         let app = FakeApp::new("http://unused");
         let mut pem = Privy::new(app.cfg.clone()).unwrap();
-        pem.max_age = Duration::ZERO;
-        assert!(pem.authenticate(&app.token_for(USER)).await.is_ok());
+        pem.refresh_after = Duration::ZERO;
+        assert!(
+            pem.authenticate(&app.token_for(USER), &grants())
+                .await
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1244,6 +1611,31 @@ pub(crate) mod tests {
             Privy::new(bad),
             Err(ConfigError::BadVerificationKey(_))
         ));
+    }
+
+    #[test]
+    fn only_an_email_or_a_phone_reaches_a_person() {
+        let accounts = |value: serde_json::Value| -> Vec<LinkedAccount> {
+            serde_json::from_value(value).unwrap()
+        };
+        assert!(has_contact(&accounts(
+            json!([{ "type": "email", "address": "a@b.c" }])
+        )));
+        assert!(has_contact(&accounts(
+            json!([{ "type": "phone", "number": "+15555550100" }])
+        )));
+        assert!(has_contact(&accounts(
+            json!([{ "type": "phone", "phoneNumber": "+15555550100" }])
+        )));
+        // A passkey, a wallet, or an empty identifier is not a contact.
+        assert!(!has_contact(&accounts(json!([
+            { "type": "passkey", "credential_id": "cred_1" },
+            { "type": "wallet", "address": "abc", "chain_type": "solana" }
+        ]))));
+        assert!(!has_contact(&accounts(
+            json!([{ "type": "email", "address": " " }])
+        )));
+        assert!(!has_contact(&accounts(json!([]))));
     }
 
     #[test]
@@ -1288,7 +1680,7 @@ pub(crate) mod tests {
         };
         let ok = serve_json(linked(ADDRESS), wallet("w_1", "solana")).await;
         let privy = Privy::new(FakeApp::new(&ok).cfg).unwrap();
-        assert_eq!(privy.solana_wallet(USER).await.unwrap().unwrap().id, "w_1");
+        assert_eq!(privy.account(USER).await.unwrap().wallet.unwrap().id, "w_1");
 
         for (user, wallet) in [
             (linked(ADDRESS), wallet("w_other", "solana")),
@@ -1305,10 +1697,94 @@ pub(crate) mod tests {
             let base = serve_json(user, wallet).await;
             let privy = Privy::new(FakeApp::new(&base).cfg).unwrap();
             assert!(matches!(
-                privy.solana_wallet(USER).await,
+                privy.account(USER).await,
                 Err(PrivyError::Protocol(_))
             ));
         }
+    }
+
+    /// A transaction body with nothing in it but balances.
+    static NO_INSTRUCTIONS: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(
+        || json!({ "message": { "header": { "numRequiredSignatures": 0 }, "accountKeys": [], "instructions": [] } }),
+    );
+
+    /// A confidential debit changes no public balance, so a transaction
+    /// carrying one is unknown spend, never zero; other Token-2022
+    /// instructions are read as usual.
+    #[test]
+    fn confidential_token_instructions_make_history_unauditable() {
+        use pay_kit::mpp::protocol::solana::programs;
+        let tx = |instructions: serde_json::Value, inner: serde_json::Value| {
+            serde_json::from_value::<ConfirmedTransaction>(json!({
+                "transaction": { "message": {
+                    "header": { "numRequiredSignatures": 1 },
+                    "accountKeys": [ADDRESS, programs::TOKEN_2022_PROGRAM],
+                    "instructions": instructions } },
+                "meta": { "err": null, "preTokenBalances": [], "postTokenBalances": [],
+                          "innerInstructions": inner,
+                          "loadedAddresses": { "writable": [], "readonly": [programs::TOKEN_PROGRAM] } }
+            }))
+            .unwrap()
+        };
+        let ix = |program: usize, data: &[u8]| json!({ "programIdIndex": program, "accounts": [], "data": bs58::encode(data).into_string() });
+        // TransferChecked under Token-2022, Transfer under the token program
+        // (tag 27 is not confidential there).
+        let public = tx(json!([ix(1, &[12, 0]), ix(2, &[27])]), json!([]));
+        assert_eq!(public.stablecoin_outflow(ADDRESS), Ok(0));
+        for tag in CONFIDENTIAL_TOKEN_INSTRUCTIONS {
+            let top = tx(json!([ix(1, &[tag, 7])]), json!([]));
+            assert!(top.stablecoin_outflow(ADDRESS).is_err(), "tag {tag}");
+            let inner = tx(
+                json!([]),
+                json!([{ "index": 0, "instructions": [ix(1, &[tag, 7])] }]),
+            );
+            assert!(
+                inner.stablecoin_outflow(ADDRESS).is_err(),
+                "inner tag {tag}"
+            );
+        }
+        let unreadable = tx(
+            json!([{ "programIdIndex": 1, "accounts": [], "data": "0OIl" }]),
+            json!([]),
+        );
+        assert!(unreadable.stablecoin_outflow(ADDRESS).is_err());
+    }
+
+    /// Only the owner can debit a confidential balance, so a confidential
+    /// instruction in a transaction the wallet did not sign (anyone can send
+    /// one naming the wallet) leaves its history countable.
+    #[test]
+    fn confidential_instructions_the_wallet_did_not_sign_spend_nothing() {
+        use pay_kit::mpp::protocol::solana::{mints, programs};
+        let balance = |amount: u64| {
+            json!([{ "accountIndex": 2, "owner": ADDRESS, "mint": mints::USDC_MAINNET,
+                     "uiTokenAmount": { "amount": amount.to_string() } }])
+        };
+        // The confidential instruction is always Token-2022, the last key.
+        let tx = |signers: usize, keys: &[&str]| {
+            serde_json::from_value::<ConfirmedTransaction>(json!({
+                "transaction": { "message": {
+                    "header": { "numRequiredSignatures": signers },
+                    "accountKeys": keys,
+                    "instructions": [{ "programIdIndex": keys.len() - 1, "accounts": [],
+                                       "data": bs58::encode([27, 7]).into_string() }] } },
+                "meta": { "err": null, "preTokenBalances": balance(5_000_000),
+                          "postTokenBalances": balance(4_000_000) }
+            }))
+            .unwrap()
+        };
+        let attacker = "Attacker11111111111111111111111111111111111";
+        let token_2022 = programs::TOKEN_2022_PROGRAM;
+        // The attacker signs; the wallet is only named.
+        let theirs = tx(1, &[attacker, ADDRESS, token_2022]);
+        assert_eq!(theirs.stablecoin_outflow(ADDRESS), Ok(1_000_000));
+        let unsigned = tx(0, &[ADDRESS, token_2022]);
+        assert_eq!(unsigned.stablecoin_outflow(ADDRESS), Ok(1_000_000));
+        // The wallet among the signers: unauditable, as before.
+        let cosigned = tx(2, &[attacker, ADDRESS, token_2022]);
+        assert!(cosigned.stablecoin_outflow(ADDRESS).is_err());
+        let signed = tx(1, &[ADDRESS, token_2022]);
+        assert!(signed.stablecoin_outflow(ADDRESS).is_err());
     }
 
     #[test]
@@ -1319,7 +1795,7 @@ pub(crate) mod tests {
             json!({ "accountIndex": index, "owner": owner, "mint": mint,
                     "uiTokenAmount": { "amount": amount.to_string(), "decimals": 6 } })
         };
-        let tx = json!({ "meta": { "err": null,
+        let tx = json!({ "transaction": NO_INSTRUCTIONS.clone(), "meta": { "err": null,
             "preTokenBalances": [
                 balance(1, ADDRESS, usdc, 5_000_000),
                 balance(2, "someone", usdc, 0),
@@ -1335,6 +1811,7 @@ pub(crate) mod tests {
             serde_json::from_value::<ConfirmedTransaction>(tx.clone())
                 .unwrap()
                 .stablecoin_outflow(owner)
+                .unwrap()
         };
         assert_eq!(outflow(&tx, ADDRESS), 1_250_000);
         assert_eq!(outflow(&tx, "someone"), 0, "an inflow is not spend");
@@ -1361,23 +1838,47 @@ pub(crate) mod tests {
             .as_secs() as i64;
         let day_start = now / 86_400 * 86_400;
         let debit = |amount: u64| {
-            json!({ "meta": { "err": null,
+            json!({ "transaction": NO_INSTRUCTIONS.clone(), "meta": { "err": null,
                 "preTokenBalances": [{ "accountIndex": 1, "owner": ADDRESS, "mint": mints::USDC_MAINNET,
                                        "uiTokenAmount": { "amount": "10000000" } }],
                 "postTokenBalances": [{ "accountIndex": 1, "owner": ADDRESS, "mint": mints::USDC_MAINNET,
                                         "uiTokenAmount": { "amount": (10_000_000 - amount).to_string() } }] } })
         };
         let rpc = move |Json(request): Json<serde_json::Value>| async move {
+            use pay_kit::mpp::protocol::solana::programs;
+            let account = |pubkey: &str, mint: &str| json!({ "pubkey": pubkey, "account": { "data": { "parsed": { "info": { "mint": mint } } } } });
             let result = match request["method"].as_str().unwrap() {
-                "getSignaturesForAddress" => json!([
-                    { "signature": "today_1", "blockTime": now, "err": null },
-                    { "signature": "today_failed", "blockTime": now, "err": { "x": 1 } },
-                    { "signature": "today_2", "blockTime": day_start, "err": null },
-                    { "signature": "yesterday", "blockTime": day_start - 1, "err": null },
-                ]),
+                "getTokenAccountsByOwner" => {
+                    assert_eq!(request["params"][0], ADDRESS);
+                    match request["params"][1]["programId"].as_str().unwrap() {
+                        programs::TOKEN_PROGRAM => json!({ "value": [
+                            account("usdc_account", mints::USDC_MAINNET),
+                            account("meme_account", "MemeMint1111111111111111111111111111111111"),
+                        ] }),
+                        programs::TOKEN_2022_PROGRAM => json!({ "value": [] }),
+                        other => panic!("{other}"),
+                    }
+                }
+                "getSignaturesForAddress" => match request["params"][0].as_str().unwrap() {
+                    ADDRESS => json!([
+                        { "signature": "today_1", "blockTime": now, "err": null },
+                        { "signature": "today_failed", "blockTime": now, "err": { "x": 1 } },
+                        { "signature": "today_2", "blockTime": day_start, "err": null },
+                        { "signature": "yesterday", "blockTime": day_start - 1, "err": null },
+                    ]),
+                    // A delegate's transfer names the token account, not the
+                    // owner; the owner's own transfers name both.
+                    "usdc_account" => json!([
+                        { "signature": "delegated", "blockTime": now, "err": null },
+                        { "signature": "today_1", "blockTime": now, "err": null },
+                        { "signature": "yesterday", "blockTime": day_start - 1, "err": null },
+                    ]),
+                    other => panic!("{other} must not be read"),
+                },
                 "getTransaction" => match request["params"][0].as_str().unwrap() {
                     "today_1" => debit(1_000_001),
                     "today_2" => debit(500_000),
+                    "delegated" => debit(2_000_000),
                     other => panic!("{other} must not be read"),
                 },
                 other => panic!("{other}"),
@@ -1391,8 +1892,9 @@ pub(crate) mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         let history = OnChainSpendHistory::new(format!("http://{addr}/"));
-        // 1.500001 USDC rounds up to 15,001 minor units.
-        assert_eq!(history.spent_today(ADDRESS).await.unwrap(), 15_001);
+        // 3.500001 USDC, the delegated transfer and each transaction counted
+        // once, rounds up to 35,001 minor units.
+        assert_eq!(history.spent_today(ADDRESS).await.unwrap(), 35_001);
         assert!(
             OnChainSpendHistory::new("http://127.0.0.1:1/")
                 .spent_today(ADDRESS)
@@ -1401,9 +1903,80 @@ pub(crate) mod tests {
         );
     }
 
+    /// Anyone can flood a wallet's token account with dust transfers. History
+    /// too long to read leaves no allowance today, but the wallet still binds.
     #[tokio::test]
-    async fn unavailable_transaction_history_leaves_the_wallet_unseeded() {
-        use crate::tenants::{SpendHistory, TenantRegistry};
+    async fn uncountable_history_spends_the_day_without_blocking_sign_in() {
+        use crate::tenants::{SpendHistory, TenantRegistry, UNCOUNTABLE_SPEND};
+        use pay_kit::mpp::protocol::solana::{mints, programs};
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let rpc = move |Json(request): Json<serde_json::Value>| async move {
+            let result = match request["method"].as_str().unwrap() {
+                "getTokenAccountsByOwner" => {
+                    match request["params"][1]["programId"].as_str().unwrap() {
+                        programs::TOKEN_PROGRAM => json!({ "value": [{ "pubkey": "usdc_account",
+                            "account": { "data": { "parsed": { "info": { "mint": mints::USDC_MAINNET } } } } }] }),
+                        _ => json!({ "value": [] }),
+                    }
+                }
+                "getSignaturesForAddress" => match request["params"][0].as_str().unwrap() {
+                    ADDRESS => json!([]),
+                    // Every page full of today's dust.
+                    _ => {
+                        let page = request["params"][1]["before"].as_str().unwrap_or("").len();
+                        json!(
+                            (0..HISTORY_PAGE)
+                                .map(|i| json!({ "signature": format!("dust_{page}_{i}"),
+                                             "blockTime": now, "err": null }))
+                                .collect::<Vec<_>>()
+                        )
+                    }
+                },
+                other => panic!("{other} must not be called"),
+            };
+            Json(json!({ "jsonrpc": "2.0", "id": 1, "result": result }))
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/", post(rpc)))
+                .await
+                .unwrap();
+        });
+        let history = OnChainSpendHistory::new(format!("http://{addr}/"));
+        assert_eq!(history.spent_today(ADDRESS).await, Ok(UNCOUNTABLE_SPEND));
+
+        let tenant = TenantRecord {
+            subject: "sub_1".to_string(),
+            account_name: "grok".to_string(),
+            provider: PROVIDER_ID.to_string(),
+            wallet_id: "w_1".to_string(),
+            pubkey: ADDRESS.to_string(),
+            policy: pay_mcp::policy::SpendPolicy::dollars(1.0, 5.0),
+            recipients: crate::tenants::DEFAULT_RECIPIENTS,
+        };
+        let registry = TenantRegistry::new();
+        assert_eq!(
+            registry.seed_spend(&tenant, &history).await,
+            crate::tenants::Seeded::Counted
+        );
+        assert!(registry.reserve_cli_transaction(&tenant, 1).is_err());
+        let fresh = TenantRegistry::new();
+        assert_eq!(
+            fresh
+                .seed_spend(&tenant, &crate::tenants::FixedHistory(0))
+                .await,
+            crate::tenants::Seeded::Counted
+        );
+        assert!(fresh.reserve_cli_transaction(&tenant, 1).is_ok());
+    }
+
+    #[tokio::test]
+    async fn unavailable_transaction_history_holds_the_day_until_read() {
+        use crate::tenants::{Seeded, SpendHistory, TenantRegistry};
         use pay_kit::mpp::protocol::solana::mints;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1414,6 +1987,7 @@ pub(crate) mod tests {
                 let transaction = transaction.clone();
                 async move {
                     let result = match request["method"].as_str().unwrap() {
+                        "getTokenAccountsByOwner" => json!({ "value": [] }),
                         "getSignaturesForAddress" => {
                             json!([{ "signature": "today", "blockTime": now, "err": null }])
                         }
@@ -1432,133 +2006,195 @@ pub(crate) mod tests {
             });
             OnChainSpendHistory::new(format!("http://{addr}/"))
         };
-        let mut credentials = pay_core::remote::Credentials::new();
-        credentials.insert("secret_key".to_string(), "sk_test_1".to_string());
         let tenant = TenantRecord {
             subject: "sub_1".to_string(),
             account_name: "grok".to_string(),
             provider: PROVIDER_ID.to_string(),
             wallet_id: "w_1".to_string(),
             pubkey: ADDRESS.to_string(),
-            credentials,
             policy: pay_mcp::policy::SpendPolicy::dollars(1.0, 5.0),
+            recipients: crate::tenants::DEFAULT_RECIPIENTS,
         };
         let registry = TenantRegistry::new();
         for missing in [json!(null), json!({ "meta": null })] {
             let history = spend_rpc(missing.clone()).await;
             let error = history.spent_today(ADDRESS).await.unwrap_err();
             assert!(error.contains("history unavailable"), "{missing}: {error}");
-            assert!(registry.seed_spend(&tenant, &history).await.is_err());
+            assert!(matches!(
+                registry.seed_spend(&tenant, &history).await,
+                Seeded::Held { .. }
+            ));
+            assert!(registry.reserve_cli_transaction(&tenant, 1).is_err());
         }
-        // A failed seed left the wallet unseeded: complete history still lands.
-        let full = spend_rpc(json!({ "meta": { "err": null,
+        // The hold gives way to complete history once it reads.
+        let full = spend_rpc(
+            json!({ "transaction": NO_INSTRUCTIONS.clone(), "meta": { "err": null,
             "preTokenBalances": [{ "accountIndex": 1, "owner": ADDRESS, "mint": mints::USDC_MAINNET,
-                                   "uiTokenAmount": { "amount": "5000000" } }],
-            "postTokenBalances": [] } }))
+                                   "uiTokenAmount": { "amount": "3000000" } }],
+            "postTokenBalances": [] } }),
+        )
         .await;
-        assert_eq!(full.spent_today(ADDRESS).await.unwrap(), 50_000);
-        registry.seed_spend(&tenant, &full).await.unwrap();
+        assert_eq!(full.spent_today(ADDRESS).await.unwrap(), 30_000);
+        assert_eq!(registry.seed_spend(&tenant, &full).await, Seeded::Counted);
+        for _ in 0..2 {
+            registry
+                .reserve_cli_transaction(&tenant, 10_000)
+                .unwrap()
+                .commit();
+        }
         assert!(registry.reserve_cli_transaction(&tenant, 1).is_err());
     }
 
+    /// Anyone can name a wallet in a v1 transaction; the node refuses it to
+    /// a reader that asks for at most v0, as mainnet does.
     #[tokio::test]
-    async fn pay_signs_only_under_the_configured_policy() {
+    async fn on_chain_history_reads_v1_transactions() {
+        use crate::tenants::SpendHistory;
+        use pay_kit::mpp::protocol::solana::mints;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let v1_debit = json!({ "version": 1,
+            "transaction": { "signatures": ["v1"], "message": {
+                "header": { "numRequiredSignatures": 1, "numReadonlySignedAccounts": 0,
+                            "numReadonlyUnsignedAccounts": 0 },
+                "accountKeys": [ADDRESS], "recentBlockhash": "11111111111111111111111111111111",
+                "instructions": [], "transactionConfig": {} } },
+            "meta": { "err": null,
+                "preTokenBalances": [{ "accountIndex": 1, "owner": ADDRESS, "mint": mints::USDC_MAINNET,
+                                       "uiTokenAmount": { "amount": "2000000" } }],
+                "postTokenBalances": [{ "accountIndex": 1, "owner": ADDRESS, "mint": mints::USDC_MAINNET,
+                                        "uiTokenAmount": { "amount": "500000" } }] } });
+        let rpc = move |Json(request): Json<serde_json::Value>| {
+            let v1_debit = v1_debit.clone();
+            async move {
+                let reply = match request["method"].as_str().unwrap() {
+                    "getTokenAccountsByOwner" => json!({ "result": { "value": [] } }),
+                    "getSignaturesForAddress" => {
+                        json!({ "result": [{ "signature": "v1", "blockTime": now, "err": null }] })
+                    }
+                    "getTransaction" => {
+                        match request["params"][1]["maxSupportedTransactionVersion"].as_u64() {
+                            Some(max) if max >= 1 => json!({ "result": v1_debit }),
+                            _ => json!({ "error": { "code": -32015,
+                                "message": "Transaction version (1) is not supported by the requesting client." } }),
+                        }
+                    }
+                    other => panic!("{other}"),
+                };
+                let mut reply = reply;
+                reply["jsonrpc"] = json!("2.0");
+                reply["id"] = json!(1);
+                Json(reply)
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/", post(rpc)))
+                .await
+                .unwrap();
+        });
+        let history = OnChainSpendHistory::new(format!("http://{addr}/"));
+        assert_eq!(history.spent_today(ADDRESS).await, Ok(15_000));
+    }
+
+    /// A wallet is hosted only when its owner is the one signer on it.
+    /// Whatever else Privy lists (a key quorum, with or without a policy)
+    /// could sign without the owner's approval.
+    #[tokio::test]
+    async fn only_a_wallet_with_no_other_signer_is_hostable() {
         let user = json!({ "id": USER, "linked_accounts": [
             { "type": "wallet", "id": "w_1", "address": ADDRESS, "chain_type": "solana",
               "connector_type": "embedded", "wallet_index": 0 }
         ]});
-        let wallet = |policies: serde_json::Value, signer: serde_json::Value| {
+        let wallet = |signers: serde_json::Value| {
             json!({ "id": "w_1", "address": ADDRESS, "chain_type": "solana",
-                    "additional_signers": [signer], "policy_ids": policies })
+                    "additional_signers": signers, "policy_ids": ["pol_1"] })
         };
-        let plain = json!({ "signer_id": SIGNER });
-        for (policies, signer, can_sign) in [
-            (json!(["pol_1"]), plain.clone(), true),
-            (json!(["pol_other", "pol_1"]), plain.clone(), true),
+        for (signers, sole) in [
+            (json!([]), true),
+            (json!([{ "signer_id": SIGNER }]), false),
+            (json!([SIGNER]), false),
             (
-                json!(["pol_1"]),
-                json!({ "signer_id": SIGNER, "override_policy_ids": ["pol_1"] }),
-                true,
-            ),
-            (json!(["pol_1"]), json!(SIGNER), true),
-            (json!([]), plain.clone(), false),
-            (json!(["pol_other"]), plain.clone(), false),
-            (
-                json!(["pol_1"]),
-                json!({ "signer_id": SIGNER, "override_policy_ids": ["pol_broad"] }),
+                json!([{ "signer_id": SIGNER, "override_policy_ids": ["pol_1"] }]),
                 false,
             ),
-            (
-                json!(["pol_1"]),
-                json!({ "signer_id": SIGNER, "override_policy_ids": ["pol_1", "pol_broad"] }),
-                false,
-            ),
+            (json!([{ "signer_id": "kq_someone_else" }]), false),
         ] {
-            let base = serve_json(user.clone(), wallet(policies.clone(), signer.clone())).await;
+            let base = serve_json(user.clone(), wallet(signers.clone())).await;
             let privy = Privy::new(FakeApp::new(&base).cfg).unwrap();
             assert_eq!(
                 privy
-                    .solana_wallet(USER)
+                    .account(USER)
                     .await
                     .unwrap()
+                    .wallet
                     .unwrap()
-                    .pay_can_sign,
-                can_sign,
-                "{policies} {signer}"
+                    .owner_is_sole_signer,
+                sole,
+                "{signers}"
             );
         }
-        // Without a configured policy only signer membership matters.
-        let base = serve_json(user, wallet(json!([]), plain)).await;
-        let mut cfg = FakeApp::new(&base).cfg;
-        cfg.policy_id = None;
+        // A wallet response with no signer list at all has none.
+        let base = serve_json(
+            user,
+            json!({ "id": "w_1", "address": ADDRESS, "chain_type": "solana" }),
+        )
+        .await;
+        let privy = Privy::new(FakeApp::new(&base).cfg).unwrap();
         assert!(
-            Privy::new(cfg)
-                .unwrap()
-                .solana_wallet(USER)
+            privy
+                .account(USER)
                 .await
                 .unwrap()
+                .wallet
                 .unwrap()
-                .pay_can_sign
+                .owner_is_sole_signer
         );
     }
 
+    /// pay-connect reads wallets; it never creates one, and a tenant record
+    /// is an address with nothing to sign with.
     #[tokio::test]
-    async fn finds_creates_and_flags_wallets() {
+    async fn finds_wallets_and_never_creates_one() {
         let mock = Arc::new(MockPrivy::default());
         let base = mock_privy(mock.clone()).await;
-        let app = FakeApp::new(&base);
-        let privy = Privy::new(app.cfg.clone()).unwrap();
+        let privy = Privy::new(FakeApp::new(&base).cfg).unwrap();
 
-        assert!(privy.solana_wallet(USER).await.unwrap().is_none());
-        let created = privy.wallet_for(USER).await.unwrap();
-        assert_eq!(created.address, ADDRESS);
-        assert!(created.pay_can_sign);
-        // Clone out: `&guard[0]` would keep the lock for the whole test.
-        let body = mock.created.lock().unwrap()[0].clone();
-        assert_eq!(body["chain_type"], "solana");
-        assert_eq!(body["owner"]["user_id"], USER);
-        assert_eq!(body["additional_signers"][0]["signer_id"], SIGNER);
-        assert_eq!(body["policy_ids"][0], "pol_1");
+        assert!(privy.account(USER).await.unwrap().wallet.is_none());
+        assert!(
+            mock.created.lock().unwrap().is_empty(),
+            "a user without a wallet gets none from pay-connect"
+        );
 
-        // Second time: found, not created again.
-        let found = privy.wallet_for(USER).await.unwrap();
-        assert_eq!(found.id, created.id);
-        assert_eq!(mock.created.lock().unwrap().len(), 1);
+        // The page created one in the browser, owned by the user alone.
+        mock.wallets
+            .lock()
+            .unwrap()
+            .insert(USER.to_string(), ("w_1".to_string(), vec![]));
+        let found = privy.account(USER).await.unwrap().wallet.unwrap();
+        assert_eq!(found.address, ADDRESS);
+        assert!(found.owner_is_sole_signer);
 
-        // A wallet the user made without pay as a signer is found but
-        // flagged: the page must add the signer before approving.
+        // One that still lists another signer is found, and flagged.
         mock.wallets.lock().unwrap().insert(
             "did:privy:other".to_string(),
-            ("w_theirs".to_string(), vec!["kq_someone_else".to_string()]),
+            ("w_theirs".to_string(), vec![SIGNER.to_string()]),
         );
-        let theirs = privy.wallet_for("did:privy:other").await.unwrap();
-        assert!(!theirs.pay_can_sign);
+        let theirs = privy
+            .account("did:privy:other")
+            .await
+            .unwrap()
+            .wallet
+            .unwrap();
+        assert!(!theirs.owner_is_sole_signer);
 
-        let record = privy.tenant_record("sub_1", &created);
+        let record = privy.tenant_record("sub_1", &found);
         assert_eq!(record.provider, "privy");
-        assert_eq!(record.wallet_id, created.id);
+        assert_eq!(record.wallet_id, found.id);
         assert_eq!(record.pubkey, ADDRESS);
-        assert_eq!(record.credentials["app_id"], "app_test");
-        assert_eq!(record.credentials["authorization_key"], "wallet-auth:AAAA");
+        assert!(mock.created.lock().unwrap().is_empty());
     }
 }

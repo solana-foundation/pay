@@ -6,11 +6,13 @@
 //! one-time code to the loopback listener. `POST /v1/cli/complete` consumes
 //! that code and returns only a tenant-scoped pay-connect token; Privy's app
 //! credentials never leave this service.
+//!
+//! Each CLI token is a grant ([`crate::grants`]): listed on the connections
+//! page, revocable there, and checked against its subject's epoch, its own
+//! tombstone and its login session on every use.
 
-use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::Json;
 use axum::body::Bytes;
@@ -21,28 +23,43 @@ use serde::{Deserialize, Serialize};
 use solana_pubkey::Pubkey;
 
 use crate::AppState;
-use crate::oauth::{FundNext, PrivyLogin, approve_with_privy, privy_login};
-use crate::protocol::{
-    ApiError, pkce_challenge, random_token, redirect_url, sha256_hex, validate_callback,
-    validate_code_challenge, validate_state,
+#[cfg(test)]
+use crate::grants::Adoption;
+use crate::grants::{Binding, GrantKind, GrantRecord, Grants};
+use crate::oauth::{
+    FundNext, PrivyLogin, approve_with_cookie, approve_with_privy, privy_login,
+    require_continuation,
 };
+use crate::protocol::{
+    ApiError, MAX_DECISION_BODY_BYTES, json_body, pkce_challenge, random_token, redirect_url,
+    sha256_hex, validate_callback, validate_code_challenge, validate_state,
+};
+use crate::store::{Kv, StoreError, WhenFull, millis};
 
 const REQUEST_TTL: Duration = Duration::from_secs(10 * 60);
 const CODE_TTL: Duration = Duration::from_secs(5 * 60);
 const TOKEN_TTL: Duration = Duration::from_secs(90 * 24 * 60 * 60);
-const MAX_ROWS: usize = 4096;
+/// CLI tokens one subject holds; its oldest makes way for a new one.
+const TOKENS_PER_SUBJECT: usize = 8;
+/// `GET /v1/cli` and `GET /cli` are unauthenticated: this ceiling bounds
+/// what a flood can make the store hold (12 000 requests of under a
+/// kilobyte over a ten-minute lifetime), far above real use.
+const STARTS_PER_MINUTE: u64 = 1_200;
+const RATE_WINDOW: Duration = Duration::from_secs(60);
+/// Longest request id, code or token looked up; real ones are under 50.
+const MAX_ID_LEN: usize = 256;
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Pending {
     callback: String,
     state: String,
     kind: PendingKind,
     /// The Privy session an approval interrupted by funding began in.
     session: Option<String>,
-    created_at: Instant,
+    expires_at_ms: u64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 enum PendingKind {
     Link {
         code_challenge: String,
@@ -53,189 +70,341 @@ enum PendingKind {
     },
 }
 
+#[derive(Serialize, Deserialize)]
 struct Grant {
     subject: String,
     code_challenge: String,
     /// The Privy session the link was approved in, if any.
     session: Option<String>,
-    created_at: Instant,
+    epoch: String,
+    expires_at_ms: u64,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Token {
     subject: String,
     session: Option<String>,
-    created_at: Instant,
+    epoch: String,
+    /// The token's grant id, as listed and revoked on the connections page.
+    family: String,
+    expires_at_ms: u64,
 }
 
-/// In-memory v0 store. Only hashes of exchange codes and API tokens are kept.
-#[derive(Default)]
+impl Token {
+    fn binding(&self) -> Binding<'_> {
+        Binding {
+            subject: &self.subject,
+            epoch: &self.epoch,
+            family: &self.family,
+            session: self.session.as_deref(),
+        }
+    }
+}
+
+fn pending_key(id: &str) -> String {
+    format!("cli:pending:{id}")
+}
+
+fn code_key(code: &str) -> String {
+    format!("cli:code:{}", sha256_hex(code))
+}
+
+fn token_key(token: &str) -> String {
+    format!("cli:token:{}", sha256_hex(token))
+}
+
+/// Pending CLI links, link codes and CLI tokens, in the durable store.
+/// Only hashes of codes and tokens are keys.
 pub struct Store {
-    pending: Mutex<HashMap<String, Pending>>,
-    grants: Mutex<HashMap<String, Grant>>,
-    tokens: Mutex<HashMap<String, Token>>,
+    kv: Kv,
+    grants: Grants,
 }
 
 impl Store {
-    fn insert_pending(&self, id: String, pending: Pending) -> Result<(), ApiError> {
-        let now = Instant::now();
-        let mut rows = self.pending.lock().unwrap();
-        rows.retain(|_, row| now.saturating_duration_since(row.created_at) <= REQUEST_TTL);
-        if rows.len() >= MAX_ROWS {
+    pub fn new(grants: Grants) -> Self {
+        Self {
+            kv: grants.kv().clone(),
+            grants,
+        }
+    }
+
+    async fn insert_pending(
+        &self,
+        id: &str,
+        callback: String,
+        state: String,
+        kind: PendingKind,
+    ) -> Result<(), ApiError> {
+        if !self
+            .kv
+            .backend()
+            .within_rate("rate:cli:start", millis(RATE_WINDOW), STARTS_PER_MINUTE)
+            .await?
+        {
             return Err(ApiError::busy());
         }
-        rows.insert(id, pending);
+        let pending = Pending {
+            callback,
+            state,
+            kind,
+            session: None,
+            expires_at_ms: self.kv.now().saturating_add(millis(REQUEST_TTL)),
+        };
+        let written = self
+            .kv
+            .write_new(&pending_key(id), &pending, pending.expires_at_ms)
+            .await?;
+        assert!(written, "request ids are 256-bit random and never collide");
         Ok(())
     }
 
-    fn pending(&self, id: &str) -> Option<Pending> {
-        let row = self.pending.lock().unwrap().get(id).cloned()?;
-        (Instant::now().saturating_duration_since(row.created_at) <= REQUEST_TTL).then_some(row)
+    async fn pending(&self, id: &str) -> Result<Option<Pending>, StoreError> {
+        if id.len() > MAX_ID_LEN {
+            return Ok(None);
+        }
+        let row = self.kv.read::<Pending>(&pending_key(id)).await?;
+        Ok(row.filter(|row| self.kv.now() < row.expires_at_ms))
     }
 
-    fn approve(
+    /// Park a pending link for funding in `session`, which now holds it.
+    async fn attach_session(&self, id: &str, session: &str) -> Result<(), StoreError> {
+        if let Some(mut row) = self.pending(id).await? {
+            row.session = Some(session.to_string());
+            self.kv
+                .write(&pending_key(id), &row, row.expires_at_ms)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// [`Store::approve_under`] with the subject's epoch as it is now, for
+    /// tests that do not race a revocation.
+    #[cfg(test)]
+    async fn approve(
         &self,
         id: &str,
         subject: String,
         session: Option<String>,
-    ) -> Option<(Pending, String)> {
-        let mut rows = self.pending.lock().unwrap();
-        let pending = rows.get(id)?;
-        let PendingKind::Link { code_challenge } = &pending.kind else {
-            return None;
-        };
-        let code_challenge = code_challenge.clone();
-        let pending = rows.remove(id)?;
-        let session = session.or_else(|| pending.session.clone());
-        drop(rows);
-        if Instant::now().saturating_duration_since(pending.created_at) > REQUEST_TTL {
-            return None;
-        }
-        let code = random_token();
-        let mut grants = self.grants.lock().unwrap();
-        if grants.len() >= MAX_ROWS {
-            let now = Instant::now();
-            grants.retain(|_, row| now.saturating_duration_since(row.created_at) <= CODE_TTL);
-            if grants.len() >= MAX_ROWS {
-                return None;
-            }
-        }
-        grants.insert(
-            sha256_hex(&code),
-            Grant {
-                subject,
-                code_challenge,
-                session,
-                created_at: Instant::now(),
-            },
-        );
-        Some((pending, code))
+    ) -> Result<Option<(Pending, String)>, StoreError> {
+        let epoch = self.grants.epoch(&subject).await?;
+        self.approve_under(id, subject, session, epoch).await
     }
 
-    fn deny(&self, id: &str) -> Option<Pending> {
-        let mut rows = self.pending.lock().unwrap();
-        if !matches!(rows.get(id)?.kind, PendingKind::Link { .. }) {
-            return None;
-        }
-        let pending = rows.remove(id)?;
-        (Instant::now().saturating_duration_since(pending.created_at) <= REQUEST_TTL)
-            .then_some(pending)
-    }
-
-    fn complete_topup(&self, id: &str) -> Option<Pending> {
-        let mut rows = self.pending.lock().unwrap();
-        if !matches!(rows.get(id)?.kind, PendingKind::Topup { .. }) {
-            return None;
-        }
-        let pending = rows.remove(id)?;
-        (Instant::now().saturating_duration_since(pending.created_at) <= REQUEST_TTL)
-            .then_some(pending)
-    }
-
-    fn is_link_pending(&self, id: &str) -> bool {
-        self.pending(id)
-            .is_some_and(|pending| matches!(pending.kind, PendingKind::Link { .. }))
-    }
-
-    fn exchange(&self, code: &str, verifier: &str) -> Option<(String, Option<String>)> {
-        let grant = self.grants.lock().unwrap().remove(&sha256_hex(code))?;
-        if Instant::now().saturating_duration_since(grant.created_at) > CODE_TTL
-            || pkce_challenge(verifier) != grant.code_challenge
-        {
-            return None;
-        }
-        Some((grant.subject, grant.session))
-    }
-
-    /// End every link code and CLI token issued to `subject`.
-    pub fn revoke_subject(&self, subject: &str) {
-        self.grants
-            .lock()
-            .unwrap()
-            .retain(|_, grant| grant.subject != subject);
-        self.tokens
-            .lock()
-            .unwrap()
-            .retain(|_, token| token.subject != subject);
-    }
-
-    /// End every link code and CLI token approved in the Privy `session`.
-    pub fn revoke_session(&self, session: &str) {
-        let ours = |s: &Option<String>| s.as_deref() == Some(session);
-        self.grants
-            .lock()
-            .unwrap()
-            .retain(|_, grant| !ours(&grant.session));
-        self.tokens
-            .lock()
-            .unwrap()
-            .retain(|_, token| !ours(&token.session));
-    }
-
-    pub(crate) fn issue_token(
+    /// Mint a pending link's code, bound to `session`, and only then consume
+    /// the link: of two concurrent approvals, the one that loses the take
+    /// mints nothing.
+    ///
+    /// `epoch` is the subject's epoch as [`Grants::live_session`] returned
+    /// it: read before the session was found live. A sign-out after that
+    /// check is caught when the code or its token is used, and a "revoke
+    /// everything" that raced the check replaces this epoch, so the code is
+    /// minted dead.
+    async fn approve_under(
         &self,
+        id: &str,
         subject: String,
         session: Option<String>,
-    ) -> Result<String, ApiError> {
-        let token = format!("pct_{}", random_token());
-        let mut tokens = self.tokens.lock().unwrap();
-        let now = Instant::now();
-        tokens.retain(|_, row| now.saturating_duration_since(row.created_at) <= TOKEN_TTL);
-        if tokens.len() >= MAX_ROWS {
-            let oldest = tokens
-                .iter()
-                .min_by_key(|(_, row)| row.created_at)
-                .map(|(hash, _)| hash.clone())
-                .expect("a full token store has an oldest row");
-            tokens.remove(&oldest);
+        epoch: String,
+    ) -> Result<Option<(Pending, String)>, StoreError> {
+        assert!(!epoch.is_empty(), "an epoch is never empty");
+        let Some(pending) = self.pending(id).await? else {
+            return Ok(None);
+        };
+        let PendingKind::Link { code_challenge } = &pending.kind else {
+            return Ok(None);
+        };
+        let session = session.or_else(|| pending.session.clone());
+        let code = random_token();
+        let grant = Grant {
+            epoch,
+            subject,
+            code_challenge: code_challenge.clone(),
+            session,
+            expires_at_ms: self.kv.now().saturating_add(millis(CODE_TTL)),
+        };
+        self.kv
+            .write(&code_key(&code), &grant, grant.expires_at_ms)
+            .await?;
+        match self.kv.take::<Pending>(&pending_key(id)).await? {
+            Some(consumed) => Ok(Some((consumed, code))),
+            None => {
+                self.kv.backend().delete(&[code_key(&code)]).await?;
+                Ok(None)
+            }
         }
-        tokens.insert(
-            sha256_hex(&token),
-            Token {
-                subject,
-                session,
-                created_at: now,
-            },
-        );
+    }
+
+    async fn deny(&self, id: &str) -> Result<Option<Pending>, StoreError> {
+        self.take_kind(id, |kind| matches!(kind, PendingKind::Link { .. }))
+            .await
+    }
+
+    async fn complete_topup(&self, id: &str) -> Result<Option<Pending>, StoreError> {
+        self.take_kind(id, |kind| matches!(kind, PendingKind::Topup { .. }))
+            .await
+    }
+
+    /// Consume a live pending request of the kind `wanted` accepts.
+    async fn take_kind(
+        &self,
+        id: &str,
+        wanted: impl Fn(&PendingKind) -> bool,
+    ) -> Result<Option<Pending>, StoreError> {
+        let Some(row) = self.pending(id).await? else {
+            return Ok(None);
+        };
+        if !wanted(&row.kind) {
+            return Ok(None);
+        }
+        let taken = self.kv.take::<Pending>(&pending_key(id)).await?;
+        Ok(taken.filter(|row| self.kv.now() < row.expires_at_ms))
+    }
+
+    async fn is_link_pending(&self, id: &str) -> Result<bool, StoreError> {
+        Ok(self
+            .pending(id)
+            .await?
+            .is_some_and(|pending| matches!(pending.kind, PendingKind::Link { .. })))
+    }
+
+    /// Redeem a link code for a CLI token of the subject it was approved
+    /// for, while that subject still has a wallet. A code is single-use,
+    /// except that a store failure leaves it usable: every check that reads
+    /// the store runs before the code is consumed, and a failure to issue
+    /// puts it back.
+    async fn redeem(
+        &self,
+        code: &str,
+        verifier: &str,
+        tenants: &crate::tenants::TenantRegistry,
+    ) -> Result<(String, String), ApiError> {
+        if code.len() > MAX_ID_LEN {
+            return Err(ApiError::invalid_grant());
+        }
+        let key = code_key(code);
+        let grant = self
+            .kv
+            .read::<Grant>(&key)
+            .await?
+            .ok_or_else(ApiError::invalid_grant)?;
+        let family = random_token();
+        let presented_rightly =
+            self.kv.now() < grant.expires_at_ms && pkce_challenge(verifier) == grant.code_challenge;
+        let redeemable = presented_rightly
+            && self
+                .grants
+                .is_live(Binding {
+                    subject: &grant.subject,
+                    epoch: &grant.epoch,
+                    family: &family,
+                    session: grant.session.as_deref(),
+                })
+                .await?
+            && tenants.get(&grant.subject).await?.is_some();
+        if !redeemable {
+            // Refused for what it is, not for an outage: the code is spent.
+            self.kv.backend().delete(std::slice::from_ref(&key)).await?;
+            return Err(ApiError::invalid_grant());
+        }
+        // Of two concurrent redemptions, one consumes the code.
+        let grant = self
+            .kv
+            .take::<Grant>(&key)
+            .await?
+            .ok_or_else(ApiError::invalid_grant)?;
+        match self
+            .issue_token(&grant.subject, grant.session.clone(), &grant.epoch, &family)
+            .await
+        {
+            Ok(token) => Ok((grant.subject, token)),
+            Err(error) => {
+                self.put_back(&key, &grant).await;
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Store a consumed code again after issuing from it failed, so the
+    /// CLI can retry with it. The store has just failed, so this is tried
+    /// a few times; if it never lands the user runs `pay setup` again.
+    async fn put_back(&self, key: &str, grant: &Grant) {
+        for attempt in 1..=crate::oauth::PUT_BACK_ATTEMPTS {
+            match self.kv.write(key, grant, grant.expires_at_ms).await {
+                Ok(()) => return,
+                Err(error) => {
+                    tracing::warn!(%error, attempt, "could not restore a consumed link code");
+                }
+            }
+        }
+        tracing::error!("a link code was consumed and could not be restored");
+    }
+
+    /// Mint a CLI token as a new grant of `subject`.
+    pub(crate) async fn issue_token(
+        &self,
+        subject: &str,
+        session: Option<String>,
+        epoch: &str,
+        family: &str,
+    ) -> Result<String, StoreError> {
+        let token = format!("pct_{}", random_token());
+        let now = self.kv.now();
+        let expires_at_ms = now.saturating_add(millis(TOKEN_TTL));
+        let record = GrantRecord {
+            family: family.to_string(),
+            kind: GrantKind::Cli,
+            subject: subject.to_string(),
+            client_id: None,
+            client_name: Some("pay CLI".to_string()),
+            host: "cli".to_string(),
+            created_at_ms: now,
+            expires_at_ms,
+            session: session.clone(),
+            epoch: epoch.to_string(),
+            credential_keys: vec![token_key(&token)],
+        };
+        // A subject at its quota gives up its own oldest token.
+        self.grants
+            .admit(&record, TOKENS_PER_SUBJECT, WhenFull::EvictLowest)
+            .await?;
+        let row = Token {
+            subject: subject.to_string(),
+            session,
+            epoch: epoch.to_string(),
+            family: family.to_string(),
+            expires_at_ms,
+        };
+        self.kv
+            .write(&token_key(&token), &row, expires_at_ms)
+            .await?;
         Ok(token)
     }
 
-    pub fn authenticate(&self, token: &str) -> Option<String> {
-        let hash = sha256_hex(token);
-        let mut tokens = self.tokens.lock().unwrap();
-        let row = tokens.get(&hash)?;
-        if Instant::now().saturating_duration_since(row.created_at) > TOKEN_TTL {
-            tokens.remove(&hash);
-            return None;
+    /// The subject a live CLI token stands for.
+    pub async fn authenticate(&self, token: &str) -> Result<Option<String>, StoreError> {
+        if token.len() > MAX_ID_LEN {
+            return Ok(None);
         }
-        Some(row.subject.clone())
+        let Some(row) = self.kv.read::<Token>(&token_key(token)).await? else {
+            return Ok(None);
+        };
+        if self.kv.now() >= row.expires_at_ms || !self.grants.is_live(row.binding()).await? {
+            return Ok(None);
+        }
+        Ok(Some(row.subject))
     }
 
-    fn revoke(&self, token: &str) -> bool {
-        self.tokens
-            .lock()
-            .unwrap()
-            .remove(&sha256_hex(token))
-            .is_some()
+    /// End a CLI token's grant; false when the token is unknown.
+    async fn revoke(&self, token: &str) -> Result<bool, StoreError> {
+        if token.len() > MAX_ID_LEN {
+            return Ok(false);
+        }
+        let Some(row) = self.kv.read::<Token>(&token_key(token)).await? else {
+            return Ok(false);
+        };
+        self.grants.revoke_family(&row.family).await?;
+        self.kv.backend().delete(&[token_key(token)]).await?;
+        Ok(true)
     }
 }
 
@@ -261,18 +430,17 @@ pub async fn start(
     validate_state(&query.state)?;
     validate_code_challenge(&query.code_challenge)?;
     let id = random_token();
-    state.cli().insert_pending(
-        id.clone(),
-        Pending {
-            callback: query.callback,
-            state: query.state,
-            session: None,
-            kind: PendingKind::Link {
+    state
+        .cli()
+        .insert_pending(
+            &id,
+            query.callback,
+            query.state,
+            PendingKind::Link {
                 code_challenge: query.code_challenge,
             },
-            created_at: Instant::now(),
-        },
-    )?;
+        )
+        .await?;
     tracing::info!(
         account = query.account.as_deref().unwrap_or("-"),
         host = query.host.as_deref().unwrap_or("-"),
@@ -314,19 +482,18 @@ pub async fn start_topup(
         .method
         .filter(|method| matches!(method.as_str(), "card" | "apple-pay" | "google-pay"));
     let id = random_token();
-    state.cli().insert_pending(
-        id.clone(),
-        Pending {
-            callback: query.callback,
-            state: query.state,
-            session: None,
-            kind: PendingKind::Topup {
+    state
+        .cli()
+        .insert_pending(
+            &id,
+            query.callback,
+            query.state,
+            PendingKind::Topup {
                 address: address.clone(),
                 payment_method,
             },
-            created_at: Instant::now(),
-        },
-    )?;
+        )
+        .await?;
     tracing::info!(
         account = query.account.as_deref().unwrap_or("-"),
         cli = query.cli.as_deref().unwrap_or("-"),
@@ -355,7 +522,11 @@ pub async fn pending_view(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<PendingView>, ApiError> {
-    let pending = state.cli().pending(&id).ok_or_else(unknown_request)?;
+    let pending = state
+        .cli()
+        .pending(&id)
+        .await?
+        .ok_or_else(unknown_request)?;
     if let PendingKind::Topup {
         address,
         payment_method,
@@ -371,10 +542,10 @@ pub async fn pending_view(
             privy: None,
         }));
     }
-    let wallet = state
-        .tenants()
-        .subject_from_cookie(&headers)
-        .and_then(|subject| state.tenants().get(&subject));
+    let wallet = match state.tenants().subject_from_cookie(&headers) {
+        Some(subject) => state.tenants().get(&subject).await?,
+        None => None,
+    };
     Ok(Json(PendingView {
         client_name: "pay CLI",
         scope: "cli",
@@ -399,7 +570,7 @@ pub async fn approve(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    if !state.cli().is_link_pending(&id) {
+    if !state.cli().is_link_pending(&id).await? {
         return Err(unknown_request());
     }
     let bearer = headers
@@ -413,28 +584,25 @@ pub async fn approve(
             let approval = approve_with_privy(&state, token).await?;
             (approval.subject, true, approval.session)
         }
-        None => (
-            state
-                .tenants()
-                .subject_from_cookie(&headers)
-                .filter(|subject| state.tenants().get(subject).is_some())
-                .ok_or_else(|| {
-                    ApiError::new(
-                        StatusCode::CONFLICT,
-                        "no_wallet",
-                        "This browser has no pay wallet yet. Sign in first.",
-                    )
-                })?,
-            false,
-            None,
-        ),
+        None => {
+            let login = approve_with_cookie(
+                &state,
+                &headers,
+                "This browser has no pay wallet yet. Sign in first.",
+            )
+            .await?;
+            let parked = state
+                .cli()
+                .pending(&id)
+                .await?
+                .ok_or_else(unknown_request)?
+                .session;
+            require_continuation(parked.as_deref(), &login.session.id)?;
+            (login.subject, false, login.session)
+        }
     };
     if let Some(fund) = funding_next(&state, &id, &subject, fresh_login).await? {
-        if let Some(row) = state.cli().pending.lock().unwrap().get_mut(&id)
-            && session.is_some()
-        {
-            row.session = session.clone();
-        }
+        state.cli().attach_session(&id, &session.id).await?;
         tracing::info!(subject = %subject, address = %fund.address, "empty CLI wallet: funding before approval");
         let mut response = Json(Decision {
             redirect: None,
@@ -443,15 +611,17 @@ pub async fn approve(
         .into_response();
         response.headers_mut().insert(
             header::SET_COOKIE,
-            state
-                .tenants()
-                .subject_cookie(&subject, state.public_url().starts_with("https://")),
+            state.tenants().subject_cookie(&subject, &session),
         );
         return Ok(response);
     }
+    let epoch = crate::oauth::live_session(&state, &subject, &session)
+        .await?
+        .ok_or_else(unknown_request)?;
     let (pending, code) = state
         .cli()
-        .approve(&id, subject.clone(), session)
+        .approve_under(&id, subject.clone(), Some(session.id.clone()), epoch)
+        .await?
         .ok_or_else(unknown_request)?;
     let mut response = Json(Decision {
         redirect: Some(redirect_url(&pending.callback, &code, &pending.state)),
@@ -461,9 +631,7 @@ pub async fn approve(
     if fresh_login {
         response.headers_mut().insert(
             header::SET_COOKIE,
-            state
-                .tenants()
-                .subject_cookie(&subject, state.public_url().starts_with("https://")),
+            state.tenants().subject_cookie(&subject, &session),
         );
     }
     Ok(response)
@@ -482,16 +650,21 @@ pub async fn complete_topup(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Json<Decision>, ApiError> {
-    let request: TopupCompleteRequest = serde_json::from_slice(&body).map_err(|error| {
-        ApiError::bad_request("invalid_request", format!("invalid JSON body: {error}"))
-    })?;
+    let request: TopupCompleteRequest =
+        json_body(&body, MAX_DECISION_BODY_BYTES).map_err(|error| {
+            ApiError::bad_request("invalid_request", format!("invalid JSON body: {error}"))
+        })?;
     if request.payment_id.trim().is_empty() {
         return Err(ApiError::bad_request(
             "invalid_request",
             "A valid payment ID is required.",
         ));
     }
-    let pending = state.cli().pending(&id).ok_or_else(unknown_request)?;
+    let pending = state
+        .cli()
+        .pending(&id)
+        .await?
+        .ok_or_else(unknown_request)?;
     let PendingKind::Topup { address, .. } = &pending.kind else {
         return Err(unknown_request());
     };
@@ -504,6 +677,7 @@ pub async fn complete_topup(
     let pending = state
         .cli()
         .complete_topup(&id)
+        .await?
         .ok_or_else(unknown_request)?;
     let mut callback = url::Url::parse(&pending.callback).expect("validated CLI callback");
     let mut query = callback.query_pairs_mut();
@@ -533,11 +707,15 @@ async fn funding_next(
     if !fresh_login {
         return Ok(None);
     }
-    let tenant = state.tenants().get(subject).ok_or_else(unknown_request)?;
+    let tenant = state
+        .tenants()
+        .get(subject)
+        .await?
+        .ok_or_else(unknown_request)?;
     if !state.wallet_probe().holds_nothing(&tenant.pubkey).await {
         return Ok(None);
     }
-    if !state.cli().is_link_pending(id) {
+    if !state.cli().is_link_pending(id).await? {
         return Err(unknown_request());
     }
     Ok(Some(FundNext {
@@ -550,7 +728,7 @@ pub async fn deny(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Decision>, ApiError> {
-    let pending = state.cli().deny(&id).ok_or_else(unknown_request)?;
+    let pending = state.cli().deny(&id).await?.ok_or_else(unknown_request)?;
     let mut callback = url::Url::parse(&pending.callback).expect("validated CLI callback");
     callback
         .query_pairs_mut()
@@ -583,18 +761,18 @@ pub async fn complete(
     State(state): State<AppState>,
     body: Bytes,
 ) -> Result<Json<CompleteResponse>, ApiError> {
-    let request: CompleteRequest = serde_json::from_slice(&body).map_err(|error| {
+    let request: CompleteRequest = json_body(&body, MAX_DECISION_BODY_BYTES).map_err(|error| {
         ApiError::bad_request("invalid_request", format!("invalid JSON body: {error}"))
     })?;
-    let (subject, session) = state
+    let (subject, token) = state
         .cli()
-        .exchange(&request.code, &request.code_verifier)
-        .ok_or_else(ApiError::invalid_grant)?;
+        .redeem(&request.code, &request.code_verifier, state.tenants())
+        .await?;
     let tenant = state
         .tenants()
         .get(&subject)
+        .await?
         .ok_or_else(ApiError::invalid_grant)?;
-    let token = state.cli().issue_token(subject, session)?;
     Ok(Json(CompleteResponse {
         provider: "payconnect",
         status: "ready",
@@ -613,7 +791,7 @@ pub async fn revoke(
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     let token = bearer_token(&headers).ok_or_else(invalid_token)?;
-    if !state.cli().revoke(token) {
+    if !state.cli().revoke(token).await? {
         return Err(invalid_token());
     }
     Ok(StatusCode::NO_CONTENT)
@@ -646,10 +824,13 @@ fn unknown_request() -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::conformance::manual_clock;
     use axum::body::{Body, to_bytes};
     use axum::http::{Request, header};
     use pay_mcp::policy::SpendPolicy;
     use serde_json::{Value, json};
+    use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
     use tower::ServiceExt;
 
     const CALLBACK: &str = "http://127.0.0.1:53211/callback";
@@ -659,34 +840,69 @@ mod tests {
     const WALLET: &str = "wallet_cli_test";
     const ADDRESS: &str = "CcZFhGwFVkZevr555EZJpWbeq4irboT6zHfrSKWKCy3Z";
 
-    fn state() -> AppState {
-        let state = AppState::new("https://connect.test").with_pages_url("https://pages.test");
-        let credentials = [
-            (
-                "app_id".to_string(),
-                "test_app_id_not_a_real_credential".to_string(),
-            ),
-            (
-                "app_secret".to_string(),
-                "test_app_secret_not_a_real_credential".to_string(),
-            ),
-            (
-                "authorization_key".to_string(),
-                "test_authorization_key_not_a_real_credential".to_string(),
-            ),
-        ]
-        .into_iter()
-        .collect();
-        state.tenants().bind(crate::tenants::TenantRecord {
-            subject: SUBJECT.to_string(),
-            account_name: crate::tenants::CONNECTOR_ACCOUNT.to_string(),
-            provider: "privy".to_string(),
-            wallet_id: WALLET.to_string(),
-            pubkey: ADDRESS.to_string(),
-            credentials,
-            policy: SpendPolicy::dollars(1.0, 10.0),
-        });
+    /// The Privy app that signs the browser's session in; no provider API
+    /// is reached by a cookie approval.
+    fn privy() -> crate::privy::Privy {
+        crate::privy::Privy::new(crate::privy::tests::FakeApp::new("http://unused").cfg).unwrap()
+    }
+
+    fn session() -> crate::tenants::LoginSession {
+        crate::tenants::LoginSession {
+            id: "sess_cli".to_string(),
+            issued_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        }
+    }
+
+    async fn state() -> AppState {
+        state_on(Kv::memory()).await
+    }
+
+    /// The test state over a given store, so a test can inject faults.
+    async fn state_on(kv: Kv) -> AppState {
+        let state = AppState::with_store(
+            "https://connect.test",
+            kv,
+            crate::store::CookieKeys::random(),
+        )
+        .with_pages_url("https://pages.test")
+        .with_privy(privy());
         state
+            .tenants()
+            .bind(crate::tenants::TenantRecord {
+                subject: SUBJECT.to_string(),
+                account_name: crate::tenants::CONNECTOR_ACCOUNT.to_string(),
+                provider: "privy".to_string(),
+                wallet_id: WALLET.to_string(),
+                pubkey: ADDRESS.to_string(),
+                policy: SpendPolicy::dollars(1.0, 10.0),
+                recipients: crate::tenants::DEFAULT_RECIPIENTS,
+            })
+            .await
+            .unwrap();
+        state
+    }
+
+    /// A store on a clock the test moves by hand.
+    fn store_with_clock() -> (Store, std::sync::Arc<std::sync::atomic::AtomicU64>) {
+        let (clock, now) = manual_clock();
+        (Store::new(Grants::new(Kv::memory_with_clock(clock))), now)
+    }
+
+    /// A CLI token of `subject`, as `/v1/cli/complete` issues one.
+    async fn issue(store: &Store, subject: &str, session: Option<&str>) -> String {
+        let epoch = store.grants.epoch(subject).await.unwrap();
+        store
+            .issue_token(
+                subject,
+                session.map(str::to_string),
+                &epoch,
+                &random_token(),
+            )
+            .await
+            .unwrap()
     }
 
     async fn json(response: axum::response::Response) -> (StatusCode, Value) {
@@ -699,8 +915,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn browser_cookie_links_cli_and_issues_tenant_scoped_token() {
-        let state = state();
+    async fn a_parked_link_finishes_by_cookie_and_issues_a_tenant_scoped_token() {
+        let state = state().await;
         let app = crate::router(state.clone());
         let challenge = pkce_challenge(VERIFIER);
         let start_uri = format!(
@@ -726,7 +942,7 @@ mod tests {
             .map(|(_, value)| value.into_owned())
             .unwrap();
 
-        let set_cookie = state.tenants().subject_cookie(SUBJECT, true);
+        let set_cookie = state.tenants().subject_cookie(SUBJECT, &session());
         let cookie = set_cookie.to_str().unwrap().split(';').next().unwrap();
         let view = app
             .clone()
@@ -746,19 +962,17 @@ mod tests {
         assert_eq!(body["has_wallet"], true);
         assert_eq!(body["wallet_address"], ADDRESS);
 
-        let approval = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!("/api/cli/{request_id}/approve"))
-                    .header(header::COOKIE, cookie)
-                    .body(Body::from("{}"))
-                    .unwrap(),
-            )
+        // A cookie alone is not a login: it approves nothing it was not parked for.
+        let (status, body) = approve_by_cookie(&app, &request_id, cookie).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["error"], "login_required");
+        // Parked for funding in the cookie's session, as a signed-in approval does.
+        state
+            .cli()
+            .attach_session(&request_id, &session().id)
             .await
             .unwrap();
-        let (status, body) = json(approval).await;
+        let (status, body) = approve_by_cookie(&app, &request_id, cookie).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let callback = url::Url::parse(body["redirect"].as_str().unwrap()).unwrap();
         assert_eq!(callback.as_str().split('?').next(), Some(CALLBACK));
@@ -766,26 +980,8 @@ mod tests {
         assert_eq!(query["state"], STATE);
         let code = &query["code"];
 
-        // A full live store must not turn successful onboarding into a
-        // permanent 503. Completion evicts the oldest token below.
-        {
-            let now = Instant::now();
-            let mut tokens = state.cli().tokens.lock().unwrap();
-            for index in 0..MAX_ROWS {
-                tokens.insert(
-                    format!("existing-{index}"),
-                    Token {
-                        session: None,
-                        subject: format!("subject-{index}"),
-                        created_at: now,
-                    },
-                );
-            }
-        }
-
-        let complete = app
-            .clone()
-            .oneshot(
+        let complete = || {
+            app.clone().oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/v1/cli/complete")
@@ -799,8 +995,8 @@ mod tests {
                     ))
                     .unwrap(),
             )
-            .await
-            .unwrap();
+        };
+        let complete = complete().await.unwrap();
         let (status, body) = json(complete).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["provider"], "payconnect");
@@ -873,24 +1069,123 @@ mod tests {
         assert_eq!(body["error"], "invalid_grant");
     }
 
-    #[tokio::test]
-    async fn fresh_empty_wallet_keeps_cli_request_pending_for_funding() {
-        let state = state().with_wallet_probe(std::sync::Arc::new(crate::FixedProbe(true)));
+    async fn pending_link(state: &AppState, id: &str) {
         state
             .cli()
             .insert_pending(
-                "request-to-fund".to_string(),
-                Pending {
-                    callback: CALLBACK.to_string(),
-                    state: STATE.to_string(),
-                    session: None,
-                    kind: PendingKind::Link {
-                        code_challenge: pkce_challenge(VERIFIER),
-                    },
-                    created_at: Instant::now(),
+                id,
+                CALLBACK.to_string(),
+                STATE.to_string(),
+                PendingKind::Link {
+                    code_challenge: pkce_challenge(VERIFIER),
                 },
             )
+            .await
             .unwrap();
+    }
+
+    async fn approve_by_cookie(app: &axum::Router, id: &str, cookie: &str) -> (StatusCode, Value) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/cli/{id}/approve"))
+                    .header(header::COOKIE, cookie)
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        json(response).await
+    }
+
+    /// A cookie finishes only a link parked in the Privy session that set
+    /// the cookie: signing that session out ends the CLI token it produced,
+    /// and the cookie approves nothing afterwards.
+    #[tokio::test]
+    async fn cookie_links_end_with_the_privy_session_that_set_the_cookie() {
+        let state = state().await;
+        let app = crate::router(state.clone());
+        let set_cookie = state.tenants().subject_cookie(SUBJECT, &session());
+        let cookie = set_cookie.to_str().unwrap().split(';').next().unwrap();
+
+        pending_link(&state, "link-1").await;
+        let (status, _) = approve_by_cookie(&app, "link-1", cookie).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "a cookie alone approves nothing"
+        );
+        state
+            .cli()
+            .attach_session("link-1", "sess_cli")
+            .await
+            .unwrap();
+        let (status, body) = approve_by_cookie(&app, "link-1", cookie).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let callback = url::Url::parse(body["redirect"].as_str().unwrap()).unwrap();
+        let code = callback
+            .query_pairs()
+            .find(|(key, _)| key == "code")
+            .map(|(_, value)| value.into_owned())
+            .unwrap();
+        let (_, token) = state
+            .cli()
+            .redeem(&code, VERIFIER, state.tenants())
+            .await
+            .unwrap();
+        let stored = state
+            .cli()
+            .kv
+            .read::<Token>(&token_key(&token))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.session.as_deref(), Some("sess_cli"));
+        assert!(state.cli().authenticate(&token).await.unwrap().is_some());
+
+        // A link parked for funding in that session.
+        pending_link(&state, "parked").await;
+        state
+            .cli()
+            .attach_session("parked", "sess_cli")
+            .await
+            .unwrap();
+
+        state.grants().revoke_session("sess_cli").await.unwrap();
+        assert!(state.cli().authenticate(&token).await.unwrap().is_none());
+        // The parked link cannot be finished in that session: the cookie
+        // approves nothing, and a code minted in it redeems to nothing.
+        let (status, _) = approve_by_cookie(&app, "parked", cookie).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (_, late_code) = state
+            .cli()
+            .approve("parked", SUBJECT.to_string(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state
+                .cli()
+                .redeem(&late_code, VERIFIER, state.tenants())
+                .await
+                .unwrap_err()
+                .error,
+            "invalid_grant"
+        );
+        pending_link(&state, "link-2").await;
+        let (status, body) = approve_by_cookie(&app, "link-2", cookie).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "no_wallet");
+    }
+
+    #[tokio::test]
+    async fn fresh_empty_wallet_keeps_cli_request_pending_for_funding() {
+        let state = state()
+            .await
+            .with_wallet_probe(std::sync::Arc::new(crate::FixedProbe(true)));
+        pending_link(&state, "request-to-fund").await;
 
         let fund = funding_next(&state, "request-to-fund", SUBJECT, true)
             .await
@@ -898,7 +1193,14 @@ mod tests {
             .unwrap();
         assert_eq!(fund.address, ADDRESS);
         assert_eq!(fund.request, "request-to-fund");
-        assert!(state.cli().pending("request-to-fund").is_some());
+        assert!(
+            state
+                .cli()
+                .pending("request-to-fund")
+                .await
+                .unwrap()
+                .is_some()
+        );
         assert!(
             funding_next(&state, "request-to-fund", SUBJECT, false)
                 .await
@@ -909,8 +1211,11 @@ mod tests {
 
     #[tokio::test]
     async fn unsettled_topup_cannot_be_completed_or_consumed() {
-        let app =
-            crate::router(state().with_wallet_probe(std::sync::Arc::new(crate::FixedProbe(true))));
+        let app = crate::router(
+            state()
+                .await
+                .with_wallet_probe(std::sync::Arc::new(crate::FixedProbe(true))),
+        );
         let start = app
             .clone()
             .oneshot(
@@ -960,8 +1265,11 @@ mod tests {
 
     #[tokio::test]
     async fn direct_topup_bypasses_privy_and_returns_payment_to_cli() {
-        let app =
-            crate::router(state().with_wallet_probe(std::sync::Arc::new(crate::FixedProbe(false))));
+        let app = crate::router(
+            state()
+                .await
+                .with_wallet_probe(std::sync::Arc::new(crate::FixedProbe(false))),
+        );
         let start = app
             .clone()
             .oneshot(
@@ -1021,85 +1329,269 @@ mod tests {
         assert_eq!(query["state"], STATE);
     }
 
-    #[test]
-    fn expired_tokens_are_rejected_and_swept_before_issuing() {
-        let store = Store::default();
-        let expired_at = Instant::now() - TOKEN_TTL - Duration::from_secs(1);
-        {
-            let mut tokens = store.tokens.lock().unwrap();
-            for index in 0..MAX_ROWS {
-                tokens.insert(
-                    format!("expired-{index}"),
-                    Token {
-                        session: None,
-                        subject: SUBJECT.to_string(),
-                        created_at: expired_at,
-                    },
-                );
-            }
-            tokens.insert(
-                sha256_hex("pct_expired"),
-                Token {
-                    session: None,
-                    subject: SUBJECT.to_string(),
-                    created_at: expired_at,
-                },
-            );
-        }
-
-        assert_eq!(store.authenticate("pct_expired"), None);
-        let fresh = store.issue_token(SUBJECT.to_string(), None).unwrap();
-        assert_eq!(store.authenticate(&fresh).as_deref(), Some(SUBJECT));
-        assert_eq!(store.tokens.lock().unwrap().len(), 1);
+    #[tokio::test]
+    async fn tokens_expire_with_their_lifetime() {
+        let (store, now) = store_with_clock();
+        let token = issue(&store, SUBJECT, None).await;
+        now.fetch_add(millis(TOKEN_TTL) - 1, Ordering::SeqCst);
+        assert_eq!(
+            store.authenticate(&token).await.unwrap().as_deref(),
+            Some(SUBJECT)
+        );
+        now.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(store.authenticate(&token).await.unwrap(), None);
+        assert_eq!(store.authenticate("pct_unknown").await.unwrap(), None);
+        assert_eq!(
+            store
+                .authenticate(&"x".repeat(MAX_ID_LEN + 1))
+                .await
+                .unwrap(),
+            None
+        );
     }
 
-    #[test]
-    fn full_live_token_store_evicts_the_oldest_token() {
-        let store = Store::default();
-        let oldest = sha256_hex("pct_oldest");
-        let now = Instant::now();
-        {
-            let mut tokens = store.tokens.lock().unwrap();
-            tokens.insert(
-                oldest.clone(),
-                Token {
-                    session: None,
-                    subject: "oldest".to_string(),
-                    created_at: now - Duration::from_secs(1),
-                },
-            );
-            for index in 1..MAX_ROWS {
-                tokens.insert(
-                    format!("live-{index}"),
-                    Token {
-                        session: None,
-                        subject: index.to_string(),
-                        created_at: now,
-                    },
-                );
-            }
+    /// connect/05: issuing a token never ends another subject's token.
+    #[tokio::test]
+    async fn issuing_never_evicts_another_subjects_token() {
+        // Well past one subject's quota, spread over other subjects.
+        const OTHER_SUBJECTS: usize = 4 * TOKENS_PER_SUBJECT;
+        let (store, _) = store_with_clock();
+        let mut others = Vec::new();
+        for index in 0..OTHER_SUBJECTS {
+            others.push((
+                format!("sub_{index}"),
+                issue(&store, &format!("sub_{index}"), None).await,
+            ));
         }
-
-        let fresh = store.issue_token(SUBJECT.to_string(), None).unwrap();
-        let tokens = store.tokens.lock().unwrap();
-        assert_eq!(tokens.len(), MAX_ROWS);
-        assert!(!tokens.contains_key(&oldest));
-        assert!(tokens.contains_key(&sha256_hex(&fresh)));
+        for _ in 0..=TOKENS_PER_SUBJECT {
+            issue(&store, SUBJECT, None).await;
+        }
+        for (subject, token) in &others {
+            assert_eq!(
+                store.authenticate(token).await.unwrap().as_ref(),
+                Some(subject)
+            );
+        }
     }
 
-    #[test]
-    fn revoking_a_privy_session_ends_its_cli_tokens_only() {
-        let store = Store::default();
-        let ours = store
-            .issue_token(SUBJECT.to_string(), Some("sess_a".to_string()))
+    /// connect/06: anonymous `GET /v1/cli` requests are bounded by a
+    /// ceiling far above real use; past it they are refused, not stored.
+    #[tokio::test]
+    async fn cli_starts_are_bounded_by_a_ceiling() {
+        let state = state().await;
+        let app = crate::router(state.clone());
+        for i in 1..STARTS_PER_MINUTE {
+            pending_link(&state, &format!("burst-{i}")).await;
+        }
+        let challenge = pkce_challenge(VERIFIER);
+        let start = || {
+            app.clone().oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/v1/cli?callback=http%3A%2F%2F127.0.0.1%3A53211%2Fcallback&state={STATE}&code_challenge={challenge}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        assert_eq!(start().await.unwrap().status(), StatusCode::SEE_OTHER);
+        let (status, body) = json(start().await.unwrap()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"], "busy");
+    }
+
+    /// Of two concurrent approvals of one link, exactly one mints a code;
+    /// the loser's code is never left redeemable.
+    #[tokio::test]
+    async fn a_pending_link_is_consumed_by_exactly_one_approval() {
+        let state = state().await;
+        let store = state.cli();
+        pending_link(&state, "link-1").await;
+        let (first, second) = tokio::join!(
+            store.approve("link-1", SUBJECT.to_string(), Some("sess_cli".into())),
+            store.approve("link-1", SUBJECT.to_string(), Some("sess_cli".into())),
+        );
+        let codes: Vec<String> = [first.unwrap(), second.unwrap()]
+            .into_iter()
+            .flatten()
+            .map(|(_, code)| code)
+            .collect();
+        assert_eq!(codes.len(), 1, "one approval wins");
+        assert!(!store.is_link_pending("link-1").await.unwrap());
+        assert!(
+            store
+                .redeem(&codes[0], VERIFIER, state.tenants())
+                .await
+                .is_ok()
+        );
+    }
+
+    /// An outage while a code is being redeemed must not spend it: the CLI
+    /// retries with the same code once the store is back.
+    #[tokio::test]
+    async fn a_store_outage_leaves_a_link_code_redeemable() {
+        use crate::store::conformance::{Faulty, Op};
+        let clock = crate::store::system_clock();
+        let backend = std::sync::Arc::new(Faulty::new(clock.clone()));
+        let state = state_on(Kv::new(
+            backend.clone(),
+            std::sync::Arc::new(crate::store::Sealer::random()),
+            clock,
+        ))
+        .await;
+        let store = state.cli();
+        pending_link(&state, "link-1").await;
+        let (_, code) = store
+            .approve("link-1", SUBJECT.to_string(), None)
+            .await
+            .unwrap()
+            .expect("a pending link is approved");
+
+        // The revocation check cannot be read: nothing is consumed.
+        backend.fail(Op::GetMany, "epoch:");
+        assert!(
+            store
+                .redeem(&code, VERIFIER, state.tenants())
+                .await
+                .is_err()
+        );
+        // The grant cannot be stored: the consumed code is put back.
+        backend.fail(Op::Set, "grant:");
+        assert!(
+            store
+                .redeem(&code, VERIFIER, state.tenants())
+                .await
+                .is_err()
+        );
+        backend.heal();
+        assert!(store.redeem(&code, VERIFIER, state.tenants()).await.is_ok());
+        assert!(
+            store
+                .redeem(&code, VERIFIER, state.tenants())
+                .await
+                .is_err(),
+            "and it is still single-use"
+        );
+    }
+
+    /// A top-up request is never approved as a link.
+    #[tokio::test]
+    async fn a_topup_request_cannot_be_approved_as_a_link() {
+        let state = state().await;
+        let store = state.cli();
+        store
+            .insert_pending(
+                "topup-1",
+                CALLBACK.to_string(),
+                STATE.to_string(),
+                PendingKind::Topup {
+                    address: ADDRESS.to_string(),
+                    payment_method: None,
+                },
+            )
+            .await
             .unwrap();
-        let other = store
-            .issue_token(SUBJECT.to_string(), Some("sess_b".to_string()))
+        assert!(
+            store
+                .approve("topup-1", SUBJECT.to_string(), None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.deny("topup-1").await.unwrap().is_none());
+        assert!(
+            store.pending("topup-1").await.unwrap().is_some(),
+            "left untouched"
+        );
+    }
+
+    /// One account looping links recycles its own oldest token only.
+    #[tokio::test]
+    async fn a_subject_at_its_quota_gives_up_only_its_own_oldest_token() {
+        let (store, now) = store_with_clock();
+        let bystander = issue(&store, "sub_other", None).await;
+        let mut own = Vec::new();
+        for _ in 0..=TOKENS_PER_SUBJECT {
+            // A later token expires later: the oldest is the first to go.
+            now.fetch_add(1, Ordering::SeqCst);
+            own.push(issue(&store, SUBJECT, None).await);
+        }
+        assert!(store.authenticate(&own[0]).await.unwrap().is_none());
+        for token in &own[1..] {
+            assert_eq!(
+                store.authenticate(token).await.unwrap().as_deref(),
+                Some(SUBJECT)
+            );
+        }
+        assert_eq!(
+            store.authenticate(&bystander).await.unwrap().as_deref(),
+            Some("sub_other")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_signed_out_session_cannot_adopt_guest_tokens() {
+        let (store, _) = store_with_clock();
+        let guest = issue(&store, SUBJECT, None).await;
+        // Sign-out finished first: the session is tombstoned.
+        store.grants.revoke_session("sess_a").await.unwrap();
+        assert_eq!(
+            store.grants.adopt_session(SUBJECT, "sess_a").await.unwrap(),
+            Adoption::SessionSignedOut
+        );
+        assert_eq!(
+            store.authenticate(&guest).await.unwrap().as_deref(),
+            Some(SUBJECT),
+            "nothing adopted into a signed-out session"
+        );
+        // Control: a live session adopts them, and its sign-out ends them.
+        assert_eq!(
+            store.grants.adopt_session(SUBJECT, "sess_b").await.unwrap(),
+            Adoption::Adopted
+        );
+        store.grants.revoke_session("sess_b").await.unwrap();
+        assert!(store.authenticate(&guest).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn revoking_a_privy_session_ends_its_cli_tokens_only() {
+        let (store, _) = store_with_clock();
+        let ours = issue(&store, SUBJECT, Some("sess_a")).await;
+        let other = issue(&store, SUBJECT, Some("sess_b")).await;
+        let unbound = issue(&store, SUBJECT, None).await;
+        store.grants.revoke_session("sess_a").await.unwrap();
+        assert!(store.authenticate(&ours).await.unwrap().is_none());
+        assert_eq!(
+            store.authenticate(&other).await.unwrap().as_deref(),
+            Some(SUBJECT)
+        );
+        assert_eq!(
+            store.authenticate(&unbound).await.unwrap().as_deref(),
+            Some(SUBJECT)
+        );
+    }
+
+    #[tokio::test]
+    async fn revoking_a_subject_ends_its_tokens_and_unredeemed_codes() {
+        let state = state().await;
+        let token = issue(state.cli(), SUBJECT, None).await;
+        pending_link(&state, "link-1").await;
+        let (_, code) = state
+            .cli()
+            .approve("link-1", SUBJECT.to_string(), None)
+            .await
+            .unwrap()
             .unwrap();
-        let unbound = store.issue_token(SUBJECT.to_string(), None).unwrap();
-        store.revoke_session("sess_a");
-        assert!(store.authenticate(&ours).is_none());
-        assert_eq!(store.authenticate(&other).as_deref(), Some(SUBJECT));
-        assert_eq!(store.authenticate(&unbound).as_deref(), Some(SUBJECT));
+        state.grants().revoke_subject(SUBJECT).await.unwrap();
+        assert!(state.cli().authenticate(&token).await.unwrap().is_none());
+        assert!(
+            state
+                .cli()
+                .redeem(&code, VERIFIER, state.tenants())
+                .await
+                .is_err()
+        );
+        let fresh = issue(state.cli(), SUBJECT, None).await;
+        assert!(state.cli().authenticate(&fresh).await.unwrap().is_some());
     }
 }

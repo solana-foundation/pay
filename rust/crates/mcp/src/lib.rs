@@ -1,15 +1,21 @@
 //! MCP server for pay — exposes HTTP tools with 402 payment support.
 
 mod auth;
+mod catalog_reach;
 pub mod context;
+pub mod detached;
+mod named_apis;
 pub mod permissions;
 pub mod policy;
 mod server;
 mod tools;
 
 pub use auth::ElicitationAuth;
-pub use context::{ApprovalHold, ApprovalPolicy, CallScope, LocalContext, PayContext};
-pub use permissions::{McpPermissions, PermissionConfig};
+pub use context::{
+    ApprovalHold, ApprovalPolicy, CallScope, CurlReach, EarlyAnswer, LocalContext, LocalFiles,
+    PayContext, PendingApproval, ToolSurface,
+};
+pub use permissions::{ApprovedRecipients, McpPermissions, PermissionConfig};
 
 use rmcp::ServiceExt;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader, DuplexStream};

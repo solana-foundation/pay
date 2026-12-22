@@ -41,6 +41,7 @@ just ts build              # Build the core package
 just ts lint               # Check lint + formatting
 just ts fmt                # Auto-fix formatting + lint
 just ts typecheck          # Typecheck
+just ts test-types         # Type-check built dist as CJS and ESM consumers
 just ts test               # Run tests
 just ts test-watch         # Run tests in watch mode
 ```

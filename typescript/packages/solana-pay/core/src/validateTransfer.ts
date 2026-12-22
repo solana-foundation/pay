@@ -18,7 +18,7 @@ import {
     getInstructionsFromCompiledTransactionMessage,
     MAX_SUPPORTED_TRANSACTION_VERSION,
 } from '@solana/kit';
-import { parseAddMemoInstruction } from '@solana-program/memo';
+import { parseAddMemoInstruction, SUPPORTED_MEMO_PROGRAM_ADDRESSES } from '@solana-program/memo';
 import {
     identifySystemInstruction,
     parseTransferSolInstruction,
@@ -34,7 +34,7 @@ import {
     TokenInstruction,
 } from '@solana-program/token';
 
-import { MEMO_PROGRAM_ADDRESS, SOL_DECIMALS, TOKEN_2022_PROGRAM_ADDRESS } from './constants.js';
+import { SOL_DECIMALS, TOKEN_2022_PROGRAM_ADDRESS } from './constants.js';
 import type { Finality, Reference, TransferFields } from './types.js';
 import { amountToBaseUnits } from './utils/amount.js';
 import { normalizeReferences } from './utils/reference.js';
@@ -44,6 +44,36 @@ import { normalizeReferences } from './utils/reference.js';
  */
 export class ValidateTransferError extends Error {
     name = 'ValidateTransferError';
+}
+
+/** Options for {@link validateTransfer}. */
+export interface ValidateTransferOptions {
+    /** Commitment level the transaction is fetched at. Defaults to `confirmed`. */
+    commitment?: Finality;
+    /**
+     * Addresses of programs whose instructions may follow the transfer instruction. Defaults to an empty list, which
+     * requires the transfer to be the last instruction of the transaction, as the Solana Pay spec does for transfer
+     * requests.
+     *
+     * **A non-empty list does not comply with the Solana Pay spec.** The spec requires the transfer to be the last
+     * instruction and the memo, if any, to be the second to last. Setting this option relaxes that rule, so a
+     * transaction this function accepts is no longer guaranteed to be a spec-compliant transfer.
+     *
+     * Wallets may append instructions to a transaction request, such as Compute Budget instructions that set a
+     * priority fee. Listing a program here accepts those payments: the contiguous run of instructions at the end of
+     * the transaction that belong to listed programs is skipped, and the instruction before that run is validated as
+     * the transfer. The recipient, reference, amount and memo checks apply to it unchanged, and the memo must still
+     * immediately precede it.
+     *
+     * Trust implications:
+     * - Skipped instructions are not decoded or checked in any way. Listing a program accepts every instruction that
+     *   program can execute, including instructions added by a later upgrade of an upgradeable program.
+     * - The amount check compares the recipient's balance before and after the whole transaction, so it holds
+     *   whatever the skipped instructions do. No other guarantee is made about them.
+     * - Set this from your own configuration. Never derive it from a payment request URL, a transaction request
+     *   response, or anything else a payer can influence.
+     */
+    allowedTrailingPrograms?: readonly Address[];
 }
 
 /** A decompiled instruction with accounts and data present. */
@@ -98,9 +128,15 @@ function parseTransaction(response: { transaction: Base64EncodedDataResponse; me
     return { instructions, accountKeys };
 }
 
+function stringifyTransactionError(err: unknown): string {
+    return JSON.stringify(err, (_key: string, value: unknown): unknown =>
+        typeof value === 'bigint' ? value.toString() : value,
+    );
+}
+
 function getMeta(meta: TransactionMeta | null) {
     if (!meta) throw new ValidateTransferError('missing meta');
-    if (meta.err) throw new ValidateTransferError(JSON.stringify(meta.err));
+    if (meta.err) throw new ValidateTransferError(stringifyTransactionError(meta.err));
     return meta;
 }
 
@@ -124,7 +160,7 @@ function validateInstruction(instruction: Instruction | undefined): asserts inst
  * @param rpc - An RPC client supporting `getTransaction`.
  * @param signature - The signature of the transaction to validate.
  * @param fields - Fields of a Solana Pay transfer request to validate.
- * @param options - Options for `getTransaction`.
+ * @param options - Options for fetching and validating the transaction.
  *
  * @throws {ValidateTransferError}
  */
@@ -132,7 +168,7 @@ export async function validateTransfer(
     rpc: Rpc<GetTransactionApi>,
     signature: Signature,
     { recipient, amount, splToken, reference, memo }: TransferFields,
-    options?: { commitment?: Finality },
+    options?: ValidateTransferOptions,
 ) {
     validateAmount(amount);
     const refs = normalizeReferences(reference);
@@ -150,8 +186,12 @@ export async function validateTransfer(
     const meta = getMeta(response.meta);
     const { instructions, accountKeys } = parseTransaction({ transaction: response.transaction, meta });
 
-    // Transfer instruction must be the last instruction
-    const instruction = instructions.pop();
+    // The transfer must be the last instruction, not counting trailing instructions of explicitly allowed programs.
+    const allowedTrailingPrograms = options?.allowedTrailingPrograms ?? [];
+    let instruction = instructions.pop();
+    while (instruction && allowedTrailingPrograms.includes(instruction.programAddress)) {
+        instruction = instructions.pop();
+    }
     validateInstruction(instruction);
 
     const { pre, post, decimals } = splToken
@@ -170,7 +210,7 @@ export async function validateTransfer(
 
 function validateMemo(instruction: Instruction | undefined, memo: string): void {
     if (!instruction) throw new ValidateTransferError('missing memo instruction');
-    if (instruction.programAddress !== MEMO_PROGRAM_ADDRESS) {
+    if (!(SUPPORTED_MEMO_PROGRAM_ADDRESSES as readonly Address[]).includes(instruction.programAddress)) {
         throw new ValidateTransferError('invalid memo program');
     }
     if (!instruction.data) throw new ValidateTransferError('invalid memo');

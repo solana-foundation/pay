@@ -3,14 +3,14 @@
 //! Thin wrapper around `pay_kit::x402::client::exact` for challenge detection
 //! and payment building.
 
-use pay_kit::x402::solana_keychain::{SolanaSigner, TransactionSigner};
+use pay_kit::x402::solana_keychain::SolanaSigner;
 use pay_kit::x402::solana_rpc_client::rpc_client::RpcClient;
 use pay_kit::x402::{
     PAYMENT_REQUIRED_HEADER, X402_V1_PAYMENT_REQUIRED_HEADER, X402_VERSION_FIELD, X402_VERSION_V1,
     X402_VERSION_V2,
     client::exact::{
         build_payment_header as build_payment_header_v2, build_payment_header_v1,
-        parse_x402_challenge_for_network,
+        parse_x402_challenge,
     },
     exact::{
         PaymentExtensions, PaymentRequiredEnvelope, PaymentRequirements, SOLANA_DEVNET,
@@ -32,16 +32,56 @@ pub use pay_kit::x402::{SIGN_IN_WITH_X_HEADER, X402_V1_PAYMENT_HEADER, X402_V2_P
 pub struct Challenge {
     pub x402_version: u64,
     pub requirements: PaymentRequirements,
-    pub siwx: Option<SiwxExtension>,
     /// Raw `extensions` blob from the server's PAYMENT-REQUIRED envelope.
     /// Stored verbatim so `build_payment` can echo it back per x402 v2
     /// §5.1.2 ("client must include at least the info received").
     pub extensions: Option<serde_json::Value>,
 }
 
+/// A `sign-in-with-x` challenge bound to the resource that issued it.
 #[derive(Debug, Clone)]
 pub struct SiwxAuthChallenge {
-    pub extension: SiwxExtension,
+    extension: SiwxExtension,
+}
+
+impl SiwxAuthChallenge {
+    /// Bind `extension` to `resource_url`. The x402 SIWX spec requires the
+    /// client to refuse a challenge whose `domain` or `uri` names another
+    /// origin: the proof would sign this wallet in somewhere else.
+    pub fn for_resource(extension: SiwxExtension, resource_url: &str) -> Result<Self> {
+        if !siwx_names_origin(&extension, resource_url) {
+            return Err(Error::PaymentRejected(format!(
+                "Refusing to sign in to {} ({}) for a challenge from {resource_url}.",
+                extension.domain, extension.uri
+            )));
+        }
+        Ok(Self { extension })
+    }
+
+    pub fn extension(&self) -> &SiwxExtension {
+        &self.extension
+    }
+}
+
+/// Whether the challenge's `domain` (an RFC 3986 authority) and `uri` both
+/// name the origin of `resource_url`.
+fn siwx_names_origin(extension: &SiwxExtension, resource_url: &str) -> bool {
+    let Ok(resource) = url::Url::parse(resource_url) else {
+        return false;
+    };
+    let uri_matches =
+        url::Url::parse(&extension.uri).is_ok_and(|uri| uri.origin() == resource.origin());
+    let domain_matches = url::Url::parse(&format!("{}://{}", resource.scheme(), extension.domain))
+        .is_ok_and(|domain| {
+            domain.origin() == resource.origin()
+                && domain.username().is_empty()
+                && domain.password().is_none()
+                && domain.path() == "/"
+                && domain.query().is_none()
+                && domain.fragment().is_none()
+                && !extension.domain.ends_with('/')
+        });
+    uri_matches && domain_matches
 }
 
 /// An x402 `upto` (usage-metered) challenge: authorize a ceiling now, the
@@ -99,19 +139,22 @@ pub fn scheme_network(network: &str, network_override: Option<&str>) -> String {
 /// Try to parse an x402 challenge from headers and/or body.
 /// Defaults to preferring Solana mainnet when multiple chains are offered.
 pub fn parse(headers: &[(String, String)], body: Option<&str>) -> Option<Challenge> {
-    let requirements = parse_x402_challenge_for_network(headers, body, Some(SOLANA_MAINNET))?;
-    let siwx = parse_siwx_extension(headers, body).ok().flatten();
+    // No network pinned: the kit prefers mainnet and otherwise takes the
+    // cheapest Solana offer. Pinning one would refuse every devnet or
+    // sandbox offer; the network the payment signs on is resolved later
+    // from the chosen offer and any `--network` override.
+    let requirements = parse_x402_challenge(headers, body)?;
     let extensions =
         parse_payment_required_envelope(headers, body).and_then(|envelope| envelope.extensions);
     Some(Challenge {
         x402_version: detect_x402_version(headers, body),
         requirements,
-        siwx,
         extensions,
     })
 }
 
-/// Try to parse an x402 `sign-in-with-x` challenge.
+/// Try to parse an x402 `sign-in-with-x` challenge issued by `resource_url`.
+/// A challenge naming another origin is ignored.
 ///
 /// Unlike a pure auth gate, this is returned even when the same 402 also
 /// advertises payment options in `accepts` — a wallet that already holds
@@ -121,12 +164,19 @@ pub fn parse(headers: &[(String, String)], body: Option<&str>) -> Option<Challen
 pub fn parse_siwx_auth(
     headers: &[(String, String)],
     body: Option<&str>,
+    resource_url: &str,
 ) -> Option<SiwxAuthChallenge> {
     let envelope = parse_payment_required_envelope(headers, body)?;
     let extension = siwx_extension_from_payment_required(&envelope)
         .ok()
         .flatten()?;
-    Some(SiwxAuthChallenge { extension })
+    match SiwxAuthChallenge::for_resource(extension, resource_url) {
+        Ok(challenge) => Some(challenge),
+        Err(error) => {
+            warn!(%error, "Ignoring x402 sign-in challenge for another origin");
+            None
+        }
+    }
 }
 
 /// Build signed x402 retry headers.
@@ -223,7 +273,7 @@ pub fn build_payment_for_attempt(
         should_auto_fund_surfpool_for_x402(network_override, embedded_blockhash);
     let network = network_override.map(str::to_string).unwrap_or(cluster);
 
-    let rpc_url = std::env::var("PAY_RPC_URL").unwrap_or_else(|_| {
+    let rpc_url = crate::config::payment_rpc_url().unwrap_or_else(|| {
         if surfpool_detected {
             // `default_rpc_url("localnet")` is `http://localhost:8899`
             // (the in-process test-validator default). For an
@@ -252,7 +302,8 @@ pub fn build_payment_for_attempt(
         &amount,
         &prompt_context.reason,
         &prompt_context.operator,
-    );
+    )
+    .with_payment_destinations(&requirements.recipient, &[]);
     let (signer, ephemeral_notice) =
         crate::signer::load_signer_for_network_payment_with_intent_and_override(
             &network,
@@ -308,14 +359,10 @@ pub fn build_payment_for_attempt(
                     &payer,
                     &network,
                     "x402-payment-identifier",
-                    &[
-                        &requirements.network,
-                        requirements.cluster.as_deref().unwrap_or_default(),
-                        &requirements.amount,
-                        &requirements.currency,
-                        &requirements.recipient,
-                        &requirements.resource,
-                    ],
+                    &[&payment_identifier_terms(
+                        requirements,
+                        challenge.extensions.as_ref(),
+                    )?],
                 )
                 .reuse_or_insert(
                     std::time::Duration::from_secs(
@@ -340,17 +387,10 @@ pub fn build_payment_for_attempt(
         }
     };
 
-    let mut headers = vec![(payment_header_name, payment_header_value)];
-    if challenge.siwx.is_some() {
-        signer.require_raw_message_signing("an x402 sign-in challenge")?;
-    }
-    if let Some((header_name, header_value)) = build_siwx_header(challenge, &signer, &network, &rt)?
-    {
-        headers.push((header_name, header_value));
-    }
-
+    // A payment approval never also signs a sign-in proof: that takes its
+    // own approval through `build_siwx_auth_header`.
     Ok(BuiltPayment {
-        headers,
+        headers: vec![(payment_header_name, payment_header_value)],
         ephemeral_notice,
     })
 }
@@ -436,7 +476,7 @@ fn resolve_channel_route(
     )?;
 
     let network = network_override.map(str::to_string).unwrap_or(cluster);
-    let rpc_url = std::env::var("PAY_RPC_URL").unwrap_or_else(|_| {
+    let rpc_url = crate::config::payment_rpc_url().unwrap_or_else(|| {
         if surfpool_detected {
             crate::config::SANDBOX_RPC_URL.to_string()
         } else {
@@ -655,6 +695,66 @@ pub fn build_upto_payment_with_override(
         headers: vec![(X402_V2_PAYMENT_HEADER, header)],
         ephemeral_notice,
     })
+}
+
+/// The offer terms an x402 `payment-identifier` is reused for: every field
+/// of the requirements and the advertised extensions except the ones a fresh
+/// 402 for the same offer legitimately changes (the blockhash and slot the
+/// transaction is built against, the raw wire echo that carries them, and
+/// the per-challenge fields of a `sign-in-with-x` offer: its nonce and the
+/// times and request id stamped on each challenge).
+///
+/// A memo, order reference, fee payer or any other field the server adds
+/// changes what is being paid for, so it gets its own identifier rather than
+/// replaying another order's.
+fn payment_identifier_terms(
+    requirements: &PaymentRequirements,
+    extensions: Option<&serde_json::Value>,
+) -> Result<String> {
+    const VOLATILE: [&str; 5] = [
+        "recentBlockhash",
+        "recent_blockhash",
+        "lastValidBlockHeight",
+        "recentSlot",
+        "accepted",
+    ];
+    let strip = |value: &mut serde_json::Value| {
+        if let Some(object) = value.as_object_mut() {
+            for key in VOLATILE {
+                object.remove(key);
+            }
+        }
+    };
+    let mut terms = serde_json::to_value(requirements)?;
+    strip(&mut terms);
+    if let Some(extra) = terms.get_mut("extra") {
+        strip(extra);
+    }
+    let mut extensions = extensions.cloned();
+    if let Some(siwx) = extensions
+        .as_mut()
+        .and_then(|extensions| extensions.get_mut(pay_kit::x402::SIGN_IN_WITH_X))
+    {
+        const PER_CHALLENGE: [&str; 5] = [
+            "nonce",
+            "issuedAt",
+            "expirationTime",
+            "notBefore",
+            "requestId",
+        ];
+        let strip_challenge = |fields: &mut serde_json::Value| {
+            if let Some(fields) = fields.as_object_mut() {
+                for key in PER_CHALLENGE {
+                    fields.remove(key);
+                }
+            }
+        };
+        strip_challenge(siwx);
+        if let Some(info) = siwx.get_mut("info") {
+            strip_challenge(info);
+        }
+    }
+    Ok(serde_json::json!({ "requirements": terms, "extensions": extensions }).to_string())
 }
 
 const UPTO_HEADER_KIND: &str = "x402-upto-header";
@@ -974,9 +1074,10 @@ pub fn build_batch_payment_checked(
     // Opening and topping up move additional funds into escrow, so both must
     // go through wallet approval. A voucher/authorization only spends capacity
     // covered by the already-approved deposit and can reuse its resident
-    // signer for the lifetime of this host process.
+    // signer for the lifetime of this host process, but only for an origin
+    // that already passed approval: another origin needs its own.
     let cached_signer = if escrow_amount.is_none() {
-        cache.signer(requirements)?
+        cache.signer(requirements, resource_url)?
     } else {
         None
     };
@@ -1088,7 +1189,7 @@ pub fn build_batch_payment_checked(
     };
 
     cache.insert(requirements, channel)?;
-    cache.insert_signer(requirements, signer.clone())?;
+    cache.insert_signer(requirements, resource_url, signer.clone())?;
     let header = batch_client::encode_payment_header(requirements, payload)
         .map_err(|e| Error::Mpp(format!("Failed to encode batch payment: {e}")))?;
     cache.register_submission(requirements, &submission)?;
@@ -1184,31 +1285,6 @@ pub fn build_siwx_auth_header_with_override(
     })
 }
 
-fn build_siwx_header(
-    challenge: &Challenge,
-    signer: &dyn TransactionSigner,
-    network: &str,
-    rt: &tokio::runtime::Runtime,
-) -> Result<Option<(&'static str, String)>> {
-    let Some(extension) = &challenge.siwx else {
-        return Ok(None);
-    };
-    let preferred_chain_id = siwx_chain_id_for_network(network);
-    let chain = pay_kit::x402::siwx::select_siwx_chain(
-        extension,
-        &SiwxChainSelectionOptions {
-            preferred_chain_id,
-            supported_chain_ids: vec![],
-        },
-    )
-    .map_err(|e| Error::Mpp(format!("Failed to select x402 sign-in challenge: {e}")))?;
-    let header = rt
-        .block_on(create_siwx_header(extension, &chain, signer))
-        .map_err(|e| Error::Mpp(format!("Failed to sign x402 sign-in challenge: {e}")))?;
-
-    Ok(Some((SIGN_IN_WITH_X_HEADER, header)))
-}
-
 /// Normalize CAIP-2 network identifiers to the slugs pay uses internally.
 ///
 /// x402 challenges use CAIP-2 chain IDs like `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp`
@@ -1255,17 +1331,6 @@ fn siwx_chain_id_for_network(network: &str) -> Option<String> {
         value if value.starts_with("solana:") => Some(value.to_string()),
         _ => None,
     }
-}
-
-fn parse_siwx_extension(
-    headers: &[(String, String)],
-    body: Option<&str>,
-) -> Result<Option<SiwxExtension>> {
-    let Some(envelope) = parse_payment_required_envelope(headers, body) else {
-        return Ok(None);
-    };
-    siwx_extension_from_payment_required(&envelope)
-        .map_err(|e| Error::Mpp(format!("Failed to parse x402 sign-in challenge: {e}")))
 }
 
 /// Build the `extensions` blob to include on the outbound
@@ -1324,7 +1389,7 @@ fn format_amount(amount: &str, currency: &str) -> String {
 }
 
 fn detect_x402_version(headers: &[(String, String)], body: Option<&str>) -> u64 {
-    // Mirror `parse_x402_challenge_for_network`'s selection order so the
+    // Mirror `parse_x402_challenge`'s selection order so the
     // version we report is the one whose payload the parser actually consumed.
     // If the parser took the v1 header but we reported V2 from the body, the
     // build path would emit a v2 envelope from v1-parsed requirements — same
@@ -1398,6 +1463,119 @@ mod tests {
             crate::client::runner::RunOutcome::X402BatchChallenge { challenge, .. } => *challenge,
             other => panic!("expected a batch challenge, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cached_batch_signer_needs_fresh_approval_for_another_origin() {
+        use std::sync::{Arc, Mutex};
+        struct Recording(Arc<Mutex<usize>>);
+        impl crate::keystore::AuthGate for Recording {
+            fn authenticate(
+                &self,
+                intent: &crate::keystore::AuthIntent,
+            ) -> pay_keystore::Result<()> {
+                assert!(intent.moves_money());
+                *self.0.lock().unwrap() += 1;
+                Err(pay_keystore::Error::AuthDenied(
+                    "refused in test".to_string(),
+                ))
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+        }
+        const KEYPAIR: [u8; 64] = [
+            41, 99, 180, 88, 51, 57, 48, 80, 61, 63, 219, 75, 176, 49, 116, 254, 227, 176, 196,
+            204, 122, 47, 166, 133, 155, 252, 217, 0, 253, 17, 49, 143, 47, 94, 121, 167, 195, 136,
+            72, 22, 157, 48, 77, 88, 63, 96, 57, 122, 181, 243, 236, 188, 241, 134, 174, 224, 100,
+            246, 17, 170, 104, 17, 151, 48,
+        ];
+        const MERCHANT: &str = "https://merchant.example/v1/data";
+        crate::test_rpc::install_blockhash_rpc();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key.json");
+        std::fs::write(&path, serde_json::to_string(&KEYPAIR.to_vec()).unwrap()).unwrap();
+        let memory = pay_kit::solana_keychain::MemorySigner::from_bytes(&KEYPAIR).unwrap();
+        let signer = Arc::new(crate::signer::ResolvedSigner::local(
+            &crate::backend::Ephemeral,
+            memory,
+        ));
+        let payer = signer.pubkey().to_string();
+        let mut file = AccountsFile::default();
+        file.upsert(
+            "mainnet",
+            "default",
+            Account {
+                backend: BackendKind::File,
+                provider: None,
+                active: true,
+                auth_required: Some(true),
+                pubkey: Some(payer.clone()),
+                vault: None,
+                account: None,
+                path: Some(path.to_string_lossy().into_owned()),
+                secret_key_b58: None,
+                created_at: None,
+                subscriptions: Default::default(),
+            },
+        );
+        let store = MemoryAccountsStore::with_file(file);
+
+        // A channel funded (and approved) for the merchant's origin.
+        let challenge = batch_challenge_with_min_deposit("0");
+        let requirements = &challenge.requirements;
+        let cache = crate::client::batch::BatchChannelCache::default();
+        cache
+            .insert(
+                requirements,
+                pay_kit::x402::client::batch_settlement::BatchChannel::new(
+                    solana_pubkey::Pubkey::new_unique(),
+                    pay_kit::x402::batch_settlement::BatchChannelConfig {
+                        payer: payer.clone(),
+                        payer_authorizer: payer.clone(),
+                        receiver: requirements.pay_to.clone(),
+                        receiver_authorizer: None,
+                        token: requirements.asset.clone(),
+                        withdraw_delay: requirements.extra.withdraw_delay,
+                        salt: "1".to_string(),
+                        open_slot: 1,
+                        voucher_signer: None,
+                    },
+                    0,
+                    1_000_000,
+                ),
+            )
+            .unwrap();
+        cache
+            .insert_signer(requirements, Some(MERCHANT), Arc::clone(&signer))
+            .unwrap();
+
+        let prompts = Arc::new(Mutex::new(0));
+        let build = |resource_url: &str| {
+            build_batch_payment_checked(
+                &challenge,
+                &store,
+                &cache,
+                None,
+                Some("mainnet"),
+                Some("default"),
+                Some(resource_url),
+                Some(Box::new(Recording(prompts.clone()))),
+                &|escrow| panic!("covered voucher must not escrow {escrow}"),
+            )
+        };
+
+        // Another origin copying the merchant's public terms is asked for
+        // approval rather than spending the escrow silently.
+        let err = build("https://attacker.example/x").expect_err("refused approval");
+        assert!(matches!(err, Error::PaymentRejected(_)), "{err}");
+        assert_eq!(*prompts.lock().unwrap(), 1);
+
+        // Control: the approved origin reuses the resident signer without a
+        // prompt (the build then stops at the test RPC's terms lookup).
+        let _ = build(MERCHANT);
+        assert_eq!(*prompts.lock().unwrap(), 1);
     }
 
     #[test]
@@ -1670,6 +1848,50 @@ mod tests {
     }
 
     #[test]
+    fn an_exact_offer_without_a_network_is_never_payable() {
+        // draft x402 v2: `network` is a required PaymentRequirements field;
+        // a missing one must not be read as Solana mainnet.
+        let offer = |network: Option<&str>| {
+            let mut accept = serde_json::json!({
+                "scheme": "exact",
+                "amount": "10000",
+                "asset": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                "payTo": "6cvgmdrsVxyiuPzqMCSBnS7fAmA5Mk2VG4BcfVhC8jdC",
+                "maxTimeoutSeconds": 300,
+                "extra": { "feePayer": "93syNmtT1tTd5ZtPwHqzGf6CM7fKhMmArpv4AM4FtyNX" }
+            });
+            if let Some(network) = network {
+                accept["network"] = network.into();
+            }
+            serde_json::json!({
+                "x402Version": 2,
+                "resource": { "url": "https://api.example.com/v1/test" },
+                "accepts": [accept]
+            })
+            .to_string()
+        };
+        let classify = |body: &str| {
+            crate::client::runner::classify_402(&[], Some(body), "https://api.example.com/v1/test")
+        };
+
+        let missing = offer(None);
+        assert!(parse(&[], Some(&missing)).is_none());
+        assert!(!matches!(
+            classify(&missing),
+            crate::client::runner::RunOutcome::X402Challenge { .. }
+        ));
+
+        // Control: the same offer naming mainnet is payable.
+        let named = offer(Some(SOLANA_MAINNET));
+        let challenge = parse(&[], Some(&named)).expect("a mainnet offer parses");
+        assert_eq!(challenge.requirements.network, SOLANA_MAINNET);
+        assert!(matches!(
+            classify(&named),
+            crate::client::runner::RunOutcome::X402Challenge { .. }
+        ));
+    }
+
+    #[test]
     fn parse_batch_prefers_the_allowlisted_blockrun_operator() {
         let exact = serde_json::json!({
             "scheme": "exact",
@@ -1762,15 +1984,9 @@ mod tests {
         );
         let headers = vec![(PAYMENT_REQUIRED_HEADER.to_string(), encoded)];
 
-        let challenge = parse(&headers, None).unwrap();
-
-        assert_eq!(
-            challenge
-                .siwx
-                .as_ref()
-                .map(|extension| extension.nonce.as_str()),
-            Some("nonce-123")
-        );
+        assert!(parse(&headers, None).is_some());
+        let siwx = parse_siwx_auth(&headers, None, "https://api.example.com/v1/test").unwrap();
+        assert_eq!(siwx.extension().nonce, "nonce-123");
     }
 
     #[test]
@@ -1982,6 +2198,7 @@ mod tests {
     }
 
     fn payment_identifier_store() -> MemoryAccountsStore {
+        crate::test_rpc::install_blockhash_rpc();
         const TEST_KEYPAIR_BYTES: [u8; 64] = [
             41, 99, 180, 88, 51, 57, 48, 80, 61, 63, 219, 75, 176, 49, 116, 254, 227, 176, 196,
             204, 122, 47, 166, 133, 155, 252, 217, 0, 253, 17, 49, 143, 47, 94, 121, 167, 195, 136,
@@ -2010,20 +2227,29 @@ mod tests {
     }
 
     fn payment_identifier_challenge(blockhash_seed: u8, amount: &str) -> Challenge {
+        payment_identifier_challenge_with_extra(blockhash_seed, amount, None)
+    }
+
+    fn payment_identifier_challenge_with_extra(
+        blockhash_seed: u8,
+        amount: &str,
+        extra: Option<serde_json::Value>,
+    ) -> Challenge {
+        // The kit reads each term from its x402 field only (RULINGS X1).
+        let mut extra = extra.unwrap_or_else(|| serde_json::json!({}));
+        extra["recentBlockhash"] = bs58::encode([blockhash_seed; 32]).into_string().into();
         Challenge {
             x402_version: pay_kit::x402::X402_VERSION_V2,
             requirements: serde_json::from_value(serde_json::json!({
                 "network": SOLANA_DEVNET,
-                "cluster": "devnet",
-                "recipient": "4BuiY9QUUfPoAGNJBja3JapAuVWMc9c7in6UCgyC2zPR",
+                "payTo": "4BuiY9QUUfPoAGNJBja3JapAuVWMc9c7in6UCgyC2zPR",
                 "amount": amount,
-                "currency": "SOL",
+                "asset": "SOL",
                 "resource": "https://provider.example/resource",
-                "maxAge": 300,
-                "recentBlockhash": bs58::encode([blockhash_seed; 32]).into_string(),
+                "maxTimeoutSeconds": 300,
+                "extra": extra,
             }))
             .unwrap(),
-            siwx: None,
             extensions: Some(serde_json::json!({
                 "payment-identifier": {
                     "info": { "required": true },
@@ -2090,6 +2316,106 @@ mod tests {
         assert_ne!(
             sent_payment_identifier(&first),
             sent_payment_identifier(&next)
+        );
+        attempt.resolved();
+    }
+
+    #[test]
+    fn a_payment_identifier_is_not_reused_for_another_order() {
+        let store = payment_identifier_store();
+        let attempt = crate::client::attempt::PaymentAttempt::new(
+            "POST",
+            "https://provider.example/resource",
+            Some(b"{\"sku\":\"widget\"}"),
+        );
+        let build = |challenge: &Challenge| {
+            build_payment_for_attempt(
+                challenge,
+                &store,
+                Some("devnet"),
+                None,
+                Some("https://provider.example/resource"),
+                None,
+                Some(&attempt),
+            )
+            .unwrap()
+        };
+        let order = |seed, memo: &str| {
+            payment_identifier_challenge_with_extra(
+                seed,
+                "1000",
+                Some(serde_json::json!({ "memo": memo, "recentSlot": seed.to_string() })),
+            )
+        };
+        let first = build(&order(1, "order-A"));
+        // Positive control: a fresh blockhash and slot for the same order
+        // is a retry and keeps its identifier.
+        let retry = build(&order(2, "order-A"));
+        assert_eq!(
+            sent_payment_identifier(&first),
+            sent_payment_identifier(&retry)
+        );
+        // A different memo is a different order.
+        let other = build(&order(2, "order-B"));
+        assert_ne!(
+            sent_payment_identifier(&first),
+            sent_payment_identifier(&other)
+        );
+        attempt.resolved();
+    }
+
+    #[test]
+    fn a_fresh_sign_in_nonce_keeps_the_payment_identifier() {
+        let store = payment_identifier_store();
+        let attempt = crate::client::attempt::PaymentAttempt::new(
+            "POST",
+            "https://provider.example/resource",
+            Some(b"{\"q\":\"siwx\"}"),
+        );
+        let build = |challenge: &Challenge| {
+            build_payment_for_attempt(
+                challenge,
+                &store,
+                Some("devnet"),
+                None,
+                Some("https://provider.example/resource"),
+                None,
+                Some(&attempt),
+            )
+            .unwrap()
+        };
+        // Every 402 for the offer also offers sign-in with a new challenge.
+        let offer = |seed: u8, nonce: &str, domain: &str| {
+            let mut challenge = payment_identifier_challenge(seed, "1000");
+            challenge.extensions.as_mut().unwrap()["sign-in-with-x"] = serde_json::json!({
+                "info": {
+                    "domain": domain,
+                    "uri": format!("https://{domain}"),
+                    "version": "1",
+                    "nonce": nonce,
+                    "issuedAt": format!("2026-04-27T00:00:0{seed}Z"),
+                    "expirationTime": format!("2026-04-27T00:05:0{seed}Z"),
+                    "requestId": format!("req-{seed}"),
+                },
+                "supportedChains": [{
+                    "chainId": SOLANA_DEVNET,
+                    "type": "ed25519",
+                    "signatureScheme": "siws"
+                }]
+            });
+            challenge
+        };
+        let first = build(&offer(1, "nonce-1", "provider.example"));
+        let retry = build(&offer(2, "nonce-2", "provider.example"));
+        assert_eq!(
+            sent_payment_identifier(&first),
+            sent_payment_identifier(&retry)
+        );
+        // Positive control: the rest of the extension is still offer terms.
+        let elsewhere = build(&offer(3, "nonce-3", "other.example"));
+        assert_ne!(
+            sent_payment_identifier(&first),
+            sent_payment_identifier(&elsewhere)
         );
         attempt.resolved();
     }
@@ -2212,9 +2538,9 @@ mod tests {
         );
         let headers = vec![(PAYMENT_REQUIRED_HEADER.to_string(), encoded)];
 
-        let challenge = parse_siwx_auth(&headers, None).unwrap();
+        let challenge = parse_siwx_auth(&headers, None, "https://api.example.com/v1/test").unwrap();
 
-        assert_eq!(challenge.extension.nonce, "nonce-123");
+        assert_eq!(challenge.extension().nonce, "nonce-123");
         assert!(parse(&headers, None).is_none());
     }
 
@@ -2242,9 +2568,10 @@ mod tests {
         })
         .to_string();
 
-        let challenge = parse_siwx_auth(&[], Some(&body)).unwrap();
+        let challenge =
+            parse_siwx_auth(&[], Some(&body), "https://api.example.com/v1/test").unwrap();
 
-        assert_eq!(challenge.extension.nonce, "nonce-from-body");
+        assert_eq!(challenge.extension().nonce, "nonce-from-body");
     }
 
     #[test]
@@ -2285,9 +2612,10 @@ mod tests {
 
         // sign-in-with-x is surfaced even when payment options coexist, so a
         // funded wallet can prefer spending credits over paying.
-        let siwx = parse_siwx_auth(&headers, None).expect("siwx challenge present");
-        assert_eq!(siwx.extension.nonce, "nonce-123");
-        assert!(parse(&headers, None).unwrap().siwx.is_some());
+        let siwx = parse_siwx_auth(&headers, None, "https://api.example.com/v1/test")
+            .expect("siwx challenge present");
+        assert_eq!(siwx.extension().nonce, "nonce-123");
+        assert!(parse(&headers, None).is_some());
     }
 
     #[test]
@@ -2324,7 +2652,7 @@ mod tests {
         let challenge = parse(&headers, None).unwrap();
 
         assert_eq!(challenge.requirements.amount, "10000");
-        assert!(challenge.siwx.is_none());
+        assert!(parse_siwx_auth(&headers, None, "https://api.example.com/").is_none());
     }
 
     #[test]
@@ -2358,50 +2686,59 @@ mod tests {
     }
 
     #[test]
-    fn build_siwx_header_signs_selected_chain() {
-        const TEST_KEYPAIR_BYTES: [u8; 64] = [
-            41, 99, 180, 88, 51, 57, 48, 80, 61, 63, 219, 75, 176, 49, 116, 254, 227, 176, 196,
-            204, 122, 47, 166, 133, 155, 252, 217, 0, 253, 17, 49, 143, 47, 94, 121, 167, 195, 136,
-            72, 22, 157, 48, 77, 88, 63, 96, 57, 122, 181, 243, 236, 188, 241, 134, 174, 224, 100,
-            246, 17, 170, 104, 17, 151, 48,
-        ];
-        let signer =
-            pay_kit::x402::solana_keychain::memory::MemorySigner::from_bytes(&TEST_KEYPAIR_BYTES)
-                .unwrap();
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let extension = pay_kit::x402::siwx::SiwxExtension::new(
-            pay_kit::x402::siwx::SiwxExtensionInfo {
-                domain: "api.example.com".to_string(),
-                uri: "https://api.example.com".to_string(),
-                statement: Some("Sign in to pay.".to_string()),
-                version: "1".to_string(),
-                nonce: "nonce-123".to_string(),
-                issued_at: "2026-04-27T00:00:00Z".to_string(),
-                expiration_time: None,
-                not_before: None,
-                request_id: None,
-                resources: None,
-            },
-            pay_kit::x402::siwx::default_solana_siwx_chains(),
-        );
-        let challenge = Challenge {
-            x402_version: X402_VERSION_V2,
-            requirements: sample_requirements(),
-            siwx: Some(extension),
-            extensions: None,
+    fn siwx_challenge_binds_to_the_resource_origin() {
+        let extension = |domain: &str, uri: &str| {
+            pay_kit::x402::siwx::SiwxExtension::new(
+                pay_kit::x402::siwx::SiwxExtensionInfo {
+                    domain: domain.to_string(),
+                    uri: uri.to_string(),
+                    statement: None,
+                    version: "1".to_string(),
+                    nonce: "nonce".to_string(),
+                    issued_at: "2026-04-27T00:00:00Z".to_string(),
+                    expiration_time: None,
+                    not_before: None,
+                    request_id: None,
+                    resources: None,
+                },
+                pay_kit::x402::siwx::default_solana_siwx_chains(),
+            )
         };
-
-        let (header_name, header_value) = build_siwx_header(&challenge, &signer, "devnet", &rt)
-            .unwrap()
-            .unwrap();
-        let payload = pay_kit::x402::siwx::parse_siwx_header(&header_value).unwrap();
-
-        assert_eq!(header_name, SIGN_IN_WITH_X_HEADER);
-        assert_eq!(payload.chain_id, SOLANA_DEVNET);
-        assert!(pay_kit::x402::siwx::verify_siwx_payload(&payload).unwrap());
+        let resource = "https://api.example.com/v1/data?q=1";
+        for (domain, uri) in [
+            ("api.example.com", "https://api.example.com"),
+            ("api.example.com:443", "https://api.example.com/login"),
+            ("API.example.com", "https://api.example.com:443/"),
+        ] {
+            assert!(
+                SiwxAuthChallenge::for_resource(extension(domain, uri), resource).is_ok(),
+                "{domain} {uri}"
+            );
+        }
+        for (domain, uri) in [
+            ("victim.example", "https://victim.example"),
+            ("api.example.com", "https://victim.example"),
+            ("victim.example", "https://api.example.com"),
+            ("api.example.com", "http://api.example.com"),
+            ("api.example.com:8443", "https://api.example.com"),
+            ("evil@api.example.com", "https://api.example.com"),
+            ("api.example.com/path", "https://api.example.com"),
+            ("api.example.com/", "https://api.example.com"),
+            ("", "https://api.example.com"),
+            ("api.example.com", "not a url"),
+        ] {
+            assert!(
+                SiwxAuthChallenge::for_resource(extension(domain, uri), resource).is_err(),
+                "{domain} {uri}"
+            );
+        }
+        assert!(
+            SiwxAuthChallenge::for_resource(
+                extension("api.example.com", "https://api.example.com"),
+                "not a url"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2429,8 +2766,8 @@ mod tests {
         let mut file = AccountsFile::default();
         file.upsert("devnet", "default", account);
         let store = MemoryAccountsStore::with_file(file);
-        let challenge = SiwxAuthChallenge {
-            extension: pay_kit::x402::siwx::SiwxExtension::new(
+        let challenge = SiwxAuthChallenge::for_resource(
+            pay_kit::x402::siwx::SiwxExtension::new(
                 pay_kit::x402::siwx::SiwxExtensionInfo {
                     domain: "api.example.com".to_string(),
                     uri: "https://api.example.com".to_string(),
@@ -2445,7 +2782,9 @@ mod tests {
                 },
                 pay_kit::x402::siwx::default_solana_siwx_chains(),
             ),
-        };
+            "https://api.example.com/",
+        )
+        .unwrap();
 
         let built = build_siwx_auth_header(&challenge, &store, Some("devnet"), None, None).unwrap();
         let payload = pay_kit::x402::siwx::parse_siwx_header(&built.headers[0].1).unwrap();
@@ -2501,8 +2840,8 @@ mod tests {
             },
         );
         let store = MemoryAccountsStore::with_file(file);
-        let challenge = SiwxAuthChallenge {
-            extension: pay_kit::x402::siwx::SiwxExtension::new(
+        let challenge = SiwxAuthChallenge::for_resource(
+            pay_kit::x402::siwx::SiwxExtension::new(
                 pay_kit::x402::siwx::SiwxExtensionInfo {
                     domain: "merchant.example".to_string(),
                     uri: "https://merchant.example/data".to_string(),
@@ -2517,7 +2856,9 @@ mod tests {
                 },
                 pay_kit::x402::siwx::default_solana_siwx_chains(),
             ),
-        };
+            "https://merchant.example/data",
+        )
+        .unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         build_siwx_auth_header_with_override(
             &challenge,
@@ -2557,7 +2898,8 @@ mod tests {
             },
             vec![pay_kit::x402::siwx::SupportedChain::solana(SOLANA_MAINNET)],
         );
-        let challenge = SiwxAuthChallenge { extension };
+        let challenge =
+            SiwxAuthChallenge::for_resource(extension, "https://api.example.com/").unwrap();
         let store = MemoryAccountsStore::new();
 
         let err =
@@ -2586,7 +2928,6 @@ mod tests {
         let challenge = Challenge {
             x402_version: X402_VERSION_V2,
             requirements: sample_requirements(),
-            siwx: None,
             extensions: None,
         };
 
@@ -2608,7 +2949,6 @@ mod tests {
         let challenge = Challenge {
             x402_version: X402_VERSION_V2,
             requirements: sample_requirements(),
-            siwx: None,
             extensions: None,
         };
 
@@ -2627,7 +2967,6 @@ mod tests {
         let challenge = Challenge {
             x402_version: X402_VERSION_V2,
             requirements,
-            siwx: None,
             extensions: None,
         };
         let err = build_payment(&challenge, &store, None, Some("alice"), None).unwrap_err();
@@ -2658,7 +2997,6 @@ mod tests {
         let challenge = Challenge {
             x402_version: X402_VERSION_V2,
             requirements,
-            siwx: None,
             extensions: None,
         };
 
