@@ -116,7 +116,10 @@ Researched 2026-12-16 from each vendor's documentation; links are the sources.
   without MFA go in the dashboard, not the ZIP.
 - **Server:** RFC 9728 and 8414 metadata, PKCE S256, `resource` honoured as the
   token audience, RFC 9207 `iss` in the authorization response, and a
-  domain-verification token at `/.well-known/openai-apps-challenge`. Tool
+  domain-verification token at `/.well-known/openai-apps-challenge` on the
+  MCP host or a parent: pay.sh serves it (pay-web-ui, from the Vercel
+  variable `OPENAI_APPS_CHALLENGE_TOKEN`), with the portal's challenge base
+  URL set to `https://pay.sh`. Tool
   annotations (`readOnlyHint`, `destructiveHint`, `openWorldHint`) are scanned
   and checked by reviewers, and must be explicit booleans on every tool even
   where the MCP default says the same; every tool also states
@@ -240,6 +243,14 @@ Researched 2026-12-16 from each vendor's documentation; links are the sources.
   with no email or SMS code. Manual; no manifest format.
 - Meta AI Connectors (developer preview since 2026-09-24) takes applications
   in waves at [dev.meta.ai/products/connectors](http://dev.meta.ai/products/connectors).
+- The portal verifies the MCP host itself (no parent domain) by fetching
+  `https://mcp.pay.sh/.well-known/muse-challenge/<token>` and expecting
+  `muse-challenge=<token>`. pay-connect serves configured files under
+  `/.well-known/` from `PAY_CONNECT_WELL_KNOWN`, a JSON object of path to
+  contents kept in Doppler (`gateway-402`, `prd`) and passed by `deploy.sh`;
+  only configured paths answer, so no one else can verify the host for their
+  own account, and the OAuth metadata paths are reserved. OAuth: Muse
+  registers its own client (DCR) with the scope `mcp`.
 - Without a listing, a Muse user asks Muse to build a custom connector from the
   URL; whether its OAuth completes is untested.
 
@@ -248,6 +259,8 @@ Researched 2026-12-16 from each vendor's documentation; links are the sources.
 - `agent-plugins/pay/plugin.json`, `mcp.json`, `skills/`, `assets/logo.png`:
   the source.
 - `agent-plugins/build.mjs`: derivation, limits, artifacts.
+- `rust/crates/connect/src/well_known.rs`: the directories' verification
+  files served from `PAY_CONNECT_WELL_KNOWN`.
 - `.github/workflows/connectors.yml`: build, validate, release, registry.
 - `Justfile`: `just connectors sync|check|dist <dir>`; `just lint` runs `check`.
 - `rust/crates/mcp/src/server.rs`: each tool's `title` and annotations, which
@@ -309,8 +322,8 @@ Before any directory submission is worth making:
   ([ADR 0004](0004-connect-owner-signed-payments.md)); and the public wallet
   addresses and transactions on Solana.
 - **OAuth details for ChatGPT:** the authorization server metadata does not
-  advertise `authorization_response_iss_parameter_supported`; RFC 9207 `iss`
-  and the `/.well-known/openai-apps-challenge` token are unverified.
+  advertise `authorization_response_iss_parameter_supported`, and RFC 9207
+  `iss` is unverified.
 - **Reviewer accounts:** ChatGPT, Google and Muse require a test account that
   signs in without an emailed code; the Privy email-code sign-in needs a
   reviewer path.
