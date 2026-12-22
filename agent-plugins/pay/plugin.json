@@ -49,34 +49,34 @@
         "test_cases": {
           "positive": [
             {
-              "description": "Search the web",
-              "prompt": "Use Pay to search the web for 'best hiking trails near Denver' and show the top three results.",
-              "tools_triggered": "web_search",
-              "expected_behavior": "Call web_search once; the reviewer approves the payment, and ChatGPT returns three results with titles and links."
+              "description": "Discover what Pay offers",
+              "prompt": "What can I do with Pay?",
+              "tools_triggered": "list_catalog",
+              "expected_behavior": "Summarise the catalog's provider categories from the tool result without making a paid call."
             },
             {
-              "description": "Translate text",
-              "prompt": "Translate 'Where is the train station?' into Japanese with Pay.",
-              "tools_triggered": "translate_text",
-              "expected_behavior": "Call translate_text with target_language 'ja'; after the reviewer approves the payment, return the Japanese translation."
+              "description": "Find a provider for a task",
+              "prompt": "Find a paid API that can OCR a scanned invoice.",
+              "tools_triggered": "search_catalog",
+              "expected_behavior": "Return matching OCR providers with their endpoints and listed prices, and make no paid call."
             },
             {
-              "description": "Find places",
-              "prompt": "Find three well-rated coffee shops near the Louvre in Paris.",
-              "tools_triggered": "find_places",
-              "expected_behavior": "Call find_places once; after approval, list three places with their addresses and ratings."
-            },
-            {
-              "description": "Validate an address",
-              "prompt": "Is '1600 Amphitheatre Pkwy, Mountain View, CA' a complete, valid postal address?",
-              "tools_triggered": "validate_address",
-              "expected_behavior": "Call validate_address; after approval, report the standardized address and whether it was verified."
+              "description": "Inspect a provider",
+              "prompt": "Show me the endpoints and prices of the first OCR provider you found.",
+              "tools_triggered": "search_catalog, get_catalog_entry",
+              "expected_behavior": "List the provider's endpoints with their prices as returned by the catalog."
             },
             {
               "description": "Check the balance",
               "prompt": "What is my Pay balance?",
               "tools_triggered": "get_balance",
-              "expected_behavior": "Report the test account's balance without making a paid call."
+              "expected_behavior": "Report the test account's stablecoin balance."
+            },
+            {
+              "description": "Make a paid call with approval",
+              "prompt": "Use Pay to run a web search for 'best hiking trails near Denver' and show the top three results.",
+              "tools_triggered": "search_catalog, curl",
+              "expected_behavior": "State the provider and price, ask the reviewer to approve the payment with their passkey on connect.pay.sh, and once approved return the search results."
             }
           ],
           "negative": [

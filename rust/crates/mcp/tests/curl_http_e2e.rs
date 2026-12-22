@@ -50,10 +50,6 @@ impl PayContext for TestContext {
     fn curl_reach(&self, _: &RequestContext<RoleServer>) -> pay_mcp::CurlReach {
         pay_mcp::CurlReach::AnyUrl
     }
-
-    fn tool_surface(&self, _: &RequestContext<RoleServer>) -> pay_mcp::ToolSurface {
-        pay_mcp::ToolSurface::Router
-    }
 }
 
 const WORKER_CASE: &str = "PAY_MCP_HTTP_TEST_CASE";
