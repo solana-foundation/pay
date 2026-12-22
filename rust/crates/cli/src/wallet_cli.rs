@@ -18,6 +18,9 @@ const REVIEW_APP_URL: &str = "https://app.agents.ledger.com/";
 const LIST_TIMEOUT: Duration = Duration::from_secs(15);
 const SEND_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_ERROR_CHARS: usize = 500;
+/// The most `wallet-cli` may print on one stream. Its replies are a few
+/// kilobytes of JSON; this leaves ample room for many profiles and accounts.
+const OUTPUT_BYTES_MAX: usize = 1024 * 1024;
 const POLL: Duration = Duration::from_millis(20);
 /// How long to keep reading after the child exits, for output a process it
 /// left behind still holds open.
@@ -287,13 +290,16 @@ impl WalletCli {
         &self,
         args: &[String],
         timeout: Duration,
-        timeout_note: &str,
+        unknown_result_note: &str,
     ) -> Result<T, String> {
         let command = args[..2].join(" ");
         let output = self.run(args, timeout).map_err(|error| match error {
             RunError::TimedOut => format!(
-                "`wallet-cli {command}` timed out after {}s.{timeout_note}",
+                "`wallet-cli {command}` timed out after {}s.{unknown_result_note}",
                 timeout.as_secs()
+            ),
+            RunError::TooMuchOutput => format!(
+                "`wallet-cli {command}` printed more than {OUTPUT_BYTES_MAX} bytes.{unknown_result_note}"
             ),
             RunError::Io(error) => format!("Failed to run {}: {error}", self.program.display()),
         })?;
@@ -312,8 +318,11 @@ impl WalletCli {
                 });
             return Err(format!("`wallet-cli {command}` failed: {message}"));
         }
-        serde_json::from_slice(&output.stdout)
-            .map_err(|error| format!("`wallet-cli {command}` printed unexpected output: {error}"))
+        serde_json::from_slice(&output.stdout).map_err(|error| {
+            format!(
+                "`wallet-cli {command}` printed unexpected output: {error}.{unknown_result_note}"
+            )
+        })
     }
 
     fn run(&self, args: &[String], timeout: Duration) -> Result<RunOutput, RunError> {
@@ -356,10 +365,14 @@ impl WalletCli {
         while !(stdout.is_finished() && stderr.is_finished()) && Instant::now() < stop {
             std::thread::sleep(POLL);
         }
+        let (stdout, stderr) = (stdout.take(), stderr.take());
+        if stdout.len().max(stderr.len()) > OUTPUT_BYTES_MAX {
+            return Err(RunError::TooMuchOutput);
+        }
         Ok(RunOutput {
             success: status.success(),
-            stdout: stdout.take(),
-            stderr: stderr.take(),
+            stdout,
+            stderr,
         })
     }
 }
@@ -438,6 +451,7 @@ fn env_non_empty(name: &str) -> Option<String> {
 
 enum RunError {
     TimedOut,
+    TooMuchOutput,
     Io(std::io::Error),
 }
 
@@ -473,7 +487,10 @@ impl Drain {
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let sink = bytes.clone();
         let reader = std::thread::spawn(move || {
-            let Some(mut pipe) = pipe else { return };
+            let Some(pipe) = pipe else { return };
+            // One byte past the limit tells a full reply from a cut one.
+            // Reading stops there and closes the pipe, which ends the child.
+            let mut pipe = pipe.take(OUTPUT_BYTES_MAX as u64 + 1);
             let mut chunk = [0; 8192];
             loop {
                 match pipe.read(&mut chunk) {
@@ -763,6 +780,27 @@ mod tests {
         let cli = fake(&dir, "not json", 0);
         let err = cli.enrolled_profiles().unwrap_err();
         assert!(err.contains("unexpected output"), "{err}");
+    }
+
+    #[test]
+    fn refuses_output_past_the_limit() {
+        let printing = |bytes: usize| {
+            let dir = tempfile::tempdir().unwrap();
+            let program = dir.path().join("wallet-cli");
+            let script = format!("#!/bin/sh\nprintf '{{}}'\nyes '' | head -c {}\n", bytes - 2);
+            install_fake_program(&program, &script);
+            WalletCli::at(program).run_json::<serde_json::Value>(
+                &args(&["agent-intent", "send"]),
+                Duration::from_secs(20),
+                " Check the app.",
+            )
+        };
+        let err = printing(OUTPUT_BYTES_MAX + 1).unwrap_err();
+        assert!(err.contains("printed more than"), "{err}");
+        assert!(err.ends_with(" Check the app."), "{err}");
+
+        // Control: a reply of exactly the limit is read whole.
+        assert_eq!(printing(OUTPUT_BYTES_MAX).unwrap(), serde_json::json!({}));
     }
 
     #[test]
