@@ -1,6 +1,6 @@
 import { SOL_DECIMALS, SOLANA_PROTOCOL } from './constants.js';
 import type { Amount, Label, Memo, Message, Recipient, References, SPLToken } from './types.js';
-import { AmountError, amountErrorMessage, DecimalAmount } from './utils/amount.js';
+import { AmountError, amountErrorMessage, DecimalAmount, EXACT_SIGNIFICANT_DIGITS_MAX } from './utils/amount.js';
 import { normalizeReferences } from './utils/reference.js';
 
 /**
@@ -114,8 +114,9 @@ function encodeTransferRequestURL({
 }
 
 /**
- * SOL amounts are held to SOL's decimals. SPL mint decimals aren't known here, so float noise past SOL's decimals is
- * removed and any other amount is encoded exactly, leaving the mint's limit to the wallet.
+ * SOL amounts are held to SOL's decimals. SPL mint decimals aren't known here, so an amount that is a written decimal
+ * is encoded exactly, whatever its decimals, and only float noise is removed, past SOL's decimals. The mint's limit is
+ * left to the wallet.
  */
 function encodeAmount(amount: Amount, splToken: SPLToken | undefined): string {
     try {
@@ -127,6 +128,8 @@ function encodeAmount(amount: Amount, splToken: SPLToken | undefined): string {
 }
 
 function splTokenAmount(amount: Amount): DecimalAmount {
+    const exact = DecimalAmount.fromNumber(amount);
+    if (exact.significantDigits() <= EXACT_SIGNIFICANT_DIGITS_MAX) return exact;
     try {
         return DecimalAmount.fromNumberAt(amount, SOL_DECIMALS);
     } catch (error) {

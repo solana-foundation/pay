@@ -1,6 +1,13 @@
 const U64_MAX = 2n ** 64n - 1n;
 const NOISE_BASE_UNIT_FRACTION = 1e-3;
 const NOISE_ULPS = 64;
+/**
+ * A `number` holds every decimal of up to 15 significant digits exactly, so an amount whose shortest form is that short
+ * is the decimal that was written. Float arithmetic noise shows up as 16 or 17 digits.
+ *
+ * @internal
+ */
+export const EXACT_SIGNIFICANT_DIGITS_MAX = 15;
 
 /** @internal */
 export class AmountError extends Error {
@@ -88,6 +95,11 @@ export class DecimalAmount {
         const baseUnits = this.units * 10n ** BigInt(decimals - this.scale);
         if (baseUnits > U64_MAX) throw new AmountError('invalid', 'Amount exceeds u64');
         return baseUnits;
+    }
+
+    /** Digits from the first to the last non-zero one: `0.30000000000000004` has 17, `1000` has 1. */
+    significantDigits(): number {
+        return this.units.toString().replace(/^0+/, '').replace(/0+$/, '').length;
     }
 
     toNumber(): number {

@@ -89,6 +89,9 @@ describe('encodeURL', () => {
             [1.0000000001, '1.0000000001'],
             [1e-10, '0.0000000001'],
             [10 / 3, '3.3333333333333335'],
+            // 15 significant digits, so not float noise, even though it is within float tolerance of 9 decimals.
+            [65536.1234567891, '65536.1234567891'],
+            [1.12345678901234, '1.12345678901234'],
         ])('encodes a token amount %p with more than 9 decimal places exactly', (amount, expected) => {
             const recipient = address('mvines9iiHiQTysrwkJjGf2gb9Ex9jXJX8ns3qwf2kN');
             const splToken = address('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v');
