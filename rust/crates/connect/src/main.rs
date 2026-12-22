@@ -187,7 +187,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .level(tracing::Level::INFO)
                 .latency_unit(tower_http::LatencyUnit::Millis),
         );
-    let app = pay_connect::router(state).layer(trace);
+    // A malformed configuration stops the deploy rather than serving nothing.
+    let well_known = pay_connect::well_known::WellKnownFiles::parse(
+        std::env::var(pay_connect::well_known::WELL_KNOWN_ENV)
+            .ok()
+            .as_deref(),
+    )?;
+    info!(files = well_known.len(), "well-known files configured");
+    let app = pay_connect::router(state)
+        .merge(well_known.routes())
+        .layer(trace);
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
