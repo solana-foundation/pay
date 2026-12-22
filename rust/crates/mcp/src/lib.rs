@@ -8,6 +8,7 @@ pub mod permissions;
 pub mod policy;
 mod server;
 mod tools;
+mod topup;
 
 pub use auth::ElicitationAuth;
 pub use context::{
@@ -26,6 +27,8 @@ pub use server::PayMcp;
 pub struct McpOptions {
     /// Optional fail-closed payment permissions for this MCP process.
     pub permissions: Option<McpPermissions>,
+    /// Ways to top up beyond those every server has.
+    pub topups: Vec<std::sync::Arc<dyn pay_topup::TopupFlow>>,
 }
 
 /// Start the MCP server on stdio.
@@ -50,7 +53,11 @@ pub async fn run_server(opts: &McpOptions) -> Result<(), String> {
     let (server_input, feeder) = tokio::io::duplex(64 * 1024);
     let stdin_forwarder = tokio::spawn(forward_compatible_stdio(tokio::io::stdin(), feeder));
     let context = LocalContext::new().with_permissions(opts.permissions.clone());
-    let service = PayMcp::with_context(std::sync::Arc::new(context))
+    let mut server = PayMcp::with_context(std::sync::Arc::new(context));
+    for flow in &opts.topups {
+        server = server.with_topup(flow.clone());
+    }
+    let service = server
         .serve((server_input, tokio::io::stdout()))
         .await
         .inspect_err(|e| {

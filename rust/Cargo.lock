@@ -5016,6 +5016,7 @@ dependencies = [
  "pay-mcp",
  "pay-pdb",
  "pay-proxy",
+ "pay-topup",
  "pay-types",
  "pyroscope",
  "pyroscope_pprofrs",
@@ -5376,6 +5377,7 @@ dependencies = [
  "mime_guess",
  "pay-core",
  "pay-keystore",
+ "pay-topup",
  "pay-types",
  "qrcode",
  "reqwest 0.12.28",
@@ -5438,6 +5440,18 @@ dependencies = [
  "solana-pay-kit",
  "solana-pubkey 3.0.0",
  "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "pay-topup"
+version = "0.30.0"
+dependencies = [
+ "libc",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tracing",
 ]
 
