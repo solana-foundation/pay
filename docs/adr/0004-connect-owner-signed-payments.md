@@ -84,7 +84,10 @@ Through the MCP connector:
 
 1. A tool call reaches `CloudContext::scope`, which builds one
    `OwnerSigner` for the call and registers it as the signer of the tenant's
-   account (`pay-core`, the `delegated` backend).
+   account (`pay-core`, the `delegated` backend). For a Claude connection
+   the scope also limits `curl` to APIs in Pay's catalog
+   ([ADR 0005](0005-connector-distribution.md)); any other URL is refused
+   before a payment is built.
 2. pay builds the payment. Its approval gate (`OwnerApproval`) accepts a
    single payment and records what it is for; everything else is refused
    before anything is built.

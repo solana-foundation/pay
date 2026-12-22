@@ -590,6 +590,7 @@ mod tests {
             payment_permissions: None,
             local_files: None,
             outbound_policy: pay_core::client::fetch::OutboundPolicy::PublicInternetOnly,
+            curl_reach: crate::context::CurlReach::AnyUrl,
         }
     }
 
