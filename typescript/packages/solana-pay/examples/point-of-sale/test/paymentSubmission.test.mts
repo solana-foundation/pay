@@ -129,6 +129,32 @@ describe('startSubmission', () => {
         assert.equal(signatures, 1);
     });
 
+    it('lets an invoice cancelled during preparation stop before the wallet opens', async () => {
+        let walletPrompts = 0;
+        let preparationDone: () => void = () => {};
+        const preparation = new Promise<void>(resolve => {
+            preparationDone = resolve;
+        });
+        const submission = startSubmission('reference', async isCancelled => {
+            await preparation;
+            if (isCancelled()) throw new Error('cancelled before signing');
+            walletPrompts += 1;
+            return PAYMENT;
+        });
+        submission.cancel();
+        preparationDone();
+        await assert.rejects(submission.signed, /cancelled before signing/);
+        assert.equal(walletPrompts, 0);
+    });
+
+    it('signs an invoice that is not cancelled', async () => {
+        const submission = startSubmission('reference', async isCancelled => {
+            assert.equal(isCancelled(), false);
+            return PAYMENT;
+        });
+        assert.equal(await submission.signed, PAYMENT);
+    });
+
     it('refuses a submission without a reference', () => {
         assert.throws(() => startSubmission('', async () => PAYMENT), /invariant/);
     });

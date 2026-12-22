@@ -29,7 +29,13 @@ import { useNavigateWithQuery } from '../../hooks/useNavigateWithQuery';
 import { PaymentContext, PaymentStatus } from '../../hooks/usePayment';
 import { Confirmations } from '../../types';
 import { DEVNET_ENDPOINT } from '../../utils/constants';
-import { InvoiceSubmission, sendUntilAccepted, SignedPayment, startSubmission } from '../../utils/paymentSubmission';
+import {
+    InvoiceCancelledError,
+    InvoiceSubmission,
+    sendUntilAccepted,
+    SignedPayment,
+    startSubmission,
+} from '../../utils/paymentSubmission';
 
 export interface PaymentProviderProps {
     children: ReactNode;
@@ -118,6 +124,7 @@ export const PaymentProvider: FC<PaymentProviderProps> = ({ children }) => {
         setReference(undefined);
         setSignature(undefined);
         setSubmissionError(undefined);
+        submissionRef.current?.cancel();
         submissionRef.current = undefined;
         setStatus(PaymentStatus.New);
         setConfirmations(0);
@@ -133,6 +140,9 @@ export const PaymentProvider: FC<PaymentProviderProps> = ({ children }) => {
         }
     }, [status, reference, navigate]);
 
+    // Leaving the point of sale abandons the invoice, like Cancel does.
+    useEffect(() => () => submissionRef.current?.cancel(), []);
+
     // If there's a connected wallet, have it sign this invoice's payment once, then send those same bytes. The
     // signature is kept across effect restarts, so a re-render, a wallet event or a failed send can never produce a
     // second, different payment for the same invoice.
@@ -141,8 +151,8 @@ export const PaymentProvider: FC<PaymentProviderProps> = ({ children }) => {
         let cancelled = false;
 
         if (submissionRef.current?.reference !== reference) {
-            submissionRef.current = startSubmission(reference, () =>
-                signPayment(rpc, url, address(walletAddress), txSigner),
+            submissionRef.current = startSubmission(reference, (isCancelled) =>
+                signPayment(rpc, url, address(walletAddress), txSigner, isCancelled),
             );
         }
         const submission = submissionRef.current;
@@ -152,6 +162,7 @@ export const PaymentProvider: FC<PaymentProviderProps> = ({ children }) => {
             try {
                 payment = await submission.signed;
             } catch (error) {
+                if (error instanceof InvoiceCancelledError) return;
                 console.error(error);
                 if (!cancelled) setSubmissionError('The wallet did not sign this payment. Start over to try again.');
                 return;
@@ -303,6 +314,7 @@ async function signPayment(
     url: URL,
     walletAddress: Address,
     signer: WalletSigner,
+    isCancelled: () => boolean,
 ): Promise<SignedPayment> {
     const request = parseURL(url);
     let compiled: ReturnType<typeof compileTransaction>;
@@ -324,6 +336,8 @@ async function signPayment(
             ),
         );
     }
+    // Preparation awaits the network; the customer may have cancelled meanwhile.
+    if (isCancelled()) throw new InvoiceCancelledError('The invoice was cancelled before signing');
     const [signed] = await signer.modifyAndSignTransactions([compiled]);
     const { lifetimeToken } = getCompiledTransactionMessageDecoder().decode(signed.messageBytes);
     return { wire: getBase64EncodedWireTransaction(signed), blockhash: lifetimeToken };

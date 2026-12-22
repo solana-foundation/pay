@@ -22,6 +22,13 @@ export interface SignedPayment {
 export interface InvoiceSubmission {
     readonly reference: string;
     readonly signed: Promise<SignedPayment>;
+    /** Abandon the invoice: a signature not yet requested never will be. */
+    cancel(): void;
+}
+
+/** Thrown by a signer that finds its invoice abandoned before it opens the wallet. */
+export class InvoiceCancelledError extends Error {
+    name = 'InvoiceCancelledError';
 }
 
 /** `expired`: the transaction can no longer land. `gave-up`: its fate is unknown after every allowed send. */
@@ -37,11 +44,22 @@ export interface SendHooks {
 
 /**
  * Start an invoice's payment by asking the wallet to sign once. A rejected or failed signature is not retried: the
- * customer starts over, so the wallet never prompts twice for the same invoice.
+ * customer starts over, so the wallet never prompts twice for the same invoice. `sign` checks `isCancelled` right
+ * before it opens the wallet, so an invoice abandoned while its transaction is prepared never prompts.
  */
-export function startSubmission(reference: string, sign: () => Promise<SignedPayment>): InvoiceSubmission {
+export function startSubmission(
+    reference: string,
+    sign: (isCancelled: () => boolean) => Promise<SignedPayment>,
+): InvoiceSubmission {
     if (reference.length === 0) throw new Error('invariant: an invoice submission needs its reference');
-    return { reference, signed: sign() };
+    let isCancelled = false;
+    return {
+        reference,
+        signed: sign(() => isCancelled),
+        cancel: () => {
+            isCancelled = true;
+        },
+    };
 }
 
 /**
