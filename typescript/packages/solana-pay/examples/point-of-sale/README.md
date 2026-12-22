@@ -76,6 +76,14 @@ open "https://localhost:3001/new?recipient=11111111111111111111111111111111&labe
 
 You may need to accept a locally signed SSL certificate to open the page.
 
+### Run the tests
+
+The payment submission tests use Node's own runner and need no install, but they need Node.js 22.18 or later, which runs TypeScript directly:
+
+```shell
+npm test
+```
+
 ## Accepting USDC on Mainnet
 Import the Mainnet endpoint, along with USDC's mint address and icon in the [`client/components/pages/App.tsx`](https://github.com/solana-labs/solana-pay/blob/master/examples/point-of-sale/src/client/components/pages/App.tsx) file.
 ```tsx
