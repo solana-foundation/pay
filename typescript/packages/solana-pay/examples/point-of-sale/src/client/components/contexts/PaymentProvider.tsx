@@ -9,7 +9,7 @@ import {
     ValidateTransferError,
 } from '@solana/pay';
 import { useAccount, useKitTransactionSigner } from '@solana/connector/react';
-import type { Address, Base64EncodedWireTransaction, Rpc, Signature, SolanaRpcApi } from '@solana/kit';
+import type { Address, Blockhash, Rpc, Signature, SolanaRpcApi } from '@solana/kit';
 import {
     address,
     createSolanaRpc,
@@ -20,6 +20,7 @@ import {
     compileTransaction,
     generateKeyPairSigner,
     getBase64EncodedWireTransaction,
+    getCompiledTransactionMessageDecoder,
 } from '@solana/kit';
 import { useRouter } from 'next/router';
 import React, { FC, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -28,7 +29,7 @@ import { useNavigateWithQuery } from '../../hooks/useNavigateWithQuery';
 import { PaymentContext, PaymentStatus } from '../../hooks/usePayment';
 import { Confirmations } from '../../types';
 import { DEVNET_ENDPOINT } from '../../utils/constants';
-import { InvoiceSubmission, sendUntilAccepted, startSubmission } from '../../utils/paymentSubmission';
+import { InvoiceSubmission, sendUntilAccepted, SignedPayment, startSubmission } from '../../utils/paymentSubmission';
 
 export interface PaymentProviderProps {
     children: ReactNode;
@@ -147,21 +148,24 @@ export const PaymentProvider: FC<PaymentProviderProps> = ({ children }) => {
         const submission = submissionRef.current;
 
         const run = async () => {
-            let wire: Base64EncodedWireTransaction;
+            let payment: SignedPayment;
             try {
-                wire = await submission.signed;
+                payment = await submission.signed;
             } catch (error) {
                 console.error(error);
                 if (!cancelled) setSubmissionError('The wallet did not sign this payment. Start over to try again.');
                 return;
             }
-            const outcome = await sendUntilAccepted(
-                wire,
-                (wire) => rpc.sendTransaction(wire, { encoding: 'base64' }).send(),
-                () => cancelled,
-                (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
-            );
-            if (outcome === 'expired' && !cancelled) {
+            const outcome = await sendUntilAccepted(payment, {
+                send: (wire) => rpc.sendTransaction(wire, { encoding: 'base64' }).send(),
+                isCancelled: () => cancelled,
+                isExpired: (blockhash) => isBlockhashExpired(rpc, blockhash),
+                sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
+            });
+            if (cancelled) return;
+            if (outcome === 'expired') {
+                setSubmissionError('This payment expired before the network accepted it. Start over to try again.');
+            } else if (outcome === 'gave-up') {
                 setSubmissionError(
                     'The network did not accept this payment. Check your wallet before starting another payment.',
                 );
@@ -299,7 +303,7 @@ async function signPayment(
     url: URL,
     walletAddress: Address,
     signer: WalletSigner,
-): Promise<Base64EncodedWireTransaction> {
+): Promise<SignedPayment> {
     const request = parseURL(url);
     let compiled: ReturnType<typeof compileTransaction>;
     if ('link' in request) {
@@ -321,5 +325,20 @@ async function signPayment(
         );
     }
     const [signed] = await signer.modifyAndSignTransactions([compiled]);
-    return getBase64EncodedWireTransaction(signed);
+    const { lifetimeToken } = getCompiledTransactionMessageDecoder().decode(signed.messageBytes);
+    return { wire: getBase64EncodedWireTransaction(signed), blockhash: lifetimeToken };
+}
+
+/** Whether a blockhash can no longer land a transaction. */
+async function isBlockhashExpired(rpc: Rpc<SolanaRpcApi>, blockhash: string): Promise<boolean> {
+    try {
+        const { value: isValid } = await rpc
+            .isBlockhashValid(blockhash as Blockhash, { commitment: 'processed' })
+            .send();
+        return !isValid;
+    } catch (error) {
+        // An unreachable node cannot confirm expiry, so sending continues until RESEND_ATTEMPTS_MAX.
+        console.warn('Could not check the blockhash', error);
+        return false;
+    }
 }

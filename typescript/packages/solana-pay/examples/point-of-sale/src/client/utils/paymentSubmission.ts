@@ -7,52 +7,61 @@ import type { Base64EncodedWireTransaction } from '@solana/kit';
 export const RESEND_INTERVAL_MS = 2_000;
 
 /**
- * A blockhash expires after 150 slots, about a minute. 45 sends 2 seconds apart cover 90 seconds, so sending stops
- * only once the transaction can no longer land.
+ * Sending normally stops when the blockhash expires, after 150 blocks or about a minute. This cap, 5 minutes of sends,
+ * only ends sending when expiry cannot be confirmed, such as while the RPC node stays unreachable.
  */
-export const RESEND_ATTEMPTS_MAX = 45;
+export const RESEND_ATTEMPTS_MAX = 150;
+
+/** An invoice's one signed transaction and the blockhash that bounds its lifetime. */
+export interface SignedPayment {
+    readonly wire: Base64EncodedWireTransaction;
+    readonly blockhash: string;
+}
 
 /** One invoice's payment: it is signed once, and every later attempt reuses that signature. */
 export interface InvoiceSubmission {
     readonly reference: string;
-    readonly signed: Promise<Base64EncodedWireTransaction>;
+    readonly signed: Promise<SignedPayment>;
 }
 
-export type SendOutcome = 'accepted' | 'cancelled' | 'expired';
+/** `expired`: the transaction can no longer land. `gave-up`: its fate is unknown after every allowed send. */
+export type SendOutcome = 'accepted' | 'cancelled' | 'expired' | 'gave-up';
+
+export interface SendHooks {
+    send: (wire: Base64EncodedWireTransaction) => Promise<unknown>;
+    isCancelled: () => boolean;
+    /** Whether the blockhash can no longer land a transaction. `false` when that cannot be determined. */
+    isExpired: (blockhash: string) => Promise<boolean>;
+    sleep: (milliseconds: number) => Promise<void>;
+}
 
 /**
  * Start an invoice's payment by asking the wallet to sign once. A rejected or failed signature is not retried: the
  * customer starts over, so the wallet never prompts twice for the same invoice.
  */
-export function startSubmission(
-    reference: string,
-    sign: () => Promise<Base64EncodedWireTransaction>,
-): InvoiceSubmission {
+export function startSubmission(reference: string, sign: () => Promise<SignedPayment>): InvoiceSubmission {
     if (reference.length === 0) throw new Error('invariant: an invoice submission needs its reference');
     return { reference, signed: sign() };
 }
 
 /**
- * Send one signed transaction until an RPC node accepts it, the caller cancels, or its blockhash has expired. Never
- * signs: a failed send may still have landed, and a second signature would charge the customer twice.
+ * Send one signed transaction until an RPC node accepts it, the caller cancels, or its blockhash expires. Never signs:
+ * a failed send may still have landed, and a second signature would charge the customer twice.
  */
-export async function sendUntilAccepted(
-    wire: Base64EncodedWireTransaction,
-    send: (wire: Base64EncodedWireTransaction) => Promise<unknown>,
-    isCancelled: () => boolean,
-    sleep: (milliseconds: number) => Promise<void>,
-): Promise<SendOutcome> {
-    if (wire.length === 0) throw new Error('invariant: a signed transaction is never empty');
+export async function sendUntilAccepted(payment: SignedPayment, hooks: SendHooks): Promise<SendOutcome> {
+    if (payment.wire.length === 0) throw new Error('invariant: a signed transaction is never empty');
+    if (payment.blockhash.length === 0) throw new Error('invariant: a signed transaction names its blockhash');
     for (let attempt = 1; attempt <= RESEND_ATTEMPTS_MAX; attempt++) {
-        if (isCancelled()) return 'cancelled';
+        if (hooks.isCancelled()) return 'cancelled';
         try {
-            await send(wire);
+            await hooks.send(payment.wire);
             return 'accepted';
         } catch (error) {
             // Expected while the RPC node is unreachable or still behind; the same bytes are sent again.
             console.warn(`Send attempt ${attempt} of ${RESEND_ATTEMPTS_MAX} failed`, error);
         }
-        if (attempt < RESEND_ATTEMPTS_MAX) await sleep(RESEND_INTERVAL_MS);
+        if (await hooks.isExpired(payment.blockhash)) return 'expired';
+        if (attempt < RESEND_ATTEMPTS_MAX) await hooks.sleep(RESEND_INTERVAL_MS);
     }
-    return isCancelled() ? 'cancelled' : 'expired';
+    return hooks.isCancelled() ? 'cancelled' : 'gave-up';
 }
