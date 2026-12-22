@@ -2042,6 +2042,7 @@ async fn start_x402_server(
         description: Some("Echo".to_string()),
         max_age: Some(60),
         fee_payer_key: fee_payer.as_ref().map(|s| s.pubkey().to_string()),
+        payment_identifier: pay_kit::x402::server::PaymentIdentifierPolicy::NotAdvertised,
     })
     .unwrap();
     let state = X402TestState {
