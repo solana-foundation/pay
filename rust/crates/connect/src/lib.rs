@@ -48,6 +48,7 @@ pub mod store;
 pub mod tenants;
 #[cfg(feature = "mcp")]
 pub mod wallet_api;
+pub mod well_known;
 
 const DEFAULT_PAGES_URL: &str = "https://pay.sh";
 
