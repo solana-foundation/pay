@@ -1397,6 +1397,9 @@ impl<S: PaymentState> PaymentGate<S> {
             .await
         {
             Ok(open) => {
+                // Each upto payment opens a sponsored channel whose rent waits
+                // for reclaim, so opens must be visible next to sessions'.
+                telemetry::record_payment_channel_opened_count("x402/upto");
                 let ceiling_usd: f64 = amount.parse().unwrap_or(0.0);
                 let settle_amount =
                     upto_settle_amount(metering::upto_min_usd(meter), ceiling_usd, open.max_amount);
@@ -2351,6 +2354,7 @@ pub async fn settle_upto<S: PaymentState>(
         Ok(settlement) => settlement,
         Err(message) => return unpaid(message),
     };
+    telemetry::record_payment_channel_closed_count("x402/upto");
     tracing::Span::current().record("tx_sig", settlement.transaction.as_str());
     if let Some(ui_amount) = amount_usd {
         telemetry::record_payment_collected(
