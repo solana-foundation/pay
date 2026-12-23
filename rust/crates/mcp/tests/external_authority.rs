@@ -2,7 +2,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use pay_core::accounts::{AccountsFile, AccountsStore, MemoryAccountsStore};
 use pay_mcp::{
-    ApprovalPolicy, CallScope, McpPermissions, PayContext, PayMcp, PermissionConfig,
+    ApprovalPolicy, CallScope, CurlReach, McpPermissions, PayContext, PayMcp, PermissionConfig,
     authority::{
         AuthorityBinding, AuthorityDecision, AuthorityUnavailable, SpendRequest, SpendingAuthority,
     },
@@ -147,6 +147,9 @@ impl Context {
     }
 }
 impl PayContext for Context {
+    fn curl_reach(&self, _: &RequestContext<RoleServer>) -> CurlReach {
+        CurlReach::AnyUrl
+    }
     fn scope(&self, _: &RequestContext<RoleServer>) -> Result<CallScope, rmcp::ErrorData> {
         Ok(CallScope {
             accounts: self.store.clone(),
@@ -157,6 +160,7 @@ impl PayContext for Context {
             payment_permissions: self.permissions.clone(),
             local_files: None,
             outbound_policy: self.outbound_policy,
+            curl_reach: CurlReach::AnyUrl,
         })
     }
     fn spending_authority(

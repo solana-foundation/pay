@@ -149,3 +149,14 @@ rust/crates/
 ├── pay-api-core/    # ATA derivation, RPC client, stablecoin registry, balance fetch
 └── pay-api/         # Axum bin: routing, YAML config (Figment), handlers, error mapping
 ```
+
+## Redemption overload protection
+
+The service builds or loads a shared Redis legacy index before becoming ready.
+Requests do not scan Helius history. Incomplete or missing index state fails
+closed; existing Redis claims still prevent duplicate payouts.
+
+Each replica admits four concurrent redemption requests. Overload returns HTTP
+503 with Retry-After: 30. The previous max_scan_pages setting is obsolete.
+See [redemption work limits](../../../docs/DESIGN.md#redemption-work-limits)
+for startup deadlines, checkpoints and recovery.

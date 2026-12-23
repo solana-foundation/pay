@@ -434,13 +434,6 @@ pub struct RedemptionConfig {
     #[serde(default = "default_helius_base")]
     pub helius_base: String,
 
-    /// Max history pages to walk on the Helius dedup scan. Only the end of
-    /// the hot wallet's history proves a code unused (redemptions predating
-    /// the Redis claim store live nowhere else), so a scan that cannot reach
-    /// it within this many pages fails closed.
-    #[serde(default)]
-    pub max_scan_pages: Option<usize>,
-
     /// A hot-wallet transaction signature at or after the moment the Redis
     /// claim store became authoritative. Every later payout holds a Redis
     /// claim, so the legacy history scan starts strictly before this
@@ -502,7 +495,6 @@ impl Default for RedemptionConfig {
             network: default_redemption_network(),
             solana_rpc_api_key: String::new(),
             helius_base: default_helius_base(),
-            max_scan_pages: None,
             legacy_scan_before_signature: None,
             claim_store_url: String::new(),
             codes: Vec::new(),
@@ -654,9 +646,6 @@ fn validate_redemption_config(redemption: &RedemptionConfig) -> Result<(), Strin
         return Err(
             "redemption.claim_store_url is required when redemption.enabled is true".into(),
         );
-    }
-    if redemption.max_scan_pages == Some(0) {
-        return Err("redemption.max_scan_pages must be greater than zero".into());
     }
     parse_legacy_scan_before_signature(redemption.legacy_scan_before_signature.as_deref())?;
     if redemption.codes.is_empty()

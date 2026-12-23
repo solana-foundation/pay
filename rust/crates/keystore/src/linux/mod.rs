@@ -114,9 +114,7 @@ fn polkit_action_for_intent(intent: &AuthIntent) -> &'static str {
         // A batch is "a series of payments" like a session budget; reuse the
         // same action plus the existing per-limit-bucket mapping rather than
         // installing a whole new policy action for `pay push`.
-        AuthIntent::AuthorizeBatch { limit, .. } => limit
-            .map(polkit_payment_limit_action)
-            .unwrap_or(POLKIT_ACTION_SESSION),
+        AuthIntent::AuthorizeBatch { limit, .. } => polkit_payment_limit_action(*limit),
         AuthIntent::CreateAccount(_) => POLKIT_ACTION_CREATE,
         AuthIntent::ImportAccount(_) => POLKIT_ACTION_IMPORT,
         AuthIntent::ExportAccount(_) => POLKIT_ACTION_EXPORT,
@@ -416,6 +414,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::UsdAmount;
+    use crate::auth::usd;
     use std::cell::{Cell, RefCell};
 
     #[test]
@@ -575,7 +575,7 @@ mod tests {
     fn payment_intents_use_payment_action() {
         assert_eq!(
             polkit_action_for_intent(&AuthIntent::authorize_payment(
-                "$0.05",
+                &usd("$0.05"),
                 "accessing API api.example.com"
             )),
             "sh.pay.authorize-payment-up-to-usd-005"
@@ -589,11 +589,17 @@ mod tests {
             POLKIT_ACTION_PAYMENT
         );
         assert_eq!(
-            polkit_action_for_intent(&AuthIntent::authorize_payment("$0.0501", "accessing API")),
+            polkit_action_for_intent(&AuthIntent::authorize_payment(
+                &usd("$0.0501"),
+                "accessing API"
+            )),
             "sh.pay.authorize-payment-up-to-usd-01"
         );
         assert_eq!(
-            polkit_action_for_intent(&AuthIntent::authorize_payment("$50.01", "accessing API")),
+            polkit_action_for_intent(&AuthIntent::authorize_payment(
+                &usd("$50.01"),
+                "accessing API"
+            )),
             "sh.pay.authorize-payment-above-usd-50"
         );
     }
@@ -630,7 +636,14 @@ mod tests {
     fn batch_intents_use_session_action_bucketed_by_limit() {
         assert_eq!(
             polkit_action_for_intent(&AuthIntent::authorize_batch(
-                "default", 10, "1.00", "1.00", "$0.05", "USDG", "mainnet", "a42f82c1",
+                "default",
+                10,
+                "1.00",
+                "1.00",
+                UsdAmount::from_minor_units(500),
+                "USDG",
+                "mainnet",
+                "a42f82c1",
             )),
             "sh.pay.authorize-payment-up-to-usd-005"
         );
@@ -638,14 +651,14 @@ mod tests {
             polkit_action_for_intent(&AuthIntent::authorize_batch(
                 "default",
                 10,
-                "1.00",
-                "1.00",
-                "not-a-dollar-amount",
+                "51.00",
+                "51.00",
+                UsdAmount::from_minor_units(510_000),
                 "USDG",
                 "mainnet",
                 "a42f82c1",
             )),
-            POLKIT_ACTION_SESSION
+            "sh.pay.authorize-payment-above-usd-50"
         );
     }
 
@@ -667,7 +680,7 @@ mod tests {
             "$0.0001", "$0.001", "$0.005", "$0.01", "$0.05", "$0.10", "$0.50", "$1", "$2", "$5",
             "$10", "$15", "$20", "$25", "$50", "$51",
         ] {
-            intents.push(AuthIntent::authorize_payment(amount, "api"));
+            intents.push(AuthIntent::authorize_payment(&usd(amount), "api"));
         }
         for intent in &intents {
             let action = polkit_action_for_intent(intent);

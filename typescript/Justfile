@@ -37,6 +37,10 @@ fmt:
 typecheck:
     pnpm --filter @solana/pay typecheck
 
+# Build and type-check the published dist as CJS and ESM consumers
+test-types:
+    pnpm --filter @solana/pay test:types
+
 # Clean build artifacts
 clean:
     pnpm --filter @solana/pay clean

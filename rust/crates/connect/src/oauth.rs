@@ -1,20 +1,18 @@
 //! OAuth 2.1 authorization server for the MCP connector.
 //!
 //! Hosts like Grok cannot attach a static header; they discover this server
-//! from the 401 on `/mcp`, register themselves (RFC 7591), send the user
+//! from the 401 on `/connect`, register themselves (RFC 7591), send the user
 //! through `/oauth/authorize` with PKCE, and exchange the code for a bearer
 //! at `/oauth/token`. Tokens are opaque random strings stored hashed: a
 //! one-hour access token and a thirty-day refresh token (a day for a
 //! guest), rotated on use.
 //!
-//! What "the user" is here is still thin: approving a request mints an
-//! opaque subject. The tenant store binds that subject to a wallet next.
-//! Everything in this module is in memory and bounded; the store moves to
-//! Postgres with the tenants.
+//! State lives in the durable store ([`crate::store`]), sealed, so hosts
+//! stay connected across restarts and processes. Every credential records
+//! the grant family, subject epoch and login session it was issued under,
+//! and is checked against them on every use ([`crate::grants`]).
 
-use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::Json;
 use axum::body::Bytes;
@@ -25,9 +23,12 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::AppState;
-use crate::capacity::{Anonymous, Limits, Row, admit};
+use crate::grants::{Adoption, Binding, GrantKind, GrantRecord, Grants};
 use crate::mcp::Tenant;
-use crate::protocol::{ApiError, is_base64url_alphabet, random_token, sha256_hex};
+use crate::protocol::{
+    ApiError, MAX_DECISION_BODY_BYTES, is_base64url_alphabet, json_body, random_token, sha256_hex,
+};
+use crate::store::{Admitted, Kv, StoreError, WhenFull, ZsetAdmit, millis};
 
 pub const ACCESS_TTL: Duration = Duration::from_secs(60 * 60);
 pub const REFRESH_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -36,8 +37,8 @@ pub const REFRESH_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// holds its rows for a day, not a month.
 pub const GUEST_REFRESH_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Most guest grant families held at once. Guests cost nothing to mint, so
-/// they share this slice of the token table and never take the rest.
-pub const GUEST_FAMILIES: usize = MAX_ROWS / 8;
+/// they get a bounded slice of the store and never crowd out signed-in users.
+pub const GUEST_FAMILIES: usize = 2_048;
 /// Most grant families one subject holds; its oldest makes way for a new one.
 pub const FAMILIES_PER_SUBJECT: usize = 32;
 /// A code must be exchanged within this window after approval.
@@ -45,20 +46,26 @@ pub const CODE_TTL: Duration = Duration::from_secs(10 * 60);
 /// A pending authorization waits this long for the user to decide. Long
 /// enough to sign in, create a wallet and buy USDC with a card on the way.
 pub const REQUEST_TTL: Duration = Duration::from_secs(30 * 60);
-/// Most rows of any one kind held at once; expired rows are swept when full.
-pub const MAX_ROWS: usize = 16_384;
-/// Sign-ins in flight: anonymous until a sign-in parks one for funding, so
-/// a burst of them displaces itself instead of locking out every host.
-const PENDING_LIMITS: Limits = Limits {
-    rows: MAX_ROWS,
-    per_owner: 8,
-    anonymous: Anonymous::EvictOldest,
-};
-/// Codes waiting for exchange: a guest's are anonymous, others are held by
-/// the login session that approved them.
-const CODE_LIMITS: Limits = PENDING_LIMITS;
+/// A registered client nobody has connected through yet is forgotten after
+/// a day; each grant issued through it keeps it until that grant expires.
+const CLIENT_IDLE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Writes tried to hand a consumed code or refresh token back after issuing
+/// from it failed. Each can wait out the store's two-second response
+/// timeout, so three add at most six seconds to a request that already
+/// failed.
+pub(crate) const PUT_BACK_ATTEMPTS: u32 = 3;
+/// Registrations and authorization requests are unauthenticated: these
+/// ceilings bound what a flood can make the store hold (at most about
+/// 90 000 pending requests of under a kilobyte each), while sitting far
+/// above real traffic. Per-address limits belong at the load balancer.
+const REGISTRATIONS_PER_MINUTE: u64 = 600;
+const AUTHORIZATIONS_PER_MINUTE: u64 = 3_000;
+const RATE_WINDOW: Duration = Duration::from_secs(60);
+/// Longest request id, code or token looked up; real ones are 43 characters.
+const MAX_ID_LEN: usize = 256;
 /// The one scope this server knows: use the pay tools.
 pub const SCOPE: &str = "mcp";
+const GUEST_FAMILIES_KEY: &str = "oauth:guest_families";
 
 // ── Records ────────────────────────────────────────────────────────────────
 
@@ -82,8 +89,58 @@ pub struct Client {
     /// SHA-256 of the client secret, for `client_secret_*` clients.
     #[serde(skip)]
     secret_hash: Option<String>,
-    #[serde(skip)]
-    created_at: Instant,
+}
+
+/// A client as stored. The host is derived again on load, from the same
+/// name and redirect URIs it was identified by at registration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredClient {
+    client_id: String,
+    client_name: Option<String>,
+    redirect_uris: Vec<String>,
+    grant_types: Vec<String>,
+    response_types: Vec<String>,
+    token_endpoint_auth_method: String,
+    client_id_issued_at: u64,
+    scope: Option<String>,
+    secret_hash: Option<String>,
+}
+
+impl From<&Client> for StoredClient {
+    fn from(client: &Client) -> Self {
+        Self {
+            client_id: client.client_id.clone(),
+            client_name: client.client_name.clone(),
+            redirect_uris: client.redirect_uris.0.clone(),
+            grant_types: client.grant_types.clone(),
+            response_types: client.response_types.clone(),
+            token_endpoint_auth_method: client.token_endpoint_auth_method.clone(),
+            client_id_issued_at: client.client_id_issued_at,
+            scope: client.scope.clone(),
+            secret_hash: client.secret_hash.clone(),
+        }
+    }
+}
+
+impl From<StoredClient> for Client {
+    fn from(stored: StoredClient) -> Self {
+        // The record is authenticated: these URIs passed validation when
+        // they were registered.
+        let redirect_uris = RedirectUris(stored.redirect_uris);
+        let host = crate::hosts::identify(stored.client_name.as_deref(), &redirect_uris).id;
+        Self {
+            client_id: stored.client_id,
+            client_name: stored.client_name,
+            redirect_uris,
+            grant_types: stored.grant_types,
+            response_types: stored.response_types,
+            token_endpoint_auth_method: stored.token_endpoint_auth_method,
+            client_id_issued_at: stored.client_id_issued_at,
+            scope: stored.scope,
+            host,
+            secret_hash: stored.secret_hash,
+        }
+    }
 }
 
 /// Most redirect URIs one client registers; real hosts send one or two.
@@ -143,7 +200,7 @@ impl std::ops::Deref for RedirectUris {
 const AUTH_METHODS: &[&str] = &["none", "client_secret_post", "client_secret_basic"];
 
 /// An `/oauth/authorize` request waiting for the user's decision.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingAuthorization {
     pub id: String,
     pub client_id: String,
@@ -155,11 +212,39 @@ pub struct PendingAuthorization {
     pub resource_uri: Option<String>,
     /// The upstream login session an interrupted approval began in.
     session: Option<String>,
-    created_at: Instant,
+    /// Set by [`Store::create_pending`].
+    created_at_ms: u64,
+}
+
+impl PendingAuthorization {
+    /// A request to park with [`Store::create_pending`].
+    pub fn new(
+        client_id: String,
+        redirect_uri: String,
+        state: Option<String>,
+        code_challenge: String,
+        resource_uri: Option<String>,
+    ) -> Self {
+        Self {
+            id: random_token(),
+            client_id,
+            redirect_uri,
+            state,
+            code_challenge,
+            scope: SCOPE.to_string(),
+            resource_uri,
+            session: None,
+            created_at_ms: 0,
+        }
+    }
+
+    fn expires_at(&self) -> u64 {
+        self.created_at_ms.saturating_add(millis(REQUEST_TTL))
+    }
 }
 
 /// What a code stands for, keyed by the code's hash.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CodeGrant {
     client_id: String,
     redirect_uri: String,
@@ -168,35 +253,19 @@ struct CodeGrant {
     scope: String,
     /// The upstream login session the approval came from, if any.
     session: Option<String>,
-    created_at: Instant,
+    /// The subject's epoch at approval: a revocation since ends the code.
+    epoch: String,
+    expires_at_ms: u64,
 }
 
-impl Row for PendingAuthorization {
-    fn owner(&self) -> Option<&str> {
-        self.session.as_deref()
-    }
-    fn created_at(&self) -> Instant {
-        self.created_at
-    }
-}
-
-impl Row for CodeGrant {
-    fn owner(&self) -> Option<&str> {
-        self.session.as_deref()
-    }
-    fn created_at(&self) -> Instant {
-        self.created_at
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum TokenKind {
     Access,
     Refresh,
 }
 
 /// A live token, keyed by its hash.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct TokenRecord {
     kind: TokenKind,
     client_id: String,
@@ -206,20 +275,42 @@ struct TokenRecord {
     /// The authorization grant this pair descends from; revoking any token
     /// of the family revokes all of it.
     family: String,
-    expires_at: Instant,
+    epoch: String,
+    expires_at_ms: u64,
 }
 
-/// Time source, so expiry is testable without waiting.
-pub type Clock = std::sync::Arc<dyn Fn() -> Instant + Send + Sync>;
+impl TokenRecord {
+    fn binding(&self) -> Binding<'_> {
+        Binding {
+            subject: &self.subject,
+            epoch: &self.epoch,
+            family: &self.family,
+            session: self.session.as_deref(),
+        }
+    }
+}
+
+fn client_key(client_id: &str) -> String {
+    format!("oauth:client:{client_id}")
+}
+
+fn pending_key(id: &str) -> String {
+    format!("oauth:pending:{id}")
+}
+
+fn code_key(code: &str) -> String {
+    format!("oauth:code:{}", sha256_hex(code))
+}
+
+fn token_key(token: &str) -> String {
+    format!("oauth:token:{}", sha256_hex(token))
+}
 
 /// Everything the authorization server remembers.
 pub struct Store {
     public_url: String,
-    clock: Clock,
-    clients: Mutex<HashMap<String, Client>>,
-    pending: Mutex<HashMap<String, PendingAuthorization>>,
-    codes: Mutex<HashMap<String, CodeGrant>>,
-    tokens: Mutex<HashMap<String, TokenRecord>>,
+    kv: Kv,
+    grants: Grants,
 }
 
 /// Why a token request failed, in RFC 6749 vocabulary.
@@ -254,6 +345,18 @@ impl TokenError {
             description: description.into(),
         }
     }
+    /// Whether the same request can succeed later: an outage or a full
+    /// quota, as opposed to a refusal of what was presented.
+    fn is_transient(&self) -> bool {
+        self.error == "temporarily_unavailable"
+    }
+}
+
+impl From<StoreError> for TokenError {
+    fn from(error: StoreError) -> Self {
+        tracing::error!(%error, "token request could not reach the state store");
+        Self::temporarily_unavailable("The token service is unavailable. Try again shortly.")
+    }
 }
 
 /// Access and refresh tokens handed to a client.
@@ -279,24 +382,34 @@ fn family_of(refresh_token: &str) -> Option<&str> {
     (!family.is_empty() && !secret.is_empty()).then_some(family)
 }
 
-impl Store {
-    pub fn new(public_url: &str) -> Self {
-        Self::with_clock(public_url, std::sync::Arc::new(Instant::now))
-    }
+fn busy(what: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "busy",
+        format!("Too many {what} right now. Try again in a minute."),
+    )
+}
 
-    pub fn with_clock(public_url: &str, clock: Clock) -> Self {
+/// What a grant being issued stands for.
+struct Issue<'a> {
+    client: &'a Client,
+    subject: &'a str,
+    scope: &'a str,
+    session: Option<&'a str>,
+    epoch: &'a str,
+    family: &'a str,
+    /// The grant's record when rotating an existing family; `None` for a
+    /// grant first issued from a code.
+    existing: Option<GrantRecord>,
+}
+
+impl Store {
+    pub fn new(public_url: &str, grants: Grants) -> Self {
         Self {
             public_url: public_url.trim_end_matches('/').to_string(),
-            clock,
-            clients: Mutex::default(),
-            pending: Mutex::default(),
-            codes: Mutex::default(),
-            tokens: Mutex::default(),
+            kv: grants.kv().clone(),
+            grants,
         }
-    }
-
-    fn now(&self) -> Instant {
-        (self.clock)()
     }
 
     pub fn issuer(&self) -> &str {
@@ -312,7 +425,10 @@ impl Store {
 
     /// Register a client. The plaintext secret, when one was issued, is
     /// returned once beside the stored record.
-    pub fn register(&self, req: RegistrationRequest) -> Result<(Client, Option<String>), ApiError> {
+    pub async fn register(
+        &self,
+        req: RegistrationRequest,
+    ) -> Result<(Client, Option<String>), ApiError> {
         let invalid = |msg: &str| ApiError::bad_request("invalid_client_metadata", msg);
         let redirect_uris = RedirectUris::parse(req.redirect_uris).map_err(|why| invalid(&why))?;
         let host = crate::hosts::identify(req.client_name.as_deref(), &redirect_uris);
@@ -367,53 +483,49 @@ impl Store {
                 .filter(|s| !s.is_empty()),
             host: host.id,
             secret_hash: secret.as_deref().map(sha256_hex),
-            created_at: self.now(),
         };
-        // Lock order: tokens, then clients.
-        let tokens = self.tokens.lock().unwrap();
-        let mut clients = self.clients.lock().unwrap();
-        // Clients never expire on their own. When the table is full the
-        // oldest registration nobody holds a live token for goes; one that
-        // users are signed in through never does.
-        if clients.len() >= MAX_ROWS {
-            let now = self.now();
-            let held: std::collections::HashSet<&str> = tokens
-                .values()
-                .filter(|token| now <= token.expires_at)
-                .map(|token| token.client_id.as_str())
-                .collect();
-            let oldest = clients
-                .values()
-                .filter(|c| !held.contains(c.client_id.as_str()))
-                .min_by_key(|c| c.created_at)
-                .map(|c| c.client_id.clone())
-                .ok_or_else(|| {
-                    ApiError::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "temporarily_unavailable",
-                        "Too many clients are registered. Try again later.",
-                    )
-                })?;
-            clients.remove(&oldest);
+        if !self
+            .kv
+            .backend()
+            .within_rate(
+                "rate:oauth:register",
+                millis(RATE_WINDOW),
+                REGISTRATIONS_PER_MINUTE,
+            )
+            .await?
+        {
+            return Err(busy("client registrations"));
         }
-        clients.insert(client.client_id.clone(), client.clone());
+        let expires_at = self.kv.now().saturating_add(millis(CLIENT_IDLE_TTL));
+        self.kv
+            .write(
+                &client_key(&client.client_id),
+                &StoredClient::from(&client),
+                expires_at,
+            )
+            .await?;
         Ok((client, secret))
     }
 
     /// Check the client's credentials for the token endpoint: nothing for
     /// a public client, the registered secret otherwise.
-    pub fn authenticate_client(
+    pub async fn authenticate_client(
         &self,
         client_id: &str,
         presented_secret: Option<&str>,
     ) -> Result<Client, TokenError> {
         let client = self
             .client(client_id)
+            .await?
             .ok_or_else(|| TokenError::invalid_client("unknown client_id"))?;
         match client.secret_hash.as_deref() {
             None => Ok(client),
             Some(hash) => match presented_secret {
-                Some(secret) if sha256_hex(secret) == hash => Ok(client),
+                Some(secret)
+                    if constant_time_eq(sha256_hex(secret).as_bytes(), hash.as_bytes()) =>
+                {
+                    Ok(client)
+                }
                 Some(_) => Err(TokenError::invalid_client("client_secret does not match")),
                 None => Err(TokenError::invalid_client(
                     "this client registered with a secret; send it as client_secret or HTTP Basic",
@@ -422,70 +534,120 @@ impl Store {
         }
     }
 
-    pub fn client(&self, client_id: &str) -> Option<Client> {
-        self.clients.lock().unwrap().get(client_id).cloned()
+    pub async fn client(&self, client_id: &str) -> Result<Option<Client>, StoreError> {
+        if client_id.len() > MAX_ID_LEN {
+            return Ok(None);
+        }
+        Ok(self
+            .kv
+            .read::<StoredClient>(&client_key(client_id))
+            .await?
+            .map(Client::from))
+    }
+
+    /// Keep a client registered for as long as a grant through it can live.
+    /// The registration's expiry only moves later: a short-lived grant (a
+    /// guest's) must not cut short a client that a longer-lived grant of
+    /// another user still refreshes through.
+    async fn keep_client(&self, client: &Client, until: u64) -> Result<(), StoreError> {
+        let key = client_key(&client.client_id);
+        let expires_at = until.saturating_add(millis(CLIENT_IDLE_TTL));
+        if self.kv.extend(&key, expires_at).await? {
+            return Ok(());
+        }
+        // The registration expired while this grant was being issued.
+        if !self
+            .kv
+            .write_new(&key, &StoredClient::from(client), expires_at)
+            .await?
+        {
+            // Someone else restored it in between: extend theirs.
+            self.kv.extend(&key, expires_at).await?;
+        }
+        Ok(())
     }
 
     // ── Authorization requests ─────────────────────────────────────────
 
     /// Park a validated authorization request for the consent page.
-    pub fn create_pending(&self, request: PendingAuthorization) -> Result<(), ApiError> {
-        let now = self.now();
-        admit(
-            &mut self.pending.lock().unwrap(),
-            request.id.clone(),
-            request,
-            PENDING_LIMITS,
-            |p| now.saturating_duration_since(p.created_at) > REQUEST_TTL,
-        )
-        .map_err(|_| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "busy",
-                "Too many sign-ins are in progress. Try again in a few minutes.",
+    pub async fn create_pending(&self, mut request: PendingAuthorization) -> Result<(), ApiError> {
+        assert!(
+            request.session.is_none(),
+            "a new request has no session yet"
+        );
+        if !self
+            .kv
+            .backend()
+            .within_rate(
+                "rate:oauth:authorize",
+                millis(RATE_WINDOW),
+                AUTHORIZATIONS_PER_MINUTE,
             )
-        })
+            .await?
+        {
+            return Err(busy("sign-ins are in progress"));
+        }
+        request.created_at_ms = self.kv.now();
+        let written = self
+            .kv
+            .write_new(&pending_key(&request.id), &request, request.expires_at())
+            .await?;
+        assert!(written, "request ids are 256-bit random and never collide");
+        Ok(())
     }
 
-    pub fn pending(&self, id: &str) -> Option<PendingAuthorization> {
-        let pending = self.pending.lock().unwrap();
-        let request = pending.get(id)?;
-        (self.now().saturating_duration_since(request.created_at) <= REQUEST_TTL)
-            .then(|| request.clone())
+    pub async fn pending(&self, id: &str) -> Result<Option<PendingAuthorization>, StoreError> {
+        if id.len() > MAX_ID_LEN {
+            return Ok(None);
+        }
+        let request = self
+            .kv
+            .read::<PendingAuthorization>(&pending_key(id))
+            .await?;
+        Ok(request.filter(|request| self.kv.now() < request.expires_at()))
     }
 
     /// Consume the pending request and mint a code for `subject`.
-    /// Returns the code, or `None` when the request is unknown or expired.
-    pub fn approve(&self, id: &str, subject: &str) -> Option<(PendingAuthorization, String)> {
-        self.approve_in_session(id, subject, None, || true)
+    /// `None` when the request is unknown or expired.
+    pub async fn approve(
+        &self,
+        id: &str,
+        subject: &str,
+    ) -> Result<Option<(PendingAuthorization, String)>, StoreError> {
+        let epoch = self.grants.epoch(subject).await?;
+        self.approve_in_session(id, subject, None, epoch).await
     }
 
     /// [`Store::approve`], binding the code and every token derived from it
-    /// to the upstream login `session`, so [`Store::revoke_session`] ends them.
-    /// `live` says whether that session is still signed in; it is asked while
-    /// codes are locked, so a sign-out either sees the new code or refuses it.
-    pub fn approve_in_session(
+    /// to the upstream login `session`, so signing it out ends them.
+    ///
+    /// `epoch` is the subject's epoch as [`Grants::live_session`] returned
+    /// it: read before the session was found live. A sign-out after that
+    /// check is caught when the code or its tokens are used, and a "revoke
+    /// everything" that raced the check replaces this epoch, so the code is
+    /// minted dead.
+    ///
+    /// [`Grants::live_session`]: crate::grants::Grants::live_session
+    pub async fn approve_in_session(
         &self,
         id: &str,
         subject: &str,
         session: Option<&str>,
-        live: impl FnOnce() -> bool,
-    ) -> Option<(PendingAuthorization, String)> {
-        let mut pending = self.pending.lock().unwrap();
-        let request = pending.get(id)?;
-        let now = self.now();
-        if now.saturating_duration_since(request.created_at) > REQUEST_TTL {
-            pending.remove(id);
-            return None;
+        epoch: String,
+    ) -> Result<Option<(PendingAuthorization, String)>, StoreError> {
+        assert!(!epoch.is_empty(), "an epoch is never empty");
+        let Some(request) = self.pending(id).await? else {
+            return Ok(None);
+        };
+        let host_matches = self
+            .client(&request.client_id)
+            .await?
+            .is_some_and(|client| host_bound(&client, &request.redirect_uri));
+        if !host_matches {
+            self.kv.backend().delete(&[pending_key(id)]).await?;
+            return Ok(None);
         }
         let session = session.or(request.session.as_deref());
-        if !self
-            .client(&request.client_id)
-            .is_some_and(|client| host_bound(&client, &request.redirect_uri))
-        {
-            pending.remove(id);
-            return None;
-        }
         let code = random_token();
         let grant = CodeGrant {
             client_id: request.client_id.clone(),
@@ -494,62 +656,132 @@ impl Store {
             subject: subject.to_string(),
             scope: request.scope.clone(),
             session: session.map(str::to_string),
-            created_at: now,
+            epoch,
+            expires_at_ms: self.kv.now().saturating_add(millis(CODE_TTL)),
         };
-        let mut codes = self.codes.lock().unwrap();
-        if grant.session.is_some() && !live() {
-            return None;
+        self.kv
+            .write(&code_key(&code), &grant, grant.expires_at_ms)
+            .await?;
+        // The request is consumed only once its code is stored; of two
+        // concurrent approvals, the one that loses the take mints nothing.
+        match self
+            .kv
+            .take::<PendingAuthorization>(&pending_key(id))
+            .await?
+        {
+            Some(consumed) => Ok(Some((consumed, code))),
+            None => {
+                self.kv.backend().delete(&[code_key(&code)]).await?;
+                Ok(None)
+            }
         }
-        // The request is consumed only once its code is stored.
-        admit(&mut codes, sha256_hex(&code), grant, CODE_LIMITS, |g| {
-            now.saturating_duration_since(g.created_at) > CODE_TTL
-        })
-        .ok()?;
-        Some((pending.remove(id)?, code))
     }
 
     /// Remember the login session of an approval that continues later (after
-    /// funding), so the code it ends with is still bound to it and the
-    /// request is held by that session.
-    pub fn attach_session(&self, id: &str, session: Option<&str>) -> Option<()> {
-        let mut pending = self.pending.lock().unwrap();
-        let Some(session) = session else {
-            return pending.contains_key(id).then_some(());
+    /// funding), so the code it ends with is still bound to it.
+    pub async fn attach_session(
+        &self,
+        id: &str,
+        session: Option<&str>,
+    ) -> Result<Option<()>, StoreError> {
+        let Some(mut request) = self.pending(id).await? else {
+            return Ok(None);
         };
-        let mut request = pending.remove(id)?;
+        let Some(session) = session else {
+            return Ok(Some(()));
+        };
         request.session = Some(session.to_string());
-        let now = self.now();
-        admit(&mut pending, id.to_string(), request, PENDING_LIMITS, |p| {
-            now.saturating_duration_since(p.created_at) > REQUEST_TTL
-        })
-        .ok()
+        self.kv
+            .write(&pending_key(id), &request, request.expires_at())
+            .await?;
+        Ok(Some(()))
     }
 
     /// Consume the pending request without issuing anything.
-    pub fn deny(&self, id: &str) -> Option<PendingAuthorization> {
-        self.pending.lock().unwrap().remove(id)
+    pub async fn deny(&self, id: &str) -> Result<Option<PendingAuthorization>, StoreError> {
+        if id.len() > MAX_ID_LEN {
+            return Ok(None);
+        }
+        let request = self
+            .kv
+            .take::<PendingAuthorization>(&pending_key(id))
+            .await?;
+        Ok(request.filter(|request| self.kv.now() < request.expires_at()))
     }
 
     // ── Tokens ─────────────────────────────────────────────────────────
 
     /// Authorization-code grant with PKCE. The code is single-use whatever
-    /// the outcome, so a wrong verifier burns it.
-    pub fn exchange_code(
+    /// the outcome, so a wrong verifier burns it; only a store failure
+    /// leaves it usable, because then nothing was decided.
+    ///
+    /// Every check that can fail on the store runs before the code is
+    /// consumed. After that, only issuing remains, and a failure there puts
+    /// the code back.
+    pub async fn exchange_code(
         &self,
-        client_id: &str,
+        client: &Client,
         code: &str,
         code_verifier: &str,
         redirect_uri: Option<&str>,
     ) -> Result<TokenResponse, TokenError> {
-        let code_hash = sha256_hex(code);
-        let mut codes = self.codes.lock().unwrap();
-        let grant = codes
-            .remove(&code_hash)
-            .ok_or_else(|| TokenError::invalid_grant("unknown or already used code"))?;
-        if self.now().saturating_duration_since(grant.created_at) > CODE_TTL {
+        let unknown = || TokenError::invalid_grant("unknown or already used code");
+        if code.len() > MAX_ID_LEN {
+            return Err(unknown());
+        }
+        let key = code_key(code);
+        let grant = self.kv.read::<CodeGrant>(&key).await?.ok_or_else(unknown)?;
+        if let Err(refused) = self.check_code(client, &grant, code_verifier, redirect_uri) {
+            self.kv.backend().delete(std::slice::from_ref(&key)).await?;
+            return Err(refused);
+        }
+        let family = random_token();
+        let live = self
+            .grants
+            .is_live(Binding {
+                subject: &grant.subject,
+                epoch: &grant.epoch,
+                family: &family,
+                session: grant.session.as_deref(),
+            })
+            .await?;
+        if !live {
+            self.kv.backend().delete(std::slice::from_ref(&key)).await?;
+            return Err(TokenError::invalid_grant("the approval has been revoked"));
+        }
+        // Of two concurrent exchanges, one consumes the code.
+        let grant = self.kv.take::<CodeGrant>(&key).await?.ok_or_else(unknown)?;
+        let issued = self
+            .issue(Issue {
+                client,
+                subject: &grant.subject,
+                scope: &grant.scope,
+                session: grant.session.as_deref(),
+                epoch: &grant.epoch,
+                family: &family,
+                existing: None,
+            })
+            .await;
+        if issued.as_ref().is_err_and(TokenError::is_transient) {
+            // Capacity and outages are transient: do not burn a valid code
+            // when no usable token pair could be stored.
+            self.put_back(&key, &grant, grant.expires_at_ms).await;
+        }
+        issued
+    }
+
+    /// Whether `grant` is the code this client may redeem with this verifier.
+    fn check_code(
+        &self,
+        client: &Client,
+        grant: &CodeGrant,
+        code_verifier: &str,
+        redirect_uri: Option<&str>,
+    ) -> Result<(), TokenError> {
+        if self.kv.now() >= grant.expires_at_ms {
             return Err(TokenError::invalid_grant("the code has expired"));
         }
-        if grant.client_id != client_id {
+        if grant.client_id != client.client_id {
             return Err(TokenError::invalid_grant(
                 "the code was issued to another client",
             ));
@@ -575,251 +807,247 @@ impl Store {
                 "code_verifier does not match code_challenge",
             ));
         }
-        match self.issue(
-            &grant.client_id,
-            &grant.subject,
-            &grant.scope,
-            grant.session.as_deref(),
-            &random_token(),
-        ) {
-            Ok(tokens) => Ok(tokens),
-            Err(err) => {
-                // Capacity is transient; do not burn a valid code when no
-                // usable token pair could be persisted.
-                codes.insert(code_hash, grant);
-                Err(err)
-            }
-        }
+        Ok(())
     }
 
     /// Refresh grant with rotation: the presented refresh token is retired
     /// and a new pair is issued.
     ///
     /// A refresh token is `<family>.<secret>`, so a rotated-out token still
-    /// names its family with no marker row kept for it: replay detection
-    /// costs no storage and cannot be crowded out. The family id only ever
-    /// appears inside the family's own refresh tokens, so whoever can name
-    /// it already holds one of them.
-    pub fn refresh(
+    /// names its family with no marker row kept for it. The family id only
+    /// ever appears inside the family's own refresh tokens, so whoever can
+    /// name it already holds one of them.
+    ///
+    /// The token is consumed only after every check that reads the store
+    /// has passed, so an outage during those checks leaves it untouched: a
+    /// retry after the store recovers is a refresh, not a reuse.
+    pub async fn refresh(
         &self,
-        client_id: &str,
+        client: &Client,
         refresh_token: &str,
     ) -> Result<TokenResponse, TokenError> {
-        let mut tokens = self.tokens.lock().unwrap();
-        let refresh_hash = sha256_hex(refresh_token);
-        let Some(record) = tokens.remove(&refresh_hash) else {
-            if let Some(family) = family_of(refresh_token)
-                && tokens.values().any(|token| token.family == family)
-            {
-                // A rotated-out token coming back means it leaked: end its family.
-                tokens.retain(|_, token| token.family != family);
-                tracing::warn!("refresh token reused; its grant family is revoked");
-            }
+        if refresh_token.len() > MAX_ID_LEN {
             return Err(TokenError::invalid_grant(
                 "unknown or already used refresh token",
             ));
+        }
+        let key = token_key(refresh_token);
+        let Some(record) = self.kv.read::<TokenRecord>(&key).await? else {
+            return Err(self.reused(refresh_token).await?);
         };
-        if record.kind != TokenKind::Refresh {
-            return Err(TokenError::invalid_grant("not a refresh token"));
+        let refused = if record.kind != TokenKind::Refresh {
+            Some("not a refresh token")
+        } else if record.client_id != client.client_id {
+            Some("the token was issued to another client")
+        } else if self.kv.now() >= record.expires_at_ms {
+            Some("the refresh token has expired")
+        } else {
+            None
+        };
+        if let Some(why) = refused {
+            // A token presented wrongly is spent, as before it was read first.
+            self.kv.backend().delete(std::slice::from_ref(&key)).await?;
+            return Err(TokenError::invalid_grant(why));
         }
-        if record.client_id != client_id {
-            return Err(TokenError::invalid_grant(
-                "the token was issued to another client",
-            ));
+        if !self.grants.is_live(record.binding()).await? {
+            return Err(TokenError::invalid_grant("the grant has been revoked"));
         }
-        if self.now() > record.expires_at {
-            return Err(TokenError::invalid_grant("the refresh token has expired"));
+        let existing = self.grants.record(&record.family).await?;
+        // Of two concurrent refreshes, one consumes the token; the other
+        // presented a token that is no longer current.
+        let Some(record) = self.kv.take::<TokenRecord>(&key).await? else {
+            return Err(self.reused(refresh_token).await?);
+        };
+        let issued = self
+            .issue(Issue {
+                client,
+                subject: &record.subject,
+                scope: &record.scope,
+                session: record.session.as_deref(),
+                epoch: &record.epoch,
+                family: &record.family,
+                existing,
+            })
+            .await;
+        if issued.is_err() {
+            self.put_back(&key, &record, record.expires_at_ms).await;
         }
-        // The new pair supersedes the family's access tokens, so a family
-        // holds one pair however often it rotates.
-        let superseded: Vec<(String, TokenRecord)> = tokens
-            .extract_if(|_, token| token.family == record.family)
-            .collect();
-        match Self::issue_into(
-            &mut tokens,
-            self.now(),
-            &record.client_id,
-            &record.subject,
-            &record.scope,
-            record.session.as_deref(),
-            &record.family,
-        ) {
-            Ok(issued) => Ok(issued),
-            Err(err) => {
-                tokens.extend(superseded);
-                tokens.insert(refresh_hash, record);
-                Err(err)
+        issued
+    }
+
+    /// The refusal for a refresh token that is not stored. One that names
+    /// a live family was rotated out and has come back, which means it
+    /// leaked: its family is revoked.
+    async fn reused(&self, refresh_token: &str) -> Result<TokenError, StoreError> {
+        if let Some(family) = family_of(refresh_token)
+            && self.grants.record(family).await?.is_some()
+        {
+            self.grants.revoke_family(family).await?;
+            tracing::warn!("refresh token reused; its grant family is revoked");
+        }
+        Ok(TokenError::invalid_grant(
+            "unknown or already used refresh token",
+        ))
+    }
+
+    /// Store a consumed credential again after issuing from it failed, so
+    /// the client can retry with it. The store has just failed, so this is
+    /// tried a few times; if it never lands the credential is lost and the
+    /// client must authorize again, which is logged.
+    async fn put_back<T: Serialize>(&self, key: &str, record: &T, expires_at_ms: u64) {
+        for attempt in 1..=PUT_BACK_ATTEMPTS {
+            match self.kv.write(key, record, expires_at_ms).await {
+                Ok(()) => return,
+                Err(error) => {
+                    tracing::warn!(%error, attempt, "could not restore a consumed credential");
+                }
             }
         }
+        tracing::error!("a credential was consumed and could not be restored");
     }
 
-    fn issue(
-        &self,
-        client_id: &str,
-        subject: &str,
-        scope: &str,
-        session: Option<&str>,
-        family: &str,
-    ) -> Result<TokenResponse, TokenError> {
-        Self::issue_into(
-            &mut self.tokens.lock().unwrap(),
-            self.now(),
-            client_id,
-            subject,
-            scope,
-            session,
-            family,
-        )
-    }
-
-    fn issue_into(
-        tokens: &mut HashMap<String, TokenRecord>,
-        now: Instant,
-        client_id: &str,
-        subject: &str,
-        scope: &str,
-        session: Option<&str>,
-        family: &str,
-    ) -> Result<TokenResponse, TokenError> {
-        tokens.retain(|_, token| now <= token.expires_at);
-        let guest = session.is_none();
-        if guest
-            && tokens
-                .values()
-                .filter(|token| token.kind == TokenKind::Refresh && token.session.is_none())
-                .count()
-                >= GUEST_FAMILIES
-        {
-            return Err(TokenError::temporarily_unavailable(
-                "Too many guest connections right now. Sign in to connect, or try again later.",
-            ));
-        }
-        // A subject at its quota gives up its own oldest grant, never
-        // anyone else's.
-        let own = tokens
-            .values()
-            .filter(|token| token.kind == TokenKind::Refresh && token.subject == subject);
-        if own.clone().count() >= FAMILIES_PER_SUBJECT
-            && let Some(oldest) = own
-                .min_by_key(|token| token.expires_at)
-                .map(|token| token.family.clone())
-        {
-            tokens.retain(|_, token| token.family != oldest);
-        }
-        if tokens.len() > MAX_ROWS.saturating_sub(2) {
-            return Err(TokenError::temporarily_unavailable(
-                "The token store is full. Try again later.",
-            ));
-        }
-        let access_token = random_token();
-        let refresh_token = format!("{family}.{}", random_token());
+    /// Mint a token pair into `issue.family`, indexing the grant under its
+    /// subject. A new guest grant is refused when guests hold their share.
+    async fn issue(&self, issue: Issue<'_>) -> Result<TokenResponse, TokenError> {
+        let now = self.kv.now();
+        let guest = issue.session.is_none();
         let refresh_ttl = if guest {
             GUEST_REFRESH_TTL
         } else {
             REFRESH_TTL
         };
-        for (token, kind, ttl) in [
-            (&access_token, TokenKind::Access, ACCESS_TTL),
-            (&refresh_token, TokenKind::Refresh, refresh_ttl),
-        ] {
-            tokens.insert(
-                sha256_hex(token),
-                TokenRecord {
-                    kind,
-                    client_id: client_id.to_string(),
-                    subject: subject.to_string(),
-                    scope: scope.to_string(),
-                    session: session.map(str::to_string),
-                    family: family.to_string(),
-                    expires_at: now + ttl,
-                },
+        let access_expires = now.saturating_add(millis(ACCESS_TTL));
+        let refresh_expires = now.saturating_add(millis(refresh_ttl));
+        if guest {
+            let admitted = self
+                .kv
+                .backend()
+                .zset_admit(ZsetAdmit {
+                    key: GUEST_FAMILIES_KEY,
+                    member: issue.family,
+                    score: refresh_expires,
+                    live_after: now,
+                    cap: GUEST_FAMILIES,
+                    when_full: WhenFull::Refuse,
+                    expires_at: refresh_expires,
+                })
+                .await?;
+            if admitted == Admitted::Full {
+                return Err(TokenError::temporarily_unavailable(
+                    "Too many guest connections right now. Sign in to connect, or try again later.",
+                ));
+            }
+        }
+        let access_token = random_token();
+        let refresh_token = format!("{}.{}", issue.family, random_token());
+        let credential_keys = vec![token_key(&access_token), token_key(&refresh_token)];
+        let previous_keys = issue
+            .existing
+            .as_ref()
+            .map(|record| record.credential_keys.clone())
+            .unwrap_or_default();
+        let record = GrantRecord {
+            family: issue.family.to_string(),
+            kind: GrantKind::McpHost,
+            subject: issue.subject.to_string(),
+            client_id: Some(issue.client.client_id.clone()),
+            client_name: issue.client.client_name.clone(),
+            host: issue.client.host.to_string(),
+            created_at_ms: issue
+                .existing
+                .as_ref()
+                .map_or(now, |record| record.created_at_ms),
+            expires_at_ms: refresh_expires,
+            session: issue.session.map(str::to_string),
+            epoch: issue.epoch.to_string(),
+            credential_keys,
+        };
+        if issue.existing.is_some() {
+            self.grants.save(&record).await?;
+        } else {
+            // A subject at its quota gives up its own oldest grant, never
+            // anyone else's.
+            let admitted = self
+                .grants
+                .admit(&record, FAMILIES_PER_SUBJECT, WhenFull::EvictLowest)
+                .await?;
+            assert!(
+                matches!(admitted, Admitted::Added { .. }),
+                "eviction always admits"
             );
         }
+        for (token, kind, expires_at_ms) in [
+            (&access_token, TokenKind::Access, access_expires),
+            (&refresh_token, TokenKind::Refresh, refresh_expires),
+        ] {
+            let stored = TokenRecord {
+                kind,
+                client_id: issue.client.client_id.clone(),
+                subject: issue.subject.to_string(),
+                scope: issue.scope.to_string(),
+                session: issue.session.map(str::to_string),
+                family: issue.family.to_string(),
+                epoch: issue.epoch.to_string(),
+                expires_at_ms,
+            };
+            self.kv
+                .write(&token_key(token), &stored, expires_at_ms)
+                .await?;
+        }
+        // The new pair supersedes the family's previous access token, so a
+        // family holds one pair however often it rotates.
+        if !previous_keys.is_empty() {
+            self.kv.backend().delete(&previous_keys).await?;
+        }
+        self.keep_client(issue.client, refresh_expires).await?;
         Ok(TokenResponse {
             access_token,
             token_type: "Bearer",
             expires_in: ACCESS_TTL.as_secs(),
             refresh_token,
-            scope: scope.to_string(),
+            scope: issue.scope.to_string(),
         })
-    }
-
-    /// End every code and token issued to `subject`.
-    pub fn revoke_subject(&self, subject: &str) {
-        self.codes
-            .lock()
-            .unwrap()
-            .retain(|_, grant| grant.subject != subject);
-        self.tokens
-            .lock()
-            .unwrap()
-            .retain(|_, token| token.subject != subject);
-    }
-
-    /// Tie `subject`'s session-less codes and tokens (a guest's) to the login
-    /// `session` that just attached a wallet to it, so signing that session
-    /// out ends them too. `live` is asked while each map is locked: a
-    /// sign-out marks the session revoked before it purges these maps, so
-    /// adoption either lands before the purge or sees the sign-out. Returns
-    /// false, adopting nothing further, once the session is signed out.
-    pub fn adopt_session(&self, subject: &str, session: &str, live: impl Fn() -> bool) -> bool {
-        let mut codes = self.codes.lock().unwrap();
-        if !live() {
-            return false;
-        }
-        for grant in codes.values_mut() {
-            if grant.subject == subject && grant.session.is_none() {
-                grant.session = Some(session.to_string());
-            }
-        }
-        drop(codes);
-        let mut tokens = self.tokens.lock().unwrap();
-        if !live() {
-            return false;
-        }
-        for token in tokens.values_mut() {
-            if token.subject == subject && token.session.is_none() {
-                token.session = Some(session.to_string());
-            }
-        }
-        true
-    }
-
-    /// End every pending approval, code and token of the upstream login
-    /// `session`: nothing it began can finish after it signs out.
-    pub fn revoke_session(&self, session: &str) {
-        let ours = |s: &Option<String>| s.as_deref() == Some(session);
-        self.pending
-            .lock()
-            .unwrap()
-            .retain(|_, request| !ours(&request.session));
-        self.codes
-            .lock()
-            .unwrap()
-            .retain(|_, grant| !ours(&grant.session));
-        self.tokens
-            .lock()
-            .unwrap()
-            .retain(|_, token| !ours(&token.session));
     }
 
     /// Revoke a token of either kind and every token of its grant family
     /// (RFC 7009 §2.1). Unknown tokens are fine.
-    pub fn revoke(&self, token: &str) {
-        let mut tokens = self.tokens.lock().unwrap();
-        if let Some(record) = tokens.remove(&sha256_hex(token)) {
-            tokens.retain(|_, other| other.family != record.family);
+    pub async fn revoke(&self, token: &str) -> Result<(), StoreError> {
+        if token.len() > MAX_ID_LEN {
+            return Ok(());
         }
+        if let Some(record) = self.kv.read::<TokenRecord>(&token_key(token)).await? {
+            self.grants.revoke_family(&record.family).await?;
+        }
+        Ok(())
     }
 
     /// The tenant an access token stands for, if it is live.
-    pub fn authenticate(&self, access_token: &str) -> Option<Tenant> {
-        let tokens = self.tokens.lock().unwrap();
-        let record = tokens.get(&sha256_hex(access_token))?;
-        (record.kind == TokenKind::Access && self.now() <= record.expires_at).then(|| Tenant {
-            id: record.subject.clone(),
-        })
+    pub async fn authenticate(&self, access_token: &str) -> Result<Option<Tenant>, StoreError> {
+        if access_token.len() > MAX_ID_LEN {
+            return Ok(None);
+        }
+        let Some(record) = self
+            .kv
+            .read::<TokenRecord>(&token_key(access_token))
+            .await?
+        else {
+            return Ok(None);
+        };
+        if record.kind != TokenKind::Access || self.kv.now() >= record.expires_at_ms {
+            return Ok(None);
+        }
+        if !self.grants.is_live(record.binding()).await? {
+            return Ok(None);
+        }
+        Ok(Some(Tenant {
+            id: record.subject,
+            connection: Some(record.family),
+        }))
     }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0_u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 // ── HTTP ──────────────────────────────────────────────────────────────────
@@ -855,7 +1083,7 @@ pub async fn metadata(State(state): State<AppState>) -> Result<Json<serde_json::
     })))
 }
 
-/// `GET /.well-known/oauth-protected-resource` (RFC 9728): `/mcp` is the
+/// `GET /.well-known/oauth-protected-resource` (RFC 9728): `/connect` is the
 /// resource, this server its authorization server.
 pub async fn protected_resource(
     State(state): State<AppState>,
@@ -890,18 +1118,33 @@ pub struct RegistrationRequest {
 }
 
 /// `POST /oauth/register`
+/// Where a registration's callbacks go, as `scheme://host` only: enough to
+/// tell which host registered, never a path or query that could carry a
+/// secret. At most [`MAX_REDIRECT_URIS`] are listed, as many as are kept.
+fn redirect_origins(uris: &[String]) -> String {
+    uris.iter()
+        .take(MAX_REDIRECT_URIS)
+        .map(|uri| match url::Url::parse(uri) {
+            Ok(url) => format!("{}://{}", url.scheme(), url.host_str().unwrap_or("")),
+            Err(_) => "invalid".to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub async fn register(State(state): State<AppState>, body: Bytes) -> Result<Response, ApiError> {
     let store = oauth_of(&state)?;
-    let req: RegistrationRequest = serde_json::from_slice(&body).map_err(|e| {
+    let req: RegistrationRequest = json_body(&body, MAX_REGISTRATION_BYTES).map_err(|e| {
         ApiError::bad_request("invalid_client_metadata", format!("Invalid JSON: {e}"))
     })?;
     tracing::info!(
         name = req.client_name.as_deref().unwrap_or("-"),
         redirect_count = req.redirect_uris.len(),
+        redirects = %redirect_origins(&req.redirect_uris),
         auth = req.token_endpoint_auth_method.as_deref().unwrap_or("none"),
         "oauth registration request"
     );
-    let (client, secret) = store.register(req)?;
+    let (client, secret) = store.register(req).await?;
     tracing::info!(
         client_id = %client.client_id,
         name = client.client_name.as_deref().unwrap_or("-"),
@@ -935,7 +1178,7 @@ pub struct AuthorizeQuery {
     pub code_challenge_method: Option<String>,
     #[serde(default)]
     pub scope: Option<String>,
-    /// RFC 8707; when present it must be our `/mcp`.
+    /// RFC 8707; when present it must be our `/connect`.
     #[serde(default)]
     pub resource: Option<String>,
     #[serde(default)]
@@ -974,7 +1217,7 @@ pub async fn authorize(
         .as_deref()
         .filter(|c| !c.is_empty())
         .ok_or_else(|| ApiError::bad_request("invalid_request", "client_id is required."))?;
-    let client = store.client(client_id).ok_or_else(|| {
+    let client = store.client(client_id).await?.ok_or_else(|| {
         ApiError::bad_request("invalid_client", "Unknown client_id. Register first.")
     })?;
     let redirect_uri = match q.redirect_uri.as_deref() {
@@ -1045,25 +1288,21 @@ pub async fn authorize(
     if let Some(resource) = q.resource.as_deref().filter(|r| !r.is_empty())
         && resource.trim_end_matches('/') != store.resource()
     {
-        return fail("invalid_target", "resource must be this server's /mcp.");
+        return fail("invalid_target", "resource must be this server's /connect.");
     }
     if let Some(resource_uri) = &q.resource_uri {
         crate::resource_context::validate(resource_uri)?;
     }
 
-    let request = PendingAuthorization {
-        id: random_token(),
-        client_id: client.client_id.clone(),
+    let request = PendingAuthorization::new(
+        client.client_id.clone(),
         redirect_uri,
-        state: state_param.map(str::to_string),
-        code_challenge: code_challenge.to_string(),
-        scope: SCOPE.to_string(),
-        resource_uri: q.resource_uri,
-        session: None,
-        created_at: Instant::now(),
-    };
+        state_param.map(str::to_string),
+        code_challenge.to_string(),
+        q.resource_uri,
+    );
     let id = request.id.clone();
-    store.create_pending(request)?;
+    store.create_pending(request).await?;
     Ok(Redirect::to(&state.consent_page_url(&id)).into_response())
 }
 
@@ -1094,17 +1333,12 @@ pub struct PendingView {
 #[derive(Debug, Serialize)]
 pub struct PrivyLogin {
     pub app_id: String,
-    pub signer_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub policy_id: Option<String>,
 }
 
 #[cfg(feature = "privy")]
 pub(crate) fn privy_login(state: &AppState) -> Option<PrivyLogin> {
     state.privy().map(|p| PrivyLogin {
         app_id: p.app_id().to_string(),
-        signer_id: p.signer_id().to_string(),
-        policy_id: p.policy_id().map(str::to_string),
     })
 }
 
@@ -1120,18 +1354,19 @@ pub async fn pending_view(
     headers: HeaderMap,
 ) -> Result<Json<PendingView>, ApiError> {
     let store = oauth_of(&state)?;
-    let request = store.pending(&id).ok_or_else(unknown_request)?;
+    let request = store.pending(&id).await?.ok_or_else(unknown_request)?;
     let client = store
         .client(&request.client_id)
+        .await?
         .ok_or_else(unknown_request)?;
     let redirect_host = Url::parse(&request.redirect_uri)
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
         .unwrap_or_default();
-    let wallet = state
-        .tenants()
-        .subject_from_cookie(&headers)
-        .and_then(|s| state.tenants().get(&s));
+    let wallet = match state.tenants().subject_from_cookie(&headers) {
+        Some(subject) => state.tenants().get(&subject).await?,
+        None => None,
+    };
     let host = crate::hosts::verified(client.host, &request.redirect_uri);
     // A client name is display data; a known host's name is shown only
     // when that host's callback receives the code.
@@ -1221,7 +1456,9 @@ pub async fn approve(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let store = oauth_of(&state)?;
-    let body: ApproveBody = serde_json::from_slice(&body).unwrap_or_default();
+    // An empty, malformed or oversized body is not a guest's request: it
+    // approves only with the bearer or the continuation cookie below.
+    let body: ApproveBody = json_body(&body, MAX_DECISION_BODY_BYTES).unwrap_or_default();
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -1230,7 +1467,10 @@ pub async fn approve(
         .filter(|t| !t.is_empty());
     if body.guest && bearer.is_none() {
         let subject = format!("{}{}", crate::tenants::GUEST_PREFIX, &random_token()[..24]);
-        let (request, code) = store.approve(&id, &subject).ok_or_else(unknown_request)?;
+        let (request, code) = store
+            .approve(&id, &subject)
+            .await?
+            .ok_or_else(unknown_request)?;
         tracing::info!(client_id = %request.client_id, %subject, "oauth authorization approved for a guest");
         let mut response = Json(DecisionResponse {
             redirect: Some(code_redirect(&request, &code)),
@@ -1239,35 +1479,32 @@ pub async fn approve(
         .into_response();
         response.headers_mut().insert(
             header::SET_COOKIE,
-            state.tenants().guest_cookie(
-                &headers,
-                &subject,
-                state.public_url().starts_with("https://"),
-            ),
+            state.tenants().guest_cookie(&headers, &subject),
         );
         return Ok(response);
     }
-    let (subject, fresh_login, bound, session) = match bearer {
+    let (subject, fresh_login, session) = match bearer {
         Some(token) => {
             let approval = approve_with_privy(&state, token).await?;
-            (approval.subject, true, approval.bound, approval.session)
+            (approval.subject, true, approval.session)
         }
         None => {
             let login = approve_with_cookie(
                 &state,
                 &headers,
                 "This browser has no pay wallet yet. Sign in or create one first.",
-            )?;
-            (login.subject, false, None, login.session)
+            )
+            .await?;
+            let parked = store
+                .pending(&id)
+                .await?
+                .ok_or_else(unknown_request)?
+                .session;
+            require_continuation(parked.as_deref(), &login.session.id)?;
+            (login.subject, false, login.session)
         }
     };
-    let cookie = fresh_login.then(|| {
-        state.tenants().subject_cookie(
-            &subject,
-            &session,
-            state.public_url().starts_with("https://"),
-        )
-    });
+    let cookie = fresh_login.then(|| state.tenants().subject_cookie(&subject, &session));
     // After a Privy sign-in, a wallet with nothing to pay with goes to the
     // funding page first: a wallet created
     // seconds ago, or any wallet pay-api reports as holding no stablecoin.
@@ -1276,14 +1513,14 @@ pub async fn approve(
     let address = state
         .tenants()
         .get(&subject)
+        .await?
         .map(|t| t.pubkey.clone())
         .ok_or_else(unknown_request)?;
-    let needs_funding = fresh_login
-        && (bound == Some(Bound::Created) || state.wallet_probe().holds_nothing(&address).await);
+    let needs_funding = fresh_login && state.wallet_probe().holds_nothing(&address).await;
     if needs_funding {
-        store.pending(&id).ok_or_else(unknown_request)?;
         store
             .attach_session(&id, Some(&session.id))
+            .await?
             .ok_or_else(unknown_request)?;
         tracing::info!(%subject, %address, "empty wallet: funding before approval");
         let mut response = Json(DecisionResponse {
@@ -1299,10 +1536,12 @@ pub async fn approve(
         }
         return Ok(response);
     }
+    let epoch = live_session(&state, &subject, &session)
+        .await?
+        .ok_or_else(unknown_request)?;
     let (request, code) = store
-        .approve_in_session(&id, &subject, Some(&session.id), || {
-            session_is_live(&state, &subject, &session)
-        })
+        .approve_in_session(&id, &subject, Some(&session.id), epoch)
+        .await?
         .ok_or_else(unknown_request)?;
     tracing::info!(client_id = %request.client_id, %subject, "oauth authorization approved");
     let mut response = Json(DecisionResponse {
@@ -1316,66 +1555,107 @@ pub async fn approve(
     Ok(response)
 }
 
-/// How a Privy sign-in bound its tenant, when it did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(feature = "privy"), allow(dead_code))]
-pub(crate) enum Bound {
-    /// The wallet was created just now; it holds nothing.
-    Created,
-    /// An existing Privy wallet was bound for the first time on this server.
-    Existing,
-}
-
 /// Who a Privy sign-in approved as, and in which Privy session.
 pub(crate) struct PrivyApproval {
     pub subject: String,
-    pub bound: Option<Bound>,
     pub session: crate::tenants::LoginSession,
 }
 
 /// The login this browser's subject cookie remembers, when its tenant is
 /// still bound and its login session has not been signed out. Whatever the
 /// cookie approves is bound to that session, so signing it out ends it.
-pub(crate) fn approve_with_cookie(
+///
+/// A cookie never approves on its own: callers also check
+/// [`require_continuation`], so it only finishes the request a signed-in
+/// approval parked for funding.
+pub(crate) async fn approve_with_cookie(
     state: &AppState,
     headers: &HeaderMap,
     no_wallet: &'static str,
 ) -> Result<crate::tenants::BrowserLogin, ApiError> {
-    state
+    let refused = || ApiError::new(StatusCode::CONFLICT, "no_wallet", no_wallet);
+    let login = state
         .tenants()
         .login_from_cookie(headers)
-        .filter(|login| state.tenants().get(&login.subject).is_some())
-        .filter(|login| session_is_live(state, &login.subject, &login.session))
-        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "no_wallet", no_wallet))
+        .ok_or_else(refused)?;
+    if state.tenants().get(&login.subject).await?.is_none()
+        || !session_is_live(state, &login.subject, &login.session).await?
+    {
+        return Err(refused());
+    }
+    Ok(login)
+}
+
+/// Whether `session`, a Privy login of `subject`, may still approve.
+/// A browser cookie approves only the request it was parked for: the one
+/// that answered `fund` to a signed-in approval in this same login session,
+/// while that request lives (its own TTL). Every other approval needs the
+/// Privy bearer, so a cookie left in a browser is not a standing login.
+pub(crate) fn require_continuation(parked: Option<&str>, session: &str) -> Result<(), ApiError> {
+    if parked == Some(session) {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::UNAUTHORIZED,
+        "login_required",
+        "Sign in to approve this request.",
+    ))
 }
 
 #[cfg(feature = "privy")]
-pub(crate) fn session_is_live(
+pub(crate) async fn session_is_live(
     state: &AppState,
     subject: &str,
     session: &crate::tenants::LoginSession,
-) -> bool {
-    state
-        .privy()
-        .is_some_and(|privy| privy.session_is_live(subject, session))
+) -> Result<bool, StoreError> {
+    if state.privy().is_none() {
+        return Ok(false);
+    }
+    state.grants().session_is_live(subject, session).await
+}
+
+/// The epoch to approve under when `session`, a Privy login of `subject`,
+/// may still approve: see [`crate::grants::Grants::live_session`].
+#[cfg(feature = "privy")]
+pub(crate) async fn live_session(
+    state: &AppState,
+    subject: &str,
+    session: &crate::tenants::LoginSession,
+) -> Result<Option<String>, StoreError> {
+    if state.privy().is_none() {
+        return Ok(None);
+    }
+    state.grants().live_session(subject, session).await
+}
+
+/// Without Privy no login session exists to approve.
+#[cfg(not(feature = "privy"))]
+pub(crate) async fn live_session(
+    _state: &AppState,
+    _subject: &str,
+    _session: &crate::tenants::LoginSession,
+) -> Result<Option<String>, StoreError> {
+    Ok(None)
 }
 
 /// Without Privy no login session exists to be live.
 #[cfg(not(feature = "privy"))]
-pub(crate) fn session_is_live(
+pub(crate) async fn session_is_live(
     _state: &AppState,
     _subject: &str,
     _session: &crate::tenants::LoginSession,
-) -> bool {
-    false
+) -> Result<bool, StoreError> {
+    Ok(false)
 }
 
 /// A Privy access token → a bound tenant subject, and how the tenant was
 /// bound when this sign-in did it (`None` for a tenant already known).
 /// Verifies the token, then binds the user's Solana wallet on first
-/// sight. A wallet pay's key cannot sign for is reported as
-/// `signer_required` with what the page needs to add the signer
-/// client-side.
+/// sight. The wallet is the one the page created in the browser:
+/// pay-connect creates none. A user without one is answered
+/// `wallet_required`, a wallet that lists any signer besides its owner
+/// `signer_must_be_removed`, and an account with no email or phone
+/// `contact_required`; the page fixes each and approves again.
 #[cfg(feature = "privy")]
 pub(crate) async fn approve_with_privy(
     state: &AppState,
@@ -1387,45 +1667,58 @@ pub(crate) async fn approve_with_privy(
             "This server does not offer Privy login.",
         )
     })?;
-    let identity = privy.authenticate(token).await.map_err(|why| {
-        tracing::info!(%why, "privy access token refused");
-        ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "invalid_login",
-            "Your Privy sign-in could not be verified. Sign in again.",
-        )
-    })?;
+    let identity = privy
+        .authenticate(token, state.grants())
+        .await
+        .map_err(|why| {
+            tracing::info!(%why, "privy access token refused");
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "invalid_login",
+                "Your Privy sign-in could not be verified. Sign in again.",
+            )
+        })?;
     let subject = crate::privy::subject_for_user(&identity.user_id);
     let provider_error = |e: crate::privy::PrivyError| {
         tracing::warn!(error = %e, "privy wallet lookup failed");
         ApiError::new(StatusCode::BAD_GATEWAY, "provider_error", e.to_string())
     };
-    // Every sign-in rechecks the user's wallet at Privy: a binding is only
-    // as current as the provider says it is.
-    let mut current = privy
-        .solana_wallet(&identity.user_id)
+    // Every sign-in rechecks the user at Privy: a binding is only as
+    // current as the provider says it is.
+    let account = privy
+        .account(&identity.user_id)
         .await
         .map_err(provider_error)?;
-    if let Some(existing) = state.tenants().get(&subject) {
+    let mut current = account.wallet;
+    // An account Privy let sign up with only a passkey has no email or phone
+    // to reach its owner, and connects nothing until it adds one; the page
+    // links one and approves again. Checked after a stale binding is
+    // invalidated, so a wallet moved away never stays bound behind it.
+    if let Some(existing) = state.tenants().get(&subject).await? {
         let unchanged = current.as_ref().is_some_and(|wallet| {
             wallet.id == existing.wallet_id
                 && wallet.address == existing.pubkey
-                && wallet.pay_can_sign
+                && wallet.owner_is_sole_signer
         });
         if unchanged {
+            if !account.has_contact {
+                return Err(contact_required());
+            }
             seed_spend(state, &existing).await;
             return Ok(PrivyApproval {
                 subject,
-                bound: None,
                 session: identity.session,
             });
         }
-        invalidate_wallet_binding(state, &existing);
+        invalidate_wallet_binding(state, &existing).await?;
     }
-    let mut bound = None;
+    if !account.has_contact {
+        return Err(contact_required());
+    }
     let _claim = state
         .tenants()
         .claim_provisioning(&subject)
+        .await?
         .ok_or_else(|| {
             ApiError::new(
                 StatusCode::CONFLICT,
@@ -1435,44 +1728,44 @@ pub(crate) async fn approve_with_privy(
         })?;
     // A previous claimant may have completed between our first lookup and
     // this reservation.
-    if state.tenants().get(&subject).is_none() {
-        let wallet = match current.take() {
-            Some(existing) => {
-                bound = Some(Bound::Existing);
-                existing
-            }
-            None => {
-                bound = Some(Bound::Created);
-                privy
-                    .create_wallet(&identity.user_id)
-                    .await
-                    .map_err(provider_error)?
-            }
-        };
-        if !wallet.pay_can_sign {
+    if state.tenants().get(&subject).await?.is_none() {
+        let wallet = current.take().ok_or_else(|| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "wallet_required",
+                "Your pay wallet is not set up yet. Finish setting up on connect.pay.sh, then \
+                 approve again.",
+            )
+        })?;
+        if !wallet.owner_is_sole_signer {
+            // Someone besides the owner could sign for this wallet, which is
+            // exactly what a hosted wallet must rule out. The page removes
+            // the signer with the owner's consent.
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
-                "signer_required",
+                "signer_must_be_removed",
                 format!(
-                    "Your Privy wallet {} does not let pay sign yet. Add pay as a signer, then approve again.",
+                    "Your wallet {} still lets someone other than you sign for it. Remove that \
+                     signer on connect.pay.sh, then approve again.",
                     wallet.address
                 ),
             )
-            .with_details(serde_json::json!({
-                "address": wallet.address,
-                "signer_id": privy.signer_id(),
-                "policy_id": privy.policy_id(),
-            })));
+            .with_details(serde_json::json!({ "address": wallet.address })));
         }
         let record = privy.tenant_record(&subject, &wallet);
         seed_spend(state, &record).await;
         // The provider may have moved the wallet while we waited on it and
         // on its history: bind only what it still confirms is this user's.
         let confirmed = privy
-            .solana_wallet(&identity.user_id)
+            .account(&identity.user_id)
             .await
             .map_err(provider_error)?;
-        if confirmed.as_ref() != Some(&wallet) {
+        // The contact check holds at binding time too: it may have been
+        // removed while we waited.
+        if !confirmed.has_contact {
+            return Err(contact_required());
+        }
+        if confirmed.wallet.as_ref() != Some(&wallet) {
             tracing::warn!(%subject, wallet = %wallet.id, "privy wallet changed during provisioning");
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
@@ -1480,10 +1773,10 @@ pub(crate) async fn approve_with_privy(
                 "Your Privy wallet changed while it was being prepared. Approve again.",
             ));
         }
-        tracing::info!(%subject, address = %wallet.address, ?bound, "privy tenant bound");
-        let stale = state.tenants().bind_owner(record);
+        tracing::info!(%subject, address = %wallet.address, "privy tenant bound");
+        let stale = state.tenants().bind_owner(record).await?;
         if !stale.is_empty() {
-            revoke_subjects(state, &stale);
+            revoke_subjects(state, &stale).await?;
             tracing::warn!(
                 wallet = %wallet.id,
                 evicted = stale.len(),
@@ -1493,9 +1786,20 @@ pub(crate) async fn approve_with_privy(
     }
     Ok(PrivyApproval {
         subject,
-        bound,
         session: identity.session,
     })
+}
+
+/// The answer to an account with neither an email nor a phone: the page links
+/// one and approves again.
+#[cfg(feature = "privy")]
+fn contact_required() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "contact_required",
+        "Add an email address or a phone number to your account on connect.pay.sh, then approve \
+         again.",
+    )
 }
 
 /// Count what the wallet already spent today before it can sign here.
@@ -1514,27 +1818,30 @@ async fn seed_spend(state: &AppState, record: &crate::tenants::TenantRecord) {
 /// A wallet binding the provider no longer confirms: unbind every subject
 /// on that wallet and revoke every credential they hold.
 #[cfg(feature = "privy")]
-fn invalidate_wallet_binding(state: &AppState, stale: &crate::tenants::TenantRecord) {
+async fn invalidate_wallet_binding(
+    state: &AppState,
+    stale: &crate::tenants::TenantRecord,
+) -> Result<(), StoreError> {
     let subjects = state
         .tenants()
-        .remove_wallet(&stale.provider, &stale.wallet_id);
-    revoke_subjects(state, &subjects);
+        .remove_wallet(&stale.provider, &stale.wallet_id)
+        .await?;
+    revoke_subjects(state, &subjects).await?;
     tracing::warn!(
         wallet = %stale.wallet_id,
         address = %stale.pubkey,
         "privy wallet binding changed; tenant credentials revoked"
     );
+    Ok(())
 }
 
 /// End every OAuth and CLI credential held by unbound `subjects`.
 #[cfg(feature = "privy")]
-fn revoke_subjects(state: &AppState, subjects: &[String]) {
+async fn revoke_subjects(state: &AppState, subjects: &[String]) -> Result<(), StoreError> {
     for subject in subjects {
-        if let Some(store) = state.oauth() {
-            store.revoke_subject(subject);
-        }
-        state.cli().revoke_subject(subject);
+        state.grants().revoke_subject(subject).await?;
     }
+    Ok(())
 }
 
 #[cfg(not(feature = "privy"))]
@@ -1554,7 +1861,7 @@ pub async fn deny(
     Path(id): Path<String>,
 ) -> Result<Json<DecisionResponse>, ApiError> {
     let store = oauth_of(&state)?;
-    let request = store.deny(&id).ok_or_else(unknown_request)?;
+    let request = store.deny(&id).await?.ok_or_else(unknown_request)?;
     let response = error_redirect(
         &request.redirect_uri,
         request.state.as_deref(),
@@ -1664,8 +1971,10 @@ pub async fn token(
         return token_error(TokenError::invalid_client("client_id is required."));
     };
     let client_id = client_id.as_str();
-    let Some(client) = store.client(client_id) else {
-        return token_error(TokenError::invalid_client("unknown client_id"));
+    let client = match store.client(client_id).await {
+        Ok(Some(client)) => client,
+        Ok(None) => return token_error(TokenError::invalid_client("unknown client_id")),
+        Err(error) => return token_error(error.into()),
     };
     let secret = match client.token_endpoint_auth_method.as_str() {
         "none" if basic.is_none() && form.client_secret.is_none() => None,
@@ -1692,9 +2001,10 @@ pub async fn token(
             ));
         }
     };
-    if let Err(err) = store.authenticate_client(client_id, secret) {
-        return token_error(err);
-    }
+    let client = match store.authenticate_client(client_id, secret).await {
+        Ok(client) => client,
+        Err(err) => return token_error(err),
+    };
     let result = match form.grant_type.as_deref() {
         Some("authorization_code") => {
             let (Some(code), Some(verifier)) =
@@ -1704,13 +2014,15 @@ pub async fn token(
                     "code and code_verifier are required.",
                 ));
             };
-            store.exchange_code(client_id, code, verifier, form.redirect_uri.as_deref())
+            store
+                .exchange_code(&client, code, verifier, form.redirect_uri.as_deref())
+                .await
         }
         Some("refresh_token") => {
             let Some(refresh) = form.refresh_token.as_deref() else {
                 return token_error(TokenError::invalid_request("refresh_token is required."));
             };
-            store.refresh(client_id, refresh)
+            store.refresh(&client, refresh).await
         }
         _ => {
             return token_error(TokenError {
@@ -1746,7 +2058,11 @@ pub struct LinkView {
     pub privy: Option<PrivyLogin>,
 }
 
-fn link_refused(why: crate::tenants::LinkRefused) -> ApiError {
+fn link_refused(why: crate::tenants::LinkError) -> ApiError {
+    let why = match why {
+        crate::tenants::LinkError::Refused(why) => why,
+        crate::tenants::LinkError::Store(error) => return error.into(),
+    };
     match why {
         crate::tenants::LinkRefused::Unknown => ApiError::new(
             StatusCode::NOT_FOUND,
@@ -1773,18 +2089,16 @@ pub async fn link_view(
     let subject = state
         .tenants()
         .peek_link(&ticket, &headers)
+        .await
         .map_err(link_refused)?;
     let mut response = Json(LinkView {
-        guest: state.tenants().get(&subject).is_none(),
+        guest: state.tenants().get(&subject).await?.is_none(),
         privy: privy_login(&state),
     })
     .into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        state
-            .tenants()
-            .link_cookie(&ticket, state.public_url().starts_with("https://")),
-    );
+    response
+        .headers_mut()
+        .insert(header::SET_COOKIE, state.tenants().link_cookie(&ticket));
     Ok(response)
 }
 
@@ -1816,7 +2130,8 @@ pub async fn link_complete(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let body: LinkCompleteBody = serde_json::from_slice(&body).unwrap_or_default();
+    // An empty, malformed or oversized body confirms nothing.
+    let body: LinkCompleteBody = json_body(&body, MAX_DECISION_BODY_BYTES).unwrap_or_default();
     if !body.confirm || !state.tenants().link_cookie_matches(&headers, &ticket) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -1842,36 +2157,49 @@ pub async fn link_complete(
     let claim = state
         .tenants()
         .claim_link(&ticket, &headers)
+        .await
         .map_err(link_refused)?;
     let guest = claim.subject().to_string();
-    let PrivyApproval {
-        subject,
-        bound,
-        session,
-    } = approve_with_privy(&state, token).await?;
-    let record = state.tenants().get(&subject).ok_or_else(unknown_request)?;
+    let PrivyApproval { subject, session } = approve_with_privy(&state, token).await?;
+    let record = state
+        .tenants()
+        .get(&subject)
+        .await?
+        .ok_or_else(unknown_request)?;
     // The guest's credentials are about to pay from this wallet: they belong
     // to the session that attaches it and end when it signs out. They are
     // adopted before the wallet is bound, so a sign-out racing this link
     // either revokes them or leaves the guest without the wallet.
-    let live = || session_is_live(&state, &subject, &session);
-    let adopted = state
-        .oauth()
-        .is_none_or(|store| store.adopt_session(&guest, &session.id, live));
-    if !(adopted && state.cli().adopt_session(&guest, &session.id, live)) {
-        return Err(ApiError::new(
+    let signed_out = || {
+        ApiError::new(
             StatusCode::UNAUTHORIZED,
             "invalid_login",
             "You signed out before the wallet was linked. Sign in again.",
-        ));
+        )
+    };
+    if !session_is_live(&state, &subject, &session).await? {
+        return Err(signed_out());
+    }
+    match state.grants().adopt_session(&guest, &session.id).await? {
+        Adoption::Adopted => {}
+        Adoption::SessionSignedOut => return Err(signed_out()),
+        // An earlier attempt to link this connection was signed out, which
+        // revoked the connection's credentials. Attaching a wallet now would
+        // bring them back, so the app has to connect again instead.
+        Adoption::GuestRevoked => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "connection_ended",
+                "This connection was signed out before its wallet was linked. Connect the app again.",
+            ));
+        }
     }
     let mut linked = (*record).clone();
     linked.subject = guest.clone();
-    state.tenants().bind(linked);
-    claim.commit();
+    state.tenants().bind(linked).await?;
+    claim.commit().await?;
     tracing::info!(%guest, %subject, address = %record.pubkey, "guest connection linked to a wallet");
-    let funded = !(bound == Some(Bound::Created)
-        || state.wallet_probe().holds_nothing(&record.pubkey).await);
+    let funded = !state.wallet_probe().holds_nothing(&record.pubkey).await;
     let mut response = Json(LinkResult {
         address: record.pubkey.clone(),
         funded,
@@ -1879,11 +2207,7 @@ pub async fn link_complete(
     .into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
-        state.tenants().subject_cookie(
-            &subject,
-            &session,
-            state.public_url().starts_with("https://"),
-        ),
+        state.tenants().subject_cookie(&subject, &session),
     );
     Ok(response)
 }
@@ -1899,10 +2223,9 @@ pub async fn sign_out(State(state): State<AppState>, headers: HeaderMap) -> Resp
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => error.into_response(),
     };
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        crate::tenants::cookie::clear(state.public_url().starts_with("https://")),
-    );
+    response
+        .headers_mut()
+        .insert(header::SET_COOKIE, state.tenants().clear_subject_cookie());
     response
 }
 
@@ -1928,13 +2251,16 @@ async fn sign_out_session(state: &AppState, headers: &HeaderMap) -> Result<(), A
             "Your Privy sign-in could not be verified, so it was not signed out. Try again.",
         )
     })?;
-    privy.sign_out(&bearer);
-    let session = bearer.identity.session.id;
-    if let Some(store) = state.oauth() {
-        store.revoke_session(&session);
-    }
-    state.cli().revoke_session(&session);
-    tracing::info!("privy session signed out; derived tokens revoked");
+    // One tombstone refuses the session's sign-ins and every connector and
+    // CLI token approved in it, in every process.
+    state
+        .grants()
+        .revoke_session(&bearer.identity.session.id)
+        .await?;
+    tracing::info!(
+        expired = bearer.expired,
+        "privy session signed out; derived tokens revoked"
+    );
     Ok(())
 }
 
@@ -1943,10 +2269,16 @@ async fn sign_out_session(_state: &AppState, _headers: &HeaderMap) -> Result<(),
     Ok(())
 }
 
-/// `POST /oauth/revoke` (RFC 7009): always 200, whatever the token was.
+/// `POST /oauth/revoke` (RFC 7009): 200 whatever the token was, 503 when
+/// the store cannot record the revocation.
 pub async fn revoke(State(state): State<AppState>, Form(form): Form<RevokeForm>) -> StatusCode {
-    if let (Some(store), Some(token)) = (state.oauth(), form.token.as_deref()) {
-        store.revoke(token);
+    if let (Some(store), Some(token)) = (state.oauth(), form.token.as_deref())
+        && let Err(error) = store.revoke(token).await
+    {
+        // RFC 7009 §2.2.1: 503 tells the client to retry, rather than
+        // believe a token is revoked when it is not.
+        tracing::error!(%error, "token revocation could not reach the state store");
+        return StatusCode::SERVICE_UNAVAILABLE;
     }
     StatusCode::OK
 }
@@ -1955,6 +2287,9 @@ pub async fn revoke(State(state): State<AppState>, Form(form): Form<RevokeForm>)
 mod tests {
     use super::*;
     use crate::protocol::pkce_challenge;
+    use crate::store::conformance::manual_clock;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     const GROK_REDIRECT: &str = "https://grok.com/connectors/oauth/callback";
     const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
@@ -1973,470 +2308,701 @@ mod tests {
         }
     }
 
-    fn pending_for(client: &Client) -> PendingAuthorization {
-        PendingAuthorization {
-            id: random_token(),
-            client_id: client.client_id.clone(),
-            redirect_uri: GROK_REDIRECT.to_string(),
-            state: Some("st4te".to_string()),
-            code_challenge: pkce_challenge(VERIFIER),
-            scope: SCOPE.to_string(),
-            resource_uri: None,
-            session: None,
-            created_at: Instant::now(),
-        }
+    /// A store in process memory, on the wall clock.
+    fn memory_store() -> Store {
+        Store::new("https://cloud.test/", Grants::new(Kv::memory()))
     }
 
-    fn issued_pair(store: &Store, client: &Client) -> TokenResponse {
+    /// A store on a clock the test moves by hand, in unix milliseconds.
+    fn store_with_clock() -> (Store, Arc<AtomicU64>) {
+        let (clock, now) = manual_clock();
+        (
+            Store::new(
+                "https://cloud.test/",
+                Grants::new(Kv::memory_with_clock(clock)),
+            ),
+            now,
+        )
+    }
+
+    fn advance(now: &AtomicU64, by: Duration) {
+        now.fetch_add(millis(by), Ordering::SeqCst);
+    }
+
+    #[test]
+    fn registration_logs_name_callbacks_by_origin_only() {
+        let uris = [
+            "https://www.cursor.com/agents/mcp/oauth/callback?token=secret".to_string(),
+            "cursor://anysphere.cursor-mcp/oauth/callback".to_string(),
+            "http://localhost:8787/callback".to_string(),
+            "not a url".to_string(),
+        ];
+        let logged = redirect_origins(&uris);
+        assert_eq!(
+            logged,
+            "https://www.cursor.com cursor://anysphere.cursor-mcp http://localhost invalid"
+        );
+        assert!(!logged.contains("secret") && !logged.contains("callback"));
+        let many = vec!["https://a.example/cb".to_string(); MAX_REDIRECT_URIS + 5];
+        assert_eq!(
+            redirect_origins(&many).split(' ').count(),
+            MAX_REDIRECT_URIS
+        );
+    }
+
+    async fn register(store: &Store) -> Client {
+        store.register(grok_registration()).await.unwrap().0
+    }
+
+    fn pending_for(client: &Client) -> PendingAuthorization {
+        PendingAuthorization::new(
+            client.client_id.clone(),
+            GROK_REDIRECT.to_string(),
+            Some("st4te".to_string()),
+            pkce_challenge(VERIFIER),
+            None,
+        )
+    }
+
+    /// Park a request for `client` and approve it for `subject` in `session`.
+    async fn code_for(
+        store: &Store,
+        client: &Client,
+        subject: &str,
+        session: Option<&str>,
+    ) -> String {
         let request = pending_for(client);
         let id = request.id.clone();
-        store.create_pending(request).unwrap();
-        let (_, code) = store.approve(&id, "sub_1").unwrap();
+        store.create_pending(request).await.unwrap();
+        let epoch = store.grants.epoch(subject).await.unwrap();
         store
-            .exchange_code(&client.client_id, &code, VERIFIER, None)
+            .approve_in_session(&id, subject, session, epoch)
+            .await
             .unwrap()
-    }
-
-    #[test]
-    fn revoking_either_token_revokes_the_whole_grant_family() {
-        let store = Store::new("https://cloud.test/");
-        let (client, _) = store.register(grok_registration()).unwrap();
-
-        // Revoking the access token kills its refresh token.
-        let pair = issued_pair(&store, &client);
-        let other = issued_pair(&store, &client);
-        store.revoke(&pair.access_token);
-        assert!(store.authenticate(&pair.access_token).is_none());
-        assert!(
-            store
-                .refresh(&client.client_id, &pair.refresh_token)
-                .is_err()
-        );
-        assert!(
-            store.authenticate(&other.access_token).is_some(),
-            "other grants live"
-        );
-
-        // Revoking the refresh token kills its access token.
-        let pair = issued_pair(&store, &client);
-        store.revoke(&pair.refresh_token);
-        assert!(store.authenticate(&pair.access_token).is_none());
-
-        // The family survives rotation: revoking a descendant ends the
-        // original access token too.
-        let pair = issued_pair(&store, &client);
-        let rotated = store
-            .refresh(&client.client_id, &pair.refresh_token)
-            .unwrap();
-        store.revoke(&rotated.access_token);
-        assert!(store.authenticate(&pair.access_token).is_none());
-        assert!(
-            store
-                .refresh(&client.client_id, &rotated.refresh_token)
-                .is_err()
-        );
-        assert!(store.authenticate(&other.access_token).is_some());
-    }
-
-    #[test]
-    fn a_replayed_refresh_token_revokes_its_family() {
-        let store = Store::new("https://cloud.test/");
-        let (client, _) = store.register(grok_registration()).unwrap();
-        let pair = issued_pair(&store, &client);
-        let rotated = store
-            .refresh(&client.client_id, &pair.refresh_token)
-            .unwrap();
-        assert!(store.authenticate(&rotated.access_token).is_some());
-        assert!(
-            store
-                .refresh(&client.client_id, &pair.refresh_token)
-                .is_err()
-        );
-        assert!(store.authenticate(&rotated.access_token).is_none());
-        assert!(
-            store
-                .refresh(&client.client_id, &rotated.refresh_token)
-                .is_err()
-        );
-    }
-
-    /// A replay needs no stored marker, so it ends the family even when the
-    /// token table is full of other grants' rows.
-    #[test]
-    fn a_replay_revokes_its_family_when_the_table_is_full() {
-        let store = Store::new("https://cloud.test/");
-        let (client, _) = store.register(grok_registration()).unwrap();
-        let pair = issued_pair(&store, &client);
-        let first = store
-            .refresh(&client.client_id, &pair.refresh_token)
-            .unwrap();
-        let rotated = store
-            .refresh(&client.client_id, &first.refresh_token)
-            .unwrap();
-        {
-            let far = Instant::now() + REFRESH_TTL;
-            let mut tokens = store.tokens.lock().unwrap();
-            for index in tokens.len()..MAX_ROWS {
-                tokens.insert(
-                    format!("filler-{index}"),
-                    TokenRecord {
-                        kind: TokenKind::Access,
-                        client_id: "other".to_string(),
-                        subject: "other".to_string(),
-                        scope: SCOPE.to_string(),
-                        session: None,
-                        family: format!("other-{index}"),
-                        expires_at: far,
-                    },
-                );
-            }
-        }
-        // A rotation frees the rows it fills, so a full table still rotates.
-        let latest = store
-            .refresh(&client.client_id, &rotated.refresh_token)
-            .unwrap();
-        assert!(store.authenticate(&latest.access_token).is_some());
-
-        // Replaying any rotated-out generation still ends the family.
-        assert!(
-            store
-                .refresh(&client.client_id, &pair.refresh_token)
-                .is_err()
-        );
-        assert!(
-            store.authenticate(&latest.access_token).is_none(),
-            "the replay ended the family"
-        );
-        assert!(
-            store
-                .refresh(&client.client_id, &latest.refresh_token)
-                .is_err()
-        );
-        assert_eq!(store.tokens.lock().unwrap().len(), MAX_ROWS - 2);
-    }
-
-    /// Rotation does not grow the table: one client refreshing in a loop
-    /// cannot starve other grants of refreshes or new code exchanges.
-    #[test]
-    fn looping_refreshes_do_not_exhaust_the_token_table() {
-        let store = Store::new("https://cloud.test/");
-        let (client, _) = store.register(grok_registration()).unwrap();
-        let bystander = issued_pair(&store, &client);
-        let looping = issued_pair(&store, &client);
-        let mut current = looping.clone();
-        for _ in 0..MAX_ROWS {
-            current = store
-                .refresh(&client.client_id, &current.refresh_token)
-                .unwrap();
-        }
-        assert_eq!(store.tokens.lock().unwrap().len(), 4, "one pair per family");
-        assert!(
-            store.authenticate(&looping.access_token).is_none(),
-            "a rotation supersedes the family's access tokens"
-        );
-        assert!(store.authenticate(&current.access_token).is_some());
-
-        let rotated = store
-            .refresh(&client.client_id, &bystander.refresh_token)
-            .unwrap();
-        assert!(store.authenticate(&rotated.access_token).is_some());
-        let fresh = issued_pair(&store, &client);
-        assert!(store.authenticate(&fresh.access_token).is_some());
-
-        // The loop's first token is still recognised as a replay.
-        assert!(
-            store
-                .refresh(&client.client_id, &looping.refresh_token)
-                .is_err()
-        );
-        assert!(store.authenticate(&current.access_token).is_none());
-        assert!(store.authenticate(&rotated.access_token).is_some());
-    }
-
-    /// Only a token naming a live family revokes it: an unknown token, or
-    /// one naming another family, leaves this one alone.
-    #[test]
-    fn an_unknown_refresh_token_revokes_nothing() {
-        let store = Store::new("https://cloud.test/");
-        let (client, _) = store.register(grok_registration()).unwrap();
-        let pair = issued_pair(&store, &client);
-        for stray in [
-            random_token(),
-            format!("{}.{}", random_token(), random_token()),
-            ".".to_string(),
-            pair.access_token.clone(),
-        ] {
-            assert!(store.refresh(&client.client_id, &stray).is_err());
-        }
-        assert!(
-            store
-                .refresh(&client.client_id, &pair.refresh_token)
-                .is_ok()
-        );
+            .expect("a live request is approved")
+            .1
     }
 
     /// A grant for `subject`, approved in `session` (none for a guest).
-    fn grant(
+    async fn grant(
         store: &Store,
         client: &Client,
         subject: &str,
         session: Option<&str>,
     ) -> Result<TokenResponse, TokenError> {
-        let mut request = pending_for(client);
-        request.created_at = store.now();
-        let id = request.id.clone();
-        store.create_pending(request).unwrap();
-        let (_, code) = store
-            .approve_in_session(&id, subject, session, || true)
+        let code = code_for(store, client, subject, session).await;
+        store.exchange_code(client, &code, VERIFIER, None).await
+    }
+
+    async fn issued_pair(store: &Store, client: &Client) -> TokenResponse {
+        grant(store, client, "sub_1", None).await.unwrap()
+    }
+
+    async fn live(store: &Store, access_token: &str) -> bool {
+        store.authenticate(access_token).await.unwrap().is_some()
+    }
+
+    #[tokio::test]
+    async fn revoking_either_token_revokes_the_whole_grant_family() {
+        let store = memory_store();
+        let client = register(&store).await;
+
+        // Revoking the access token kills its refresh token.
+        let pair = issued_pair(&store, &client).await;
+        let other = issued_pair(&store, &client).await;
+        store.revoke(&pair.access_token).await.unwrap();
+        assert!(!live(&store, &pair.access_token).await);
+        assert!(store.refresh(&client, &pair.refresh_token).await.is_err());
+        assert!(live(&store, &other.access_token).await, "other grants live");
+
+        // Revoking the refresh token kills its access token.
+        let pair = issued_pair(&store, &client).await;
+        store.revoke(&pair.refresh_token).await.unwrap();
+        assert!(!live(&store, &pair.access_token).await);
+
+        // The family survives rotation: revoking a descendant ends the
+        // rotated refresh token too.
+        let pair = issued_pair(&store, &client).await;
+        let rotated = store.refresh(&client, &pair.refresh_token).await.unwrap();
+        store.revoke(&rotated.access_token).await.unwrap();
+        assert!(!live(&store, &rotated.access_token).await);
+        assert!(
+            store
+                .refresh(&client, &rotated.refresh_token)
+                .await
+                .is_err()
+        );
+        assert!(live(&store, &other.access_token).await);
+    }
+
+    #[tokio::test]
+    async fn a_replayed_refresh_token_revokes_its_family() {
+        let store = memory_store();
+        let client = register(&store).await;
+        let pair = issued_pair(&store, &client).await;
+        let rotated = store.refresh(&client, &pair.refresh_token).await.unwrap();
+        assert!(live(&store, &rotated.access_token).await);
+        assert!(store.refresh(&client, &pair.refresh_token).await.is_err());
+        assert!(!live(&store, &rotated.access_token).await);
+        assert!(
+            store
+                .refresh(&client, &rotated.refresh_token)
+                .await
+                .is_err()
+        );
+    }
+
+    /// A replay needs no stored marker per rotated token: any rotated-out
+    /// generation, however old, ends the family.
+    #[tokio::test]
+    async fn a_replay_of_any_generation_revokes_its_family() {
+        let store = memory_store();
+        let client = register(&store).await;
+        let pair = issued_pair(&store, &client).await;
+        let first = store.refresh(&client, &pair.refresh_token).await.unwrap();
+        let rotated = store.refresh(&client, &first.refresh_token).await.unwrap();
+        let latest = store
+            .refresh(&client, &rotated.refresh_token)
+            .await
             .unwrap();
-        store.exchange_code(&client.client_id, &code, VERIFIER, None)
+        assert!(live(&store, &latest.access_token).await);
+
+        assert!(store.refresh(&client, &pair.refresh_token).await.is_err());
+        assert!(
+            !live(&store, &latest.access_token).await,
+            "the replay ended the family"
+        );
+        assert!(store.refresh(&client, &latest.refresh_token).await.is_err());
+    }
+
+    /// Rotation holds one pair per family: a client refreshing in a loop
+    /// leaves no trail of live tokens, and starves nobody else.
+    #[tokio::test]
+    async fn looping_refreshes_keep_one_pair_per_family() {
+        // Enough rotations to show nothing accumulates.
+        const ROTATIONS: usize = 200;
+        let store = memory_store();
+        let client = register(&store).await;
+        let bystander = issued_pair(&store, &client).await;
+        let looping = issued_pair(&store, &client).await;
+        let mut current = looping.clone();
+        let mut superseded = Vec::new();
+        for _ in 0..ROTATIONS {
+            superseded.push(current.access_token.clone());
+            current = store
+                .refresh(&client, &current.refresh_token)
+                .await
+                .unwrap();
+        }
+        for access_token in &superseded {
+            assert!(
+                !live(&store, access_token).await,
+                "a rotation supersedes the family's access token"
+            );
+        }
+        assert!(live(&store, &current.access_token).await);
+        let family = family_of(&current.refresh_token).unwrap();
+        let record = store.grants.record(family).await.unwrap().unwrap();
+        assert_eq!(record.credential_keys.len(), 2, "one pair per family");
+
+        let rotated = store
+            .refresh(&client, &bystander.refresh_token)
+            .await
+            .unwrap();
+        assert!(live(&store, &rotated.access_token).await);
+        let fresh = issued_pair(&store, &client).await;
+        assert!(live(&store, &fresh.access_token).await);
+
+        // The loop's first token is still recognised as a replay.
+        assert!(
+            store
+                .refresh(&client, &looping.refresh_token)
+                .await
+                .is_err()
+        );
+        assert!(!live(&store, &current.access_token).await);
+        assert!(live(&store, &rotated.access_token).await);
+    }
+
+    /// Only a token naming a live family revokes it: an unknown token, or
+    /// one naming another family, leaves this one alone.
+    #[tokio::test]
+    async fn an_unknown_refresh_token_revokes_nothing() {
+        let store = memory_store();
+        let client = register(&store).await;
+        let pair = issued_pair(&store, &client).await;
+        for stray in [
+            random_token(),
+            format!("{}.{}", random_token(), random_token()),
+            ".".to_string(),
+            pair.access_token.clone(),
+            "x".repeat(MAX_ID_LEN + 1),
+        ] {
+            assert!(store.refresh(&client, &stray).await.is_err());
+        }
+        assert!(store.refresh(&client, &pair.refresh_token).await.is_ok());
     }
 
     /// Mint guest grants until the store refuses one; how many it took.
-    fn fill_with_guests(store: &Store, client: &Client) -> usize {
-        (0..MAX_ROWS)
-            .take_while(|i| grant(store, client, &format!("guest_{i}"), None).is_ok())
-            .count()
+    async fn fill_with_guests(store: &Store, client: &Client) -> usize {
+        let mut minted = 0;
+        while minted < GUEST_FAMILIES + 1 {
+            if grant(store, client, &format!("guest_{minted}"), None)
+                .await
+                .is_err()
+            {
+                break;
+            }
+            minted += 1;
+        }
+        minted
     }
 
-    /// Free guest grants fill only their own slice of the token table: a
+    /// Free guest grants fill only their own share of the store: a
     /// signed-in user still connects, and live guests still refresh.
-    #[test]
-    fn guest_grants_cannot_crowd_out_signed_in_users() {
-        let now = std::sync::Arc::new(Mutex::new(Instant::now()));
-        let clock_now = now.clone();
-        let store = Store::with_clock(
-            "https://cloud.test",
-            std::sync::Arc::new(move || *clock_now.lock().unwrap()),
-        );
-        let (client, _) = store.register(grok_registration()).unwrap();
-        let first_guest = grant(&store, &client, "guest_first", None).unwrap();
+    #[tokio::test]
+    async fn guest_grants_cannot_crowd_out_signed_in_users() {
+        let (store, now) = store_with_clock();
+        let client = register(&store).await;
+        let first_guest = grant(&store, &client, "guest_first", None).await.unwrap();
 
-        assert_eq!(fill_with_guests(&store, &client), GUEST_FAMILIES - 1);
+        assert_eq!(fill_with_guests(&store, &client).await, GUEST_FAMILIES - 1);
         assert_eq!(
             grant(&store, &client, "guest_late", None)
+                .await
                 .unwrap_err()
                 .error,
             "temporarily_unavailable"
         );
-        let user = grant(&store, &client, "sub_user", Some("sess_user")).unwrap();
-        assert!(store.authenticate(&user.access_token).is_some());
-        let rotated = store
-            .refresh(&client.client_id, &first_guest.refresh_token)
+        let user = grant(&store, &client, "sub_user", Some("sess_user"))
+            .await
             .unwrap();
-        assert!(store.authenticate(&rotated.access_token).is_some());
+        assert!(live(&store, &user.access_token).await);
+        let rotated = store
+            .refresh(&client, &first_guest.refresh_token)
+            .await
+            .unwrap();
+        assert!(live(&store, &rotated.access_token).await);
 
-        // Guest rows lapse after a day; a signed-in user's last a month.
-        *now.lock().unwrap() += GUEST_REFRESH_TTL + Duration::from_secs(1);
+        // Guest grants lapse after a day; a signed-in user's last a month.
+        advance(&now, GUEST_REFRESH_TTL + Duration::from_secs(1));
         assert!(
             store
-                .refresh(&client.client_id, &rotated.refresh_token)
+                .refresh(&client, &rotated.refresh_token)
+                .await
                 .is_err()
         );
-        let user = store
-            .refresh(&client.client_id, &user.refresh_token)
-            .unwrap();
-        assert!(store.authenticate(&user.access_token).is_some());
-        assert!(grant(&store, &client, "guest_late", None).is_ok());
+        let user = store.refresh(&client, &user.refresh_token).await.unwrap();
+        assert!(live(&store, &user.access_token).await);
+        assert!(grant(&store, &client, "guest_late", None).await.is_ok());
     }
 
-    /// One account looping approvals recycles its own grants only.
-    #[test]
-    fn a_subject_at_its_quota_gives_up_only_its_own_oldest_grant() {
-        let store = Store::new("https://cloud.test");
-        let (client, _) = store.register(grok_registration()).unwrap();
-        let bystander = grant(&store, &client, "sub_b", Some("sess_b")).unwrap();
-        let mut own: Vec<TokenResponse> = (0..=FAMILIES_PER_SUBJECT)
-            .map(|_| grant(&store, &client, "sub_a", Some("sess_a")).unwrap())
-            .collect();
+    /// A full guest share refuses an exchange without burning its code.
+    #[tokio::test]
+    async fn a_refused_exchange_does_not_consume_its_code() {
+        let store = memory_store();
+        let client = register(&store).await;
+        assert_eq!(fill_with_guests(&store, &client).await, GUEST_FAMILIES);
+        let code = code_for(&store, &client, "guest_waiting", None).await;
+        let err = store
+            .exchange_code(&client, &code, VERIFIER, Some(GROK_REDIRECT))
+            .await
+            .unwrap_err();
+        assert_eq!(err.error, "temporarily_unavailable");
         assert!(
             store
-                .refresh(&client.client_id, &own[0].refresh_token)
-                .is_err()
+                .kv
+                .read::<CodeGrant>(&code_key(&code))
+                .await
+                .unwrap()
+                .is_some()
         );
-        assert!(store.authenticate(&own[0].access_token).is_none());
-        own.remove(0);
-        for pair in &own {
-            assert!(store.authenticate(&pair.access_token).is_some());
-        }
-        assert!(store.authenticate(&bystander.access_token).is_some());
+
+        // Room is made: the same code now exchanges.
+        let room = store
+            .kv
+            .backend()
+            .zset_live(GUEST_FAMILIES_KEY, store.kv.now(), 1)
+            .await
+            .unwrap();
+        store
+            .kv
+            .backend()
+            .zset_remove(GUEST_FAMILIES_KEY, &room[0])
+            .await
+            .unwrap();
         assert!(
             store
-                .refresh(&client.client_id, &bystander.refresh_token)
+                .exchange_code(&client, &code, VERIFIER, Some(GROK_REDIRECT))
+                .await
                 .is_ok()
         );
     }
 
-    /// A session signed out while its approval was still in flight gets no
-    /// code: liveness is checked as the code is stored.
-    #[test]
-    fn a_signed_out_session_cannot_mint_a_code() {
-        let store = Store::new("https://cloud.test/");
-        let (client, _) = store.register(grok_registration()).unwrap();
-        for live in [false, true] {
-            let request = pending_for(&client);
-            let id = request.id.clone();
-            store.create_pending(request).unwrap();
-            assert_eq!(
-                store
-                    .approve_in_session(&id, "sub_1", Some("sess_a"), || live)
-                    .is_some(),
-                live
+    /// One account looping approvals recycles its own grants only.
+    #[tokio::test]
+    async fn a_subject_at_its_quota_gives_up_only_its_own_oldest_grant() {
+        let (store, now) = store_with_clock();
+        let client = register(&store).await;
+        let bystander = grant(&store, &client, "sub_b", Some("sess_b"))
+            .await
+            .unwrap();
+        let mut own = Vec::new();
+        for _ in 0..=FAMILIES_PER_SUBJECT {
+            // A later grant expires later: the oldest is the first to go.
+            advance(&now, Duration::from_millis(1));
+            own.push(
+                grant(&store, &client, "sub_a", Some("sess_a"))
+                    .await
+                    .unwrap(),
             );
         }
+        assert!(store.refresh(&client, &own[0].refresh_token).await.is_err());
+        assert!(!live(&store, &own[0].access_token).await);
+        own.remove(0);
+        for pair in &own {
+            assert!(live(&store, &pair.access_token).await);
+        }
+        assert!(live(&store, &bystander.access_token).await);
+        assert!(
+            store
+                .refresh(&client, &bystander.refresh_token)
+                .await
+                .is_ok()
+        );
+    }
+
+    /// A session signed out while its approval was in flight gets nothing
+    /// usable: the code it minted is refused at exchange.
+    #[tokio::test]
+    async fn a_signed_out_session_cannot_use_a_code() {
+        let store = memory_store();
+        let client = register(&store).await;
+        let code = code_for(&store, &client, "sub_1", Some("sess_a")).await;
+        store.grants.revoke_session("sess_a").await.unwrap();
+        assert_eq!(
+            store
+                .exchange_code(&client, &code, VERIFIER, None)
+                .await
+                .unwrap_err()
+                .description,
+            "the approval has been revoked"
+        );
+        // Control: another session's code exchanges.
+        let code = code_for(&store, &client, "sub_1", Some("sess_b")).await;
+        assert!(
+            store
+                .exchange_code(&client, &code, VERIFIER, None)
+                .await
+                .is_ok()
+        );
     }
 
     /// A guest link racing a sign-out of the session that approved it: once
     /// the sign-out is through, adoption refuses rather than attach the
     /// guest's tokens to a session nothing will revoke again.
-    #[test]
-    fn a_signed_out_session_cannot_adopt_guest_tokens() {
-        let store = Store::new("https://cloud.test/");
-        let (client, _) = store.register(grok_registration()).unwrap();
-        let request = pending_for(&client);
-        let id = request.id.clone();
-        store.create_pending(request).unwrap();
-        let (_, code) = store.approve(&id, "guest_1").unwrap();
-        let guest = store
-            .exchange_code(&client.client_id, &code, VERIFIER, None)
-            .unwrap();
+    #[tokio::test]
+    async fn a_signed_out_session_cannot_adopt_guest_tokens() {
+        let store = memory_store();
+        let client = register(&store).await;
+        let guest = grant(&store, &client, "guest_1", None).await.unwrap();
 
-        store.revoke_session("sess_a");
-        assert!(!store.adopt_session("guest_1", "sess_a", || false));
-        assert!(
+        store.grants.revoke_session("sess_a").await.unwrap();
+        assert_eq!(
             store
-                .tokens
-                .lock()
-                .unwrap()
-                .values()
-                .all(|token| token.session.is_none()),
+                .grants
+                .adopt_session("guest_1", "sess_a")
+                .await
+                .unwrap(),
+            Adoption::SessionSignedOut
+        );
+        assert!(
+            live(&store, &guest.access_token).await,
             "nothing adopted into a signed-out session"
         );
 
         // Control: a live session adopts them, and its sign-out ends them.
-        assert!(store.adopt_session("guest_1", "sess_a", || true));
-        store.revoke_session("sess_a");
-        assert!(store.authenticate(&guest.access_token).is_none());
+        assert_eq!(
+            store
+                .grants
+                .adopt_session("guest_1", "sess_b")
+                .await
+                .unwrap(),
+            Adoption::Adopted
+        );
+        store.grants.revoke_session("sess_b").await.unwrap();
+        assert!(!live(&store, &guest.access_token).await);
+
+        // A later live session must not bring the signed-out tokens back.
+        assert_eq!(
+            store
+                .grants
+                .adopt_session("guest_1", "sess_c")
+                .await
+                .unwrap(),
+            Adoption::GuestRevoked
+        );
+        assert!(!live(&store, &guest.access_token).await);
     }
 
-    #[test]
-    fn revoking_a_session_ends_its_codes_and_tokens_only() {
-        let store = Store::new("https://cloud.test/");
-        let (client, _) = store.register(grok_registration()).unwrap();
+    /// A guest's grant lives a day, a signed-in one a month. Issuing the
+    /// short one through the same client must not make the registration
+    /// expire under the long one.
+    #[tokio::test]
+    async fn a_short_grant_does_not_cut_a_client_registration_short() {
+        let (store, now) = store_with_clock();
+        let client = register(&store).await;
+        let signed_in = grant(&store, &client, "sub_1", Some("sess_1"))
+            .await
+            .unwrap();
+        grant(&store, &client, "guest_1", None).await.unwrap();
+
+        advance(
+            &now,
+            GUEST_REFRESH_TTL + CLIENT_IDLE_TTL + Duration::from_secs(1),
+        );
+        assert!(
+            store.client(&client.client_id).await.unwrap().is_some(),
+            "the registration outlives the guest grant"
+        );
+        assert!(
+            store
+                .refresh(&client, &signed_in.refresh_token)
+                .await
+                .is_ok(),
+            "so the signed-in host still refreshes"
+        );
+    }
+
+    /// A store on a backend that fails on demand.
+    fn faulty_store() -> (Store, Arc<crate::store::conformance::Faulty>) {
+        let clock = crate::store::system_clock();
+        let backend = Arc::new(crate::store::conformance::Faulty::new(clock.clone()));
+        let kv = Kv::new(
+            backend.clone(),
+            Arc::new(crate::store::Sealer::random()),
+            clock,
+        );
+        (Store::new("https://cloud.test/", Grants::new(kv)), backend)
+    }
+
+    /// An outage during a refresh must not spend the refresh token: the
+    /// host retries with it once the store is back, and that retry must be
+    /// a refresh, not a reuse that revokes the whole connection.
+    #[tokio::test]
+    async fn a_store_outage_leaves_a_refresh_token_usable() {
+        use crate::store::conformance::Op;
+        let (store, backend) = faulty_store();
+        let client = register(&store).await;
+        let pair = issued_pair(&store, &client).await;
+
+        for (op, prefix, why) in [
+            (Op::GetMany, "epoch:", "the revocation check cannot be read"),
+            (Op::Get, "grant:", "the grant record cannot be read"),
+            (Op::Set, "grant:", "the rotated grant cannot be stored"),
+        ] {
+            backend.fail(op, prefix);
+            let refused = store
+                .refresh(&client, &pair.refresh_token)
+                .await
+                .expect_err(why);
+            assert!(refused.is_transient(), "{why}: {}", refused.description);
+        }
+        backend.heal();
+        let rotated = store
+            .refresh(&client, &pair.refresh_token)
+            .await
+            .expect("the same token refreshes after the outage");
+        assert!(live(&store, &rotated.access_token).await);
+        assert!(
+            store.refresh(&client, &pair.refresh_token).await.is_err(),
+            "and it is still single-use"
+        );
+    }
+
+    /// The same for an authorization code.
+    #[tokio::test]
+    async fn a_store_outage_leaves_a_code_redeemable() {
+        use crate::store::conformance::Op;
+        let (store, backend) = faulty_store();
+        let client = register(&store).await;
+        let code = code_for(&store, &client, "sub_1", None).await;
+
+        for (op, prefix) in [(Op::GetMany, "epoch:"), (Op::Set, "grant:")] {
+            backend.fail(op, prefix);
+            let refused = store
+                .exchange_code(&client, &code, VERIFIER, None)
+                .await
+                .expect_err("the store is failing");
+            assert!(refused.is_transient(), "{}", refused.description);
+        }
+        backend.heal();
+        assert!(
+            store
+                .exchange_code(&client, &code, VERIFIER, None)
+                .await
+                .is_ok()
+        );
+        assert!(
+            store
+                .exchange_code(&client, &code, VERIFIER, None)
+                .await
+                .is_err(),
+            "and it is still single-use"
+        );
+    }
+
+    #[tokio::test]
+    async fn revoking_a_session_ends_its_codes_and_tokens_only() {
+        let store = memory_store();
+        let client = register(&store).await;
         let mut issued = Vec::new();
         for session in [Some("sess_a"), Some("sess_b"), None] {
-            let request = pending_for(&client);
-            let id = request.id.clone();
-            store.create_pending(request).unwrap();
-            let (_, code) = store
-                .approve_in_session(&id, "sub_1", session, || true)
-                .unwrap();
-            let tokens = store
-                .exchange_code(&client.client_id, &code, VERIFIER, None)
-                .unwrap();
+            let tokens = grant(&store, &client, "sub_1", session).await.unwrap();
             // Rotation keeps the binding.
-            let tokens = store
-                .refresh(&client.client_id, &tokens.refresh_token)
-                .unwrap();
-            issued.push(tokens);
+            issued.push(store.refresh(&client, &tokens.refresh_token).await.unwrap());
         }
-        let pending = pending_for(&client);
-        let id = pending.id.clone();
-        store.create_pending(pending).unwrap();
-        let (_, unused_code) = store
-            .approve_in_session(&id, "sub_1", Some("sess_a"), || true)
-            .unwrap();
+        let unused_code = code_for(&store, &client, "sub_1", Some("sess_a")).await;
         // An approval parked for funding in that session.
         let parked = pending_for(&client);
         let parked_id = parked.id.clone();
-        store.create_pending(parked).unwrap();
-        store.attach_session(&parked_id, Some("sess_a")).unwrap();
+        store.create_pending(parked).await.unwrap();
+        store
+            .attach_session(&parked_id, Some("sess_a"))
+            .await
+            .unwrap()
+            .unwrap();
 
-        store.revoke_session("sess_a");
-        assert!(store.pending(&parked_id).is_none(), "cannot resume");
-        assert!(store.approve(&parked_id, "sub_1").is_none());
-        assert!(store.authenticate(&issued[0].access_token).is_none());
+        store.grants.revoke_session("sess_a").await.unwrap();
+        // The parked approval can be finished only into the dead session.
+        let (_, parked_code) = store.approve(&parked_id, "sub_1").await.unwrap().unwrap();
         assert!(
             store
-                .refresh(&client.client_id, &issued[0].refresh_token)
+                .exchange_code(&client, &parked_code, VERIFIER, None)
+                .await
+                .is_err()
+        );
+        assert!(!live(&store, &issued[0].access_token).await);
+        assert!(
+            store
+                .refresh(&client, &issued[0].refresh_token)
+                .await
                 .is_err()
         );
         assert!(
             store
-                .exchange_code(&client.client_id, &unused_code, VERIFIER, None)
+                .exchange_code(&client, &unused_code, VERIFIER, None)
+                .await
                 .is_err()
         );
-        assert!(store.authenticate(&issued[1].access_token).is_some());
-        assert!(store.authenticate(&issued[2].access_token).is_some());
+        assert!(live(&store, &issued[1].access_token).await);
+        assert!(live(&store, &issued[2].access_token).await);
     }
 
-    #[test]
-    fn a_known_host_name_with_a_foreign_callback_registers_as_generic() {
-        let store = Store::new("https://cloud.test/");
+    #[tokio::test]
+    async fn revoking_a_subject_ends_its_tokens_and_codes_only() {
+        let store = memory_store();
+        let client = register(&store).await;
+        let ours = grant(&store, &client, "sub_1", Some("sess_a"))
+            .await
+            .unwrap();
+        let theirs = grant(&store, &client, "sub_2", Some("sess_b"))
+            .await
+            .unwrap();
+        let unused_code = code_for(&store, &client, "sub_1", Some("sess_a")).await;
+        store.grants.revoke_subject("sub_1").await.unwrap();
+        assert!(!live(&store, &ours.access_token).await);
+        assert!(store.refresh(&client, &ours.refresh_token).await.is_err());
+        assert!(
+            store
+                .exchange_code(&client, &unused_code, VERIFIER, None)
+                .await
+                .is_err()
+        );
+        assert!(live(&store, &theirs.access_token).await);
+        // New approvals after the revocation work again.
+        let again = grant(&store, &client, "sub_1", Some("sess_a"))
+            .await
+            .unwrap();
+        assert!(live(&store, &again.access_token).await);
+    }
+
+    #[tokio::test]
+    async fn a_known_host_name_with_a_foreign_callback_registers_as_generic() {
+        let store = memory_store();
         let mut spoof = grok_registration();
         spoof.client_name = Some("ChatGPT".to_string());
         spoof.redirect_uris = vec!["https://attacker.example/callback".to_string()];
-        let (client, _) = store.register(spoof).unwrap();
+        let (client, _) = store.register(spoof).await.unwrap();
         assert_eq!(client.host, "generic");
+        let stored = store.client(&client.client_id).await.unwrap().unwrap();
+        assert_eq!(stored.host, "generic", "the host is derived again on load");
     }
 
-    #[test]
-    fn approval_refuses_a_code_for_a_callback_outside_the_host() {
-        let store = Store::new("https://cloud.test/");
-        let (client, _) = store.register(grok_registration()).unwrap();
+    #[tokio::test]
+    async fn approval_refuses_a_code_for_a_callback_outside_the_host() {
+        let store = memory_store();
+        let client = register(&store).await;
         let mut foreign = pending_for(&client);
         foreign.redirect_uri = "https://attacker.example/callback".to_string();
         let id = foreign.id.clone();
-        store.create_pending(foreign).unwrap();
-        assert!(store.approve(&id, "sub_victim").is_none());
+        store.create_pending(foreign).await.unwrap();
+        assert!(store.approve(&id, "sub_victim").await.unwrap().is_none());
+        assert!(store.pending(&id).await.unwrap().is_none(), "dropped");
 
         let genuine = pending_for(&client);
         let id = genuine.id.clone();
-        store.create_pending(genuine).unwrap();
-        assert!(store.approve(&id, "sub_victim").is_some());
+        store.create_pending(genuine).await.unwrap();
+        assert!(store.approve(&id, "sub_victim").await.unwrap().is_some());
     }
 
-    #[test]
-    fn registration_accepts_public_clients_with_sane_redirects() {
-        let store = Store::new("https://cloud.test/");
-        let (client, secret) = store.register(grok_registration()).unwrap();
+    #[tokio::test]
+    async fn registration_accepts_public_clients_with_sane_redirects() {
+        let store = memory_store();
+        let (client, secret) = store.register(grok_registration()).await.unwrap();
         assert!(client.client_id.starts_with("cli_"));
         assert_eq!(client.client_name.as_deref(), Some("Grok"));
         assert_eq!(client.host, "grok");
         assert_eq!(client.token_endpoint_auth_method, "none");
         assert!(secret.is_none(), "public clients get no secret");
-        assert_eq!(
-            store.client(&client.client_id).unwrap().redirect_uris[..],
-            [GROK_REDIRECT]
+        let stored = store.client(&client.client_id).await.unwrap().unwrap();
+        assert_eq!(stored.redirect_uris[..], [GROK_REDIRECT]);
+        assert_eq!(stored.host, "grok");
+        assert!(
+            store
+                .authenticate_client(&client.client_id, None)
+                .await
+                .is_ok()
         );
-        assert!(store.authenticate_client(&client.client_id, None).is_ok());
 
         // Loopback http is fine for native apps; anything else must be https.
         let mut local = grok_registration();
         local.redirect_uris = vec!["http://127.0.0.1:5000/cb".to_string()];
-        assert!(store.register(local).is_ok());
+        assert!(store.register(local).await.is_ok());
         let mut plain = grok_registration();
         plain.redirect_uris = vec!["http://example.com/cb".to_string()];
         assert_eq!(
-            store.register(plain).unwrap_err().error,
+            store.register(plain).await.unwrap_err().error,
             "invalid_client_metadata"
         );
         let mut none = grok_registration();
         none.redirect_uris.clear();
-        assert!(store.register(none).is_err());
+        assert!(store.register(none).await.is_err());
         // A client that wants a secret gets one, once, and must present it.
         let mut with_secret = grok_registration();
         with_secret.token_endpoint_auth_method = Some("client_secret_basic".to_string());
-        let (client, secret) = store.register(with_secret).unwrap();
+        let (client, secret) = store.register(with_secret).await.unwrap();
         let secret = secret.expect("secret issued");
         assert!(
             store
                 .authenticate_client(&client.client_id, Some(&secret))
+                .await
                 .is_ok()
         );
         assert_eq!(
             store
                 .authenticate_client(&client.client_id, None)
+                .await
                 .unwrap_err()
                 .error,
             "invalid_client"
@@ -2444,32 +3010,31 @@ mod tests {
         assert_eq!(
             store
                 .authenticate_client(&client.client_id, Some("nope"))
+                .await
                 .unwrap_err()
                 .error,
             "invalid_client"
         );
         let mut jwt = grok_registration();
         jwt.token_endpoint_auth_method = Some("private_key_jwt".to_string());
-        assert!(store.register(jwt).is_err());
+        assert!(store.register(jwt).await.is_err());
         let mut implicit = grok_registration();
         implicit.response_types = Some(vec!["token".to_string()]);
-        assert!(store.register(implicit).is_err());
+        assert!(store.register(implicit).await.is_err());
     }
 
     /// connect/03: what a registration stores is bounded however large the
-    /// request, so open registration cannot grow the heap without limit.
-    #[test]
-    fn registration_stores_a_bounded_client() {
-        let store = Store::new("https://cloud.test/");
-        let invalid = |req: RegistrationRequest| store.register(req).unwrap_err().error;
-
+    /// request, so open registration cannot grow the store without limit.
+    #[tokio::test]
+    async fn registration_stores_a_bounded_client() {
+        let store = memory_store();
         let mut repeated = grok_registration();
         repeated.redirect_uris = vec![GROK_REDIRECT.to_string(); 10_000];
         repeated.grant_types = Some(vec!["refresh_token".to_string(); 10_000]);
         repeated.response_types = Some(vec!["code".to_string(); 10_000]);
         repeated.scope = Some(format!("{} mcp", "s".repeat(100_000)));
-        let (client, _) = store.register(repeated).unwrap();
-        let stored = store.client(&client.client_id).unwrap();
+        let (client, _) = store.register(repeated).await.unwrap();
+        let stored = store.client(&client.client_id).await.unwrap().unwrap();
         assert_eq!(stored.redirect_uris[..], [GROK_REDIRECT]);
         assert_eq!(stored.grant_types, ["refresh_token"]);
         assert_eq!(stored.response_types, ["code"]);
@@ -2482,384 +3047,251 @@ mod tests {
         };
         let mut many = grok_registration();
         many.redirect_uris = distinct(MAX_REDIRECT_URIS + 1);
-        assert_eq!(invalid(many), "invalid_client_metadata");
+        assert_eq!(
+            store.register(many).await.unwrap_err().error,
+            "invalid_client_metadata"
+        );
         let mut long = grok_registration();
         long.redirect_uris = vec![format!(
             "https://host.example/{}",
             "a".repeat(MAX_REDIRECT_URI_LEN)
         )];
-        assert_eq!(invalid(long), "invalid_client_metadata");
+        assert_eq!(
+            store.register(long).await.unwrap_err().error,
+            "invalid_client_metadata"
+        );
 
         // Control: the most a client may register is accepted as sent.
         let mut most = grok_registration();
         most.redirect_uris = distinct(MAX_REDIRECT_URIS);
-        let (client, _) = store.register(most).unwrap();
+        let (client, _) = store.register(most).await.unwrap();
         assert_eq!(client.redirect_uris.len(), MAX_REDIRECT_URIS);
     }
 
-    /// connect/05: open registration cannot push out a client that users
-    /// are signed in through; only registrations nobody uses make way.
-    #[test]
-    fn a_full_client_table_never_evicts_a_client_in_use() {
-        let store = Store::new("https://cloud.test/");
-        let (used, _) = store.register(grok_registration()).unwrap();
-        let pair = grant(&store, &used, "sub_1", Some("sess_1")).unwrap();
-        let (idle, _) = store.register(grok_registration()).unwrap();
-        for _ in 0..MAX_ROWS {
-            store.register(grok_registration()).unwrap();
-        }
-        assert!(store.client(&used.client_id).is_some());
-        assert!(store.refresh(&used.client_id, &pair.refresh_token).is_ok());
+    /// connect/05: a registration nobody connects through is forgotten; one
+    /// that users are signed in through stays as long as their grants.
+    #[tokio::test]
+    async fn an_idle_client_lapses_but_a_client_in_use_stays() {
+        let (store, now) = store_with_clock();
+        let used = register(&store).await;
+        let pair = grant(&store, &used, "sub_1", Some("sess_1")).await.unwrap();
+        let idle = register(&store).await;
+        advance(&now, CLIENT_IDLE_TTL + Duration::from_secs(1));
         assert!(
-            store.client(&idle.client_id).is_none(),
+            store.client(&idle.client_id).await.unwrap().is_none(),
             "unused, so it went"
         );
-        assert_eq!(store.clients.lock().unwrap().len(), MAX_ROWS);
-
-        // Every client in use: registration waits rather than evict one.
-        {
-            let ids: Vec<String> = store.clients.lock().unwrap().keys().cloned().collect();
-            let far = store.now() + ACCESS_TTL;
-            let mut tokens = store.tokens.lock().unwrap();
-            for id in ids {
-                tokens.insert(
-                    format!("held-{id}"),
-                    TokenRecord {
-                        kind: TokenKind::Access,
-                        client_id: id.clone(),
-                        subject: "sub_x".to_string(),
-                        scope: SCOPE.to_string(),
-                        session: None,
-                        family: id,
-                        expires_at: far,
-                    },
-                );
-            }
-        }
-        assert_eq!(
-            store.register(grok_registration()).unwrap_err().error,
-            "temporarily_unavailable"
-        );
-        assert!(store.client(&used.client_id).is_some());
+        assert!(store.client(&used.client_id).await.unwrap().is_some());
+        assert!(store.refresh(&used, &pair.refresh_token).await.is_ok());
     }
 
-    /// connect/06: a burst of anonymous authorization requests displaces
-    /// itself, oldest first, instead of refusing every sign-in; a request a
-    /// signed-in user parked for funding is never displaced.
-    #[test]
-    fn a_burst_of_authorization_requests_cannot_lock_out_sign_ins() {
-        let store = Store::new("https://cloud.test");
-        let (client, _) = store.register(grok_registration()).unwrap();
+    /// connect/06: registrations and authorization requests are
+    /// unauthenticated, so a ceiling bounds what a flood can store; it
+    /// resets each window, and a request already parked stays approvable.
+    #[tokio::test]
+    async fn authorization_requests_are_bounded_per_window() {
+        let (store, now) = store_with_clock();
+        let client = register(&store).await;
         let parked = pending_for(&client);
-        store.create_pending(parked.clone()).unwrap();
-        store.attach_session(&parked.id, Some("sess_1")).unwrap();
-        let oldest = pending_for(&client);
-        store.create_pending(oldest.clone()).unwrap();
-        for _ in 0..MAX_ROWS {
-            store.create_pending(pending_for(&client)).unwrap();
-        }
-        let late = pending_for(&client);
-        store.create_pending(late.clone()).unwrap();
-        assert!(store.pending(&late.id).is_some());
-        assert!(store.pending(&oldest.id).is_none(), "the oldest went");
-        assert!(store.pending(&parked.id).is_some(), "parked stays");
-        assert!(
-            store
-                .approve_in_session(&parked.id, "sub_1", None, || true)
-                .is_some()
-        );
-    }
-
-    /// connect/06: guest codes cannot crowd out an approval, and an approval
-    /// refused for want of room leaves its request to approve again.
-    #[test]
-    fn a_full_code_table_neither_refuses_users_nor_consumes_their_request() {
-        let store = Store::new("https://cloud.test");
-        let (client, _) = store.register(grok_registration()).unwrap();
-        for i in 0..MAX_ROWS {
-            let request = pending_for(&client);
-            store.create_pending(request.clone()).unwrap();
-            store.approve(&request.id, &format!("guest_{i}")).unwrap();
-        }
-        let request = pending_for(&client);
-        store.create_pending(request.clone()).unwrap();
-        let (_, code) = store
-            .approve_in_session(&request.id, "sub_1", Some("sess_1"), || true)
+        store.create_pending(parked.clone()).await.unwrap();
+        store
+            .attach_session(&parked.id, Some("sess_1"))
+            .await
+            .unwrap()
             .unwrap();
-        assert!(
-            store
-                .exchange_code(&client.client_id, &code, VERIFIER, None)
-                .is_ok()
-        );
-
-        // Every slot held by some session's code: refused, not consumed.
-        {
-            let mut codes = store.codes.lock().unwrap();
-            codes.clear();
-            for i in 0..MAX_ROWS {
-                codes.insert(
-                    format!("held-{i}"),
-                    CodeGrant {
-                        client_id: client.client_id.clone(),
-                        redirect_uri: GROK_REDIRECT.to_string(),
-                        code_challenge: pkce_challenge(VERIFIER),
-                        subject: format!("sub_{i}"),
-                        scope: SCOPE.to_string(),
-                        session: Some(format!("sess_{i}")),
-                        created_at: store.now(),
-                    },
-                );
-            }
+        for _ in 1..AUTHORIZATIONS_PER_MINUTE {
+            store.create_pending(pending_for(&client)).await.unwrap();
         }
-        let request = pending_for(&client);
-        store.create_pending(request.clone()).unwrap();
-        assert!(store.approve(&request.id, "guest_x").is_none());
-        assert!(store.pending(&request.id).is_some(), "still pending");
-        store.codes.lock().unwrap().remove("held-0");
-        assert!(store.approve(&request.id, "guest_x").is_some());
-    }
-
-    #[test]
-    fn a_full_token_store_does_not_consume_an_authorization_code() {
-        let store = Store::new("https://cloud.test");
-        let (client, _) = store.register(grok_registration()).unwrap();
-        let code = random_token();
-        store.codes.lock().unwrap().insert(
-            sha256_hex(&code),
-            CodeGrant {
-                session: None,
-                client_id: client.client_id.clone(),
-                redirect_uri: GROK_REDIRECT.to_string(),
-                code_challenge: pkce_challenge(VERIFIER),
-                subject: "sub_1".to_string(),
-                scope: SCOPE.to_string(),
-                created_at: store.now(),
-            },
-        );
-        let expires_at = store.now() + REFRESH_TTL;
-        let mut tokens = store.tokens.lock().unwrap();
-        for i in 0..MAX_ROWS - 1 {
-            tokens.insert(
-                format!("token_{i}"),
-                TokenRecord {
-                    session: None,
-                    kind: TokenKind::Access,
-                    client_id: client.client_id.clone(),
-                    subject: "sub_other".to_string(),
-                    scope: SCOPE.to_string(),
-                    family: format!("family_{i}"),
-                    expires_at,
-                },
-            );
-        }
-        drop(tokens);
-
-        let err = store
-            .exchange_code(&client.client_id, &code, VERIFIER, Some(GROK_REDIRECT))
+        let refused = store
+            .create_pending(pending_for(&client))
+            .await
             .unwrap_err();
-        assert_eq!(err.error, "temporarily_unavailable");
-        assert!(store.codes.lock().unwrap().contains_key(&sha256_hex(&code)));
-
-        store.tokens.lock().unwrap().clear();
-        assert!(
-            store
-                .exchange_code(&client.client_id, &code, VERIFIER, Some(GROK_REDIRECT))
-                .is_ok()
-        );
+        assert_eq!(refused.error, "busy");
+        advance(&now, RATE_WINDOW);
+        let late = pending_for(&client);
+        store.create_pending(late.clone()).await.unwrap();
+        assert!(store.pending(&late.id).await.unwrap().is_some());
+        assert!(store.approve(&parked.id, "sub_1").await.unwrap().is_some());
     }
 
-    #[test]
-    fn approve_issues_a_single_use_code_bound_to_the_verifier() {
-        let store = Store::new("https://cloud.test");
-        let (client, _) = store.register(grok_registration()).unwrap();
+    #[tokio::test]
+    async fn approve_issues_a_single_use_code_bound_to_the_verifier() {
+        let store = memory_store();
+        let client = register(&store).await;
         let request = pending_for(&client);
-        store.create_pending(request.clone()).unwrap();
-        assert!(store.pending(&request.id).is_some());
+        store.create_pending(request.clone()).await.unwrap();
+        assert!(store.pending(&request.id).await.unwrap().is_some());
 
-        let (approved, code) = store.approve(&request.id, "sub_1").unwrap();
+        let (approved, code) = store.approve(&request.id, "sub_1").await.unwrap().unwrap();
         assert_eq!(approved.state.as_deref(), Some("st4te"));
-        assert!(store.pending(&request.id).is_none(), "consumed");
-
-        let wrong = store.exchange_code(
-            &client.client_id,
-            &code,
-            &"a".repeat(43),
-            Some(GROK_REDIRECT),
+        assert!(
+            store.pending(&request.id).await.unwrap().is_none(),
+            "consumed"
         );
+        assert!(store.approve(&request.id, "sub_1").await.unwrap().is_none());
+
+        let wrong = store
+            .exchange_code(&client, &code, &"a".repeat(43), Some(GROK_REDIRECT))
+            .await;
         assert_eq!(wrong.unwrap_err().error, "invalid_grant");
         // A wrong verifier burned the code.
-        let again = store.exchange_code(&client.client_id, &code, VERIFIER, Some(GROK_REDIRECT));
+        let again = store
+            .exchange_code(&client, &code, VERIFIER, Some(GROK_REDIRECT))
+            .await;
         assert_eq!(again.unwrap_err().error, "invalid_grant");
     }
 
-    #[test]
-    fn exchange_accepts_the_full_rfc7636_verifier_alphabet() {
-        let store = Store::new("https://cloud.test");
-        let (client, _) = store.register(grok_registration()).unwrap();
+    #[tokio::test]
+    async fn exchange_accepts_the_full_rfc7636_verifier_alphabet() {
+        let store = memory_store();
+        let client = register(&store).await;
         // The Python MCP SDK generates 128-character verifiers from this
         // alphabet, including '.' and '~'.
         let verifier = format!("{}.~", "a".repeat(126));
         let mut request = pending_for(&client);
         request.code_challenge = pkce_challenge(&verifier);
-        store.create_pending(request.clone()).unwrap();
-        let (_, code) = store.approve(&request.id, "sub_1").unwrap();
+        store.create_pending(request.clone()).await.unwrap();
+        let (_, code) = store.approve(&request.id, "sub_1").await.unwrap().unwrap();
 
         let tokens = store
-            .exchange_code(&client.client_id, &code, &verifier, Some(GROK_REDIRECT))
+            .exchange_code(&client, &code, &verifier, Some(GROK_REDIRECT))
+            .await
             .unwrap();
         assert_eq!(
-            store.authenticate(&tokens.access_token).unwrap().id,
+            store
+                .authenticate(&tokens.access_token)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
             "sub_1"
         );
     }
 
-    #[test]
-    fn a_good_exchange_yields_tokens_that_authenticate_and_rotate() {
-        let store = Store::new("https://cloud.test");
-        let (client, _) = store.register(grok_registration()).unwrap();
-        let request = pending_for(&client);
-        store.create_pending(request.clone()).unwrap();
-        let (_, code) = store.approve(&request.id, "sub_1").unwrap();
-
+    #[tokio::test]
+    async fn a_good_exchange_yields_tokens_that_authenticate_and_rotate() {
+        let store = memory_store();
+        let client = register(&store).await;
+        let other = register(&store).await;
+        let code = code_for(&store, &client, "sub_1", None).await;
         let tokens = store
-            .exchange_code(&client.client_id, &code, VERIFIER, Some(GROK_REDIRECT))
+            .exchange_code(&client, &code, VERIFIER, Some(GROK_REDIRECT))
+            .await
             .unwrap();
         assert_eq!(tokens.token_type, "Bearer");
         assert_eq!(tokens.expires_in, 3600);
         assert_eq!(tokens.scope, SCOPE);
         assert_eq!(
-            store.authenticate(&tokens.access_token).unwrap().id,
+            store
+                .authenticate(&tokens.access_token)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
             "sub_1"
         );
         assert!(
-            store.authenticate(&tokens.refresh_token).is_none(),
+            !live(&store, &tokens.refresh_token).await,
             "refresh is not a bearer"
         );
 
-        let rotated = store
-            .refresh(&client.client_id, &tokens.refresh_token)
-            .unwrap();
+        let rotated = store.refresh(&client, &tokens.refresh_token).await.unwrap();
         assert_ne!(rotated.access_token, tokens.access_token);
-        assert_eq!(
-            store.authenticate(&rotated.access_token).unwrap().id,
-            "sub_1"
-        );
+        assert!(live(&store, &rotated.access_token).await);
         assert_eq!(
             store
-                .refresh(&client.client_id, &tokens.refresh_token)
+                .refresh(&other, &rotated.refresh_token)
+                .await
                 .unwrap_err()
                 .error,
             "invalid_grant",
-            "a used refresh token is dead"
+            "another client cannot use it"
         );
+        // Presenting it from the wrong client burned it, as a used token.
         assert_eq!(
             store
-                .refresh("cli_other", &rotated.refresh_token)
+                .refresh(&client, &rotated.refresh_token)
+                .await
                 .unwrap_err()
                 .error,
             "invalid_grant"
         );
 
-        store.revoke(&rotated.access_token);
-        assert!(store.authenticate(&rotated.access_token).is_none());
-        store.revoke("never-issued");
+        let fresh = issued_pair(&store, &client).await;
+        store.revoke(&fresh.access_token).await.unwrap();
+        assert!(!live(&store, &fresh.access_token).await);
+        store.revoke("never-issued").await.unwrap();
     }
 
-    #[test]
-    fn exchange_checks_client_and_redirect_binding() {
-        let store = Store::new("https://cloud.test");
-        let (client, _) = store.register(grok_registration()).unwrap();
-        let (other, _) = store.register(grok_registration()).unwrap();
-        let request = pending_for(&client);
-        store.create_pending(request.clone()).unwrap();
-        let (_, code) = store.approve(&request.id, "sub_1").unwrap();
+    #[tokio::test]
+    async fn exchange_checks_client_and_redirect_binding() {
+        let store = memory_store();
+        let client = register(&store).await;
+        let other = register(&store).await;
+        let code = code_for(&store, &client, "sub_1", None).await;
         assert_eq!(
             store
-                .exchange_code(&other.client_id, &code, VERIFIER, None)
+                .exchange_code(&other, &code, VERIFIER, None)
+                .await
                 .unwrap_err()
                 .error,
             "invalid_grant"
         );
-        let request = pending_for(&client);
-        store.create_pending(request.clone()).unwrap();
-        let (_, code) = store.approve(&request.id, "sub_1").unwrap();
+        let code = code_for(&store, &client, "sub_1", None).await;
         assert_eq!(
             store
-                .exchange_code(
-                    &client.client_id,
-                    &code,
-                    VERIFIER,
-                    Some("https://grok.com/other")
-                )
+                .exchange_code(&client, &code, VERIFIER, Some("https://grok.com/other"))
+                .await
                 .unwrap_err()
                 .error,
             "invalid_grant"
         );
     }
 
-    /// Expiry, driven by a clock the test owns.
-    #[test]
-    fn everything_expires_on_schedule() {
-        let now = std::sync::Arc::new(Mutex::new(Instant::now()));
-        let clock_now = now.clone();
-        let store = Store::with_clock(
-            "https://cloud.test",
-            std::sync::Arc::new(move || *clock_now.lock().unwrap()),
-        );
-        let advance = |d: Duration| {
-            let mut t = now.lock().unwrap();
-            *t += d;
-        };
-        let (client, _) = store.register(grok_registration()).unwrap();
-        // Requests are stamped from the same clock the store reads.
-        let pending_now = |client: &Client| {
-            let mut request = pending_for(client);
-            request.created_at = *now.lock().unwrap();
-            request
-        };
+    /// Expiry, driven by a clock the test owns. The store forgets an
+    /// expired record outright, so each refusal reads as unknown.
+    #[tokio::test]
+    async fn everything_expires_on_schedule() {
+        let (store, now) = store_with_clock();
+        let client = register(&store).await;
 
         // A pending request outlives nothing past REQUEST_TTL.
-        let request = pending_now(&client);
-        store.create_pending(request.clone()).unwrap();
-        advance(REQUEST_TTL + Duration::from_secs(1));
-        assert!(store.pending(&request.id).is_none());
-        assert!(store.approve(&request.id, "sub").is_none());
+        let request = pending_for(&client);
+        store.create_pending(request.clone()).await.unwrap();
+        advance(&now, REQUEST_TTL);
+        assert!(store.pending(&request.id).await.unwrap().is_none());
+        assert!(store.approve(&request.id, "sub").await.unwrap().is_none());
 
         // A code dies after CODE_TTL.
-        let request = pending_now(&client);
-        store.create_pending(request.clone()).unwrap();
-        let (_, code) = store.approve(&request.id, "sub_1").unwrap();
-        advance(CODE_TTL + Duration::from_secs(1));
+        let code = code_for(&store, &client, "sub_1", None).await;
+        advance(&now, CODE_TTL);
         assert_eq!(
             store
-                .exchange_code(&client.client_id, &code, VERIFIER, None)
+                .exchange_code(&client, &code, VERIFIER, None)
+                .await
                 .unwrap_err()
-                .description,
-            "the code has expired"
+                .error,
+            "invalid_grant"
         );
 
         // An access token dies after ACCESS_TTL, the refresh token after
         // REFRESH_TTL.
-        let request = pending_now(&client);
-        store.create_pending(request.clone()).unwrap();
-        let (_, code) = store.approve(&request.id, "sub_1").unwrap();
-        let tokens = store
-            .exchange_code(&client.client_id, &code, VERIFIER, None)
+        let tokens = grant(&store, &client, "sub_1", Some("sess_1"))
+            .await
             .unwrap();
-        advance(ACCESS_TTL - Duration::from_secs(1));
-        assert!(store.authenticate(&tokens.access_token).is_some());
-        advance(Duration::from_secs(2));
-        assert!(store.authenticate(&tokens.access_token).is_none());
-        let rotated = store
-            .refresh(&client.client_id, &tokens.refresh_token)
-            .unwrap();
-        advance(REFRESH_TTL + Duration::from_secs(1));
+        advance(&now, ACCESS_TTL - Duration::from_secs(1));
+        assert!(live(&store, &tokens.access_token).await);
+        advance(&now, Duration::from_secs(1));
+        assert!(!live(&store, &tokens.access_token).await);
+        let rotated = store.refresh(&client, &tokens.refresh_token).await.unwrap();
+        advance(&now, REFRESH_TTL);
         assert_eq!(
             store
-                .refresh(&client.client_id, &rotated.refresh_token)
+                .refresh(&client, &rotated.refresh_token)
+                .await
                 .unwrap_err()
-                .description,
-            "the refresh token has expired"
+                .error,
+            "invalid_grant"
         );
     }
 
@@ -2871,6 +3303,62 @@ mod tests {
     use axum::http::{Method, header};
     use serde_json::{Value, json};
     use tower::ServiceExt;
+
+    /// Whether `refresh` still rotates for `client_id`.
+    async fn refreshes(store: &Store, client_id: &str, refresh: &str) -> bool {
+        let client = store.client(client_id).await.unwrap().unwrap();
+        store.refresh(&client, refresh).await.is_ok()
+    }
+
+    /// A CLI token of `subject`, as `/v1/cli/complete` issues one.
+    async fn issue_cli_token(state: &AppState, subject: &str) -> String {
+        let epoch = state.grants().epoch(subject).await.unwrap();
+        state
+            .cli()
+            .issue_token(subject, None, &epoch, &random_token())
+            .await
+            .unwrap()
+    }
+
+    /// Hosts reach the OAuth endpoints cross-origin; the browser pages' API
+    /// is for the pages app's server-side proxy only and answers no CORS, so
+    /// no other web page can call it with a user's Privy token.
+    #[tokio::test]
+    async fn only_public_endpoints_answer_cross_origin_preflights() {
+        let preflight = |path: &'static str| {
+            app().oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri(path)
+                    .header(header::ORIGIN, "https://evil.example")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        let public = preflight("/oauth/token").await.unwrap();
+        assert!(
+            public
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
+        for path in [
+            "/api/connections/revoke-all",
+            "/api/oauth/authorize/request_id/approve",
+            "/api/cli/request_id/approve",
+            "/api/oauth/link/ticket",
+            "/api/session/logout",
+        ] {
+            let response = preflight(path).await.unwrap();
+            assert!(
+                !response
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+                "{path} answered a cross-origin preflight"
+            );
+        }
+    }
 
     fn app() -> Router {
         crate::router(
@@ -2954,7 +3442,7 @@ mod tests {
         send(app, req.body(Body::from(body.to_string())).unwrap()).await
     }
 
-    /// `pay_subject=…` from a `Set-Cookie`, ready to send back.
+    /// `__Host-pay_subject=…` (or another cookie) from a `Set-Cookie`, ready to send back.
     fn cookie_of(reply: &Reply) -> String {
         let set = reply.headers[header::SET_COOKIE].to_str().unwrap();
         set.split(';').next().unwrap().to_string()
@@ -2974,7 +3462,7 @@ mod tests {
             app,
             Request::builder()
                 .method(Method::POST)
-                .uri("/mcp")
+                .uri("/connect")
                 .header(header::HOST, "cloud.test")
                 .header(header::AUTHORIZATION, format!("Bearer {access}"))
                 .header(header::CONTENT_TYPE, "application/json")
@@ -2990,7 +3478,7 @@ mod tests {
                 app,
                 Request::builder()
                     .method(Method::POST)
-                    .uri("/mcp")
+                    .uri("/connect")
                     .header(header::HOST, "cloud.test")
                     .header(header::AUTHORIZATION, format!("Bearer {access}"))
                     .header("mcp-session-id", &sid)
@@ -3007,7 +3495,7 @@ mod tests {
             app,
             Request::builder()
                 .method(Method::POST)
-                .uri("/mcp")
+                .uri("/connect")
                 .header(header::HOST, "cloud.test")
                 .header(header::AUTHORIZATION, format!("Bearer {access}"))
                 .header("mcp-session-id", &sid)
@@ -3098,7 +3586,7 @@ mod tests {
         let reply = get(&app, "/.well-known/oauth-protected-resource").await;
         assert_eq!(reply.status, StatusCode::OK);
         let json = reply.json();
-        assert_eq!(json["resource"], "https://cloud.test/mcp");
+        assert_eq!(json["resource"], "https://cloud.test/connect");
         assert_eq!(json["authorization_servers"], json!(["https://cloud.test"]));
 
         let reply = get(&app, "/.well-known/oauth-authorization-server").await;
@@ -3335,7 +3823,7 @@ mod tests {
         // A foreign resource is refused.
         let reply = get(
             &app,
-            &authorize_path(&client_id, &[("resource", "https://other.test/mcp")]),
+            &authorize_path(&client_id, &[("resource", "https://other.test/connect")]),
         )
         .await;
         assert_eq!(reply.query("error").as_deref(), Some("invalid_target"));
@@ -3413,8 +3901,8 @@ mod tests {
     async fn metadata_is_also_served_at_the_path_based_locations() {
         let app = app();
         for path in [
-            "/.well-known/oauth-protected-resource/mcp",
-            "/.well-known/oauth-authorization-server/mcp",
+            "/.well-known/oauth-protected-resource/connect",
+            "/.well-known/oauth-authorization-server/connect",
             "/.well-known/openid-configuration",
         ] {
             let reply = get(&app, path).await;
@@ -3717,10 +4205,16 @@ mod tests {
         assert_eq!(tokens.status, StatusCode::OK, "{}", tokens.body);
         let refresh = tokens.json()["refresh_token"].as_str().unwrap().to_string();
 
+        // Registrations up to the ceiling (one was the host's own) never
+        // displace a registered client; past it they wait.
         let store = state.oauth().unwrap();
-        for _ in 0..MAX_ROWS {
-            store.register(grok_registration()).unwrap();
+        for _ in 1..REGISTRATIONS_PER_MINUTE {
+            store.register(grok_registration()).await.unwrap();
         }
+        assert_eq!(
+            store.register(grok_registration()).await.unwrap_err().error,
+            "busy"
+        );
         let rotated = post_form(
             &app,
             "/oauth/token",
@@ -3735,7 +4229,7 @@ mod tests {
     }
 
     /// connect/06, over HTTP: a host's authorization goes through after a
-    /// burst of parked requests filled the table.
+    /// burst of parked requests just under the ceiling.
     #[tokio::test]
     async fn authorize_still_parks_a_request_after_a_burst() {
         let state = AppState::new("https://cloud.test")
@@ -3743,9 +4237,9 @@ mod tests {
         let app = crate::router(state.clone());
         let client_id = register_grok(&app).await;
         let store = state.oauth().unwrap();
-        let client = store.client(&client_id).unwrap();
-        for _ in 0..MAX_ROWS {
-            store.create_pending(pending_for(&client)).unwrap();
+        let client = store.client(&client_id).await.unwrap().unwrap();
+        for _ in 1..AUTHORIZATIONS_PER_MINUTE {
+            store.create_pending(pending_for(&client)).await.unwrap();
         }
         let request_id = start_authorization(&app, &client_id, None).await;
         let view = get(&app, &format!("/api/oauth/authorize/{request_id}")).await;
@@ -3762,6 +4256,10 @@ mod tests {
 
         async fn privy_app() -> (Router, AppState, FakeApp, Arc<MockPrivy>) {
             let mock = Arc::new(MockPrivy::default());
+            // The page creates each user's wallet in the browser, owned by
+            // the user alone: pay-connect only ever finds it.
+            mock.browser_creates_wallets
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             let base = mock_privy(mock.clone()).await;
             let fake = FakeApp::new(&base);
             let state = AppState::new("https://cloud.test")
@@ -3773,6 +4271,73 @@ mod tests {
 
         fn approve_path(request_id: &str) -> String {
             format!("/api/oauth/authorize/{request_id}/approve")
+        }
+
+        #[tokio::test]
+        async fn a_passkey_only_account_adds_an_email_before_it_connects() {
+            let (app, state, fake, mock) = privy_app().await;
+            mock.passkey_only.lock().unwrap().insert(USER.to_string());
+            let client_id = register_grok(&app).await;
+            let request_id = start_authorization(&app, &client_id, None).await;
+            let token = fake.token_for(USER);
+            let subject = crate::privy::subject_for_user(USER);
+
+            let refused = post_json_with(
+                &app,
+                &approve_path(&request_id),
+                json!({}),
+                None,
+                Some(&token),
+            )
+            .await;
+            assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+            assert_eq!(refused.json()["error"], "contact_required");
+            // Nothing is bound for an account that cannot be reached.
+            assert!(state.tenants().get(&subject).await.unwrap().is_none());
+
+            // The page links an email; the same request then goes through.
+            mock.passkey_only.lock().unwrap().remove(USER);
+            let approved = post_json_with(
+                &app,
+                &approve_path(&request_id),
+                json!({}),
+                None,
+                Some(&token),
+            )
+            .await;
+            assert_eq!(approved.status, StatusCode::OK, "{}", approved.body);
+            assert!(state.tenants().get(&subject).await.unwrap().is_some());
+
+            // An account bound before it lost its contact is refused too.
+            mock.passkey_only.lock().unwrap().insert(USER.to_string());
+            let again = start_authorization(&app, &client_id, None).await;
+            let refused_again =
+                post_json_with(&app, &approve_path(&again), json!({}), None, Some(&token)).await;
+            assert_eq!(refused_again.json()["error"], "contact_required");
+        }
+
+        #[tokio::test]
+        async fn a_contact_removed_while_the_wallet_is_prepared_binds_nothing() {
+            let (app, state, fake, mock) = privy_app().await;
+            // The first read sees the email; the confirming read, after the
+            // wallet history is seeded, finds it removed.
+            *mock.contact_reads.lock().unwrap() = Some(1);
+            let client_id = register_grok(&app).await;
+            let request_id = start_authorization(&app, &client_id, None).await;
+            let token = fake.token_for(USER);
+
+            let refused = post_json_with(
+                &app,
+                &approve_path(&request_id),
+                json!({}),
+                None,
+                Some(&token),
+            )
+            .await;
+            assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+            assert_eq!(refused.json()["error"], "contact_required");
+            let subject = crate::privy::subject_for_user(USER);
+            assert!(state.tenants().get(&subject).await.unwrap().is_none());
         }
 
         #[tokio::test]
@@ -3799,15 +4364,24 @@ mod tests {
             .await;
             assert_eq!(approved.status, StatusCode::OK, "{}", approved.body);
             let cookie = cookie_of(&approved);
-            assert_eq!(state.tenants().len(), 1);
-            assert_eq!(mock.created.lock().unwrap().len(), 1);
+            assert_eq!(
+                state
+                    .tenants()
+                    .wallet_subjects(&crate::privy::subject_for_user(USER))
+                    .await
+                    .unwrap(),
+                [crate::privy::subject_for_user(USER)]
+            );
+            assert!(
+                mock.created.lock().unwrap().is_empty(),
+                "pay-connect creates no wallet"
+            );
             let mut headers = HeaderMap::new();
             headers.insert(header::COOKIE, cookie.parse().unwrap());
             let subject = state.tenants().subject_from_cookie(&headers).unwrap();
-            let tenant = state.tenants().get(&subject).unwrap();
+            let tenant = state.tenants().get(&subject).await.unwrap().unwrap();
             assert_eq!(tenant.provider, "privy");
             assert_eq!(tenant.pubkey, ADDRESS);
-            assert_eq!(tenant.credentials["app_secret"], "secret_test");
 
             assert_eq!(
                 approved.json()["fund"]["address"],
@@ -3842,7 +4416,8 @@ mod tests {
             let access = tokens.json()["access_token"].as_str().unwrap().to_string();
             assert!(topup_text(&app, &access).await.contains(ADDRESS));
 
-            // Same browser, another host: the cookie is enough, and no
+            // Same browser, another host: the cookie is recognised but is not
+            // a login. Approving needs the signed-in session again, and no
             // second wallet is created.
             let again = start_authorization(&app, &client_id, Some(&cookie)).await;
             let view = get_as(
@@ -3852,8 +4427,17 @@ mod tests {
             )
             .await;
             assert_eq!(view.json()["has_wallet"], true, "{}", view.body);
-            let approved =
-                post_json_as(&app, &approve_path(&again), json!({}), Some(&cookie)).await;
+            let refused = post_json_as(&app, &approve_path(&again), json!({}), Some(&cookie)).await;
+            assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{}", refused.body);
+            assert_eq!(refused.json()["error"], "login_required");
+            let approved = post_json_with(
+                &app,
+                &approve_path(&again),
+                json!({}),
+                Some(&cookie),
+                Some(&token),
+            )
+            .await;
             assert_eq!(approved.status, StatusCode::OK, "{}", approved.body);
 
             // A new browser, the same Privy user: recognised, wallet reused.
@@ -3862,8 +4446,18 @@ mod tests {
                 post_json_with(&app, &approve_path(&third), json!({}), None, Some(&token)).await;
             assert_eq!(approved.status, StatusCode::OK, "{}", approved.body);
             assert_eq!(cookie_of(&approved), cookie);
-            assert_eq!(state.tenants().len(), 1);
-            assert_eq!(mock.created.lock().unwrap().len(), 1);
+            assert_eq!(
+                state
+                    .tenants()
+                    .wallet_subjects(&crate::privy::subject_for_user(USER))
+                    .await
+                    .unwrap(),
+                [crate::privy::subject_for_user(USER)]
+            );
+            assert!(
+                mock.created.lock().unwrap().is_empty(),
+                "pay-connect creates no wallet"
+            );
         }
 
         /// Code and tokens for `token`'s Privy user, through the funding detour.
@@ -3917,8 +4511,8 @@ mod tests {
             let (app, state, fake, _) = privy_app().await;
             let client_id = register_grok(&app).await;
             let store = state.oauth().unwrap();
-            let client = store.client(&client_id).unwrap();
-            assert_eq!(fill_with_guests(store, &client), GUEST_FAMILIES);
+            let client = store.client(&client_id).await.unwrap().unwrap();
+            assert_eq!(fill_with_guests(store, &client).await, GUEST_FAMILIES);
 
             let request_id = start_authorization(&app, &client_id, None).await;
             let approved = post_json_as(
@@ -3963,6 +4557,8 @@ mod tests {
                 (Arc::new(crate::tenants::FixedHistory(0)), true),
             ] {
                 let mock = Arc::new(MockPrivy::default());
+                mock.browser_creates_wallets
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 let fake = FakeApp::new(&mock_privy(mock.clone()).await);
                 let state = AppState::new("https://cloud.test")
                     .with_mcp(crate::mcp::Config::new("https://cloud.test", vec![]))
@@ -3974,6 +4570,8 @@ mod tests {
                 let tenant = state
                     .tenants()
                     .get(&crate::privy::subject_for_user(USER))
+                    .await
+                    .unwrap()
                     .unwrap();
                 assert_eq!(
                     state
@@ -4019,6 +4617,8 @@ mod tests {
                 .unwrap();
             });
             let mock = Arc::new(MockPrivy::default());
+            mock.browser_creates_wallets
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             let fake = FakeApp::new(&mock_privy(mock.clone()).await);
             let state = AppState::new("https://cloud.test")
                 .with_mcp(crate::mcp::Config::new("https://cloud.test", vec![]))
@@ -4032,6 +4632,8 @@ mod tests {
             let tenant = state
                 .tenants()
                 .get(&crate::privy::subject_for_user(USER))
+                .await
+                .unwrap()
                 .unwrap();
             assert!(
                 state
@@ -4056,19 +4658,38 @@ mod tests {
             let token = fake.token_for(USER);
             let (access, _) = privy_tokens(&app, &client_id, &token).await;
             let subject = crate::privy::subject_for_user(USER);
-            let wallet = state.tenants().get(&subject).unwrap().wallet_id.clone();
-            state.tenants().bind({
-                let mut guest = (*state.tenants().get(&subject).unwrap()).clone();
-                guest.subject = "guest_linked".to_string();
-                guest
-            });
-            let cli_token = state.cli().issue_token(subject.clone(), None).unwrap();
+            let wallet = state
+                .tenants()
+                .get(&subject)
+                .await
+                .unwrap()
+                .unwrap()
+                .wallet_id
+                .clone();
+            state
+                .tenants()
+                .bind({
+                    let mut guest =
+                        (*state.tenants().get(&subject).await.unwrap().unwrap()).clone();
+                    guest.subject = "guest_linked".to_string();
+                    guest
+                })
+                .await
+                .unwrap();
+            let cli_token = issue_cli_token(&state, &subject).await;
 
             // An unchanged wallet keeps every credential.
             let (second, _) = privy_tokens(&app, &client_id, &token).await;
             let oauth = state.oauth().unwrap();
-            assert!(oauth.authenticate(&access).is_some());
-            assert!(state.cli().authenticate(&cli_token).is_some());
+            assert!(oauth.authenticate(&access).await.unwrap().is_some());
+            assert!(
+                state
+                    .cli()
+                    .authenticate(&cli_token)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
 
             // Privy moves the wallet to another user.
             {
@@ -4078,16 +4699,84 @@ mod tests {
             }
             let (fresh, _) = privy_tokens(&app, &client_id, &token).await;
             for stale in [&access, &second] {
-                assert!(oauth.authenticate(stale).is_none(), "stale bearer revoked");
+                assert!(
+                    oauth.authenticate(stale).await.unwrap().is_none(),
+                    "stale bearer revoked"
+                );
             }
-            assert!(state.cli().authenticate(&cli_token).is_none());
             assert!(
-                state.tenants().get("guest_linked").is_none(),
+                state
+                    .cli()
+                    .authenticate(&cli_token)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                state.tenants().get("guest_linked").await.unwrap().is_none(),
                 "aliases unbound"
             );
-            let rebound = state.tenants().get(&subject).unwrap();
+            let rebound = state.tenants().get(&subject).await.unwrap().unwrap();
             assert_ne!(rebound.wallet_id, wallet, "a new wallet for the user");
-            assert_eq!(oauth.authenticate(&fresh).unwrap().id, subject);
+            assert_eq!(
+                oauth.authenticate(&fresh).await.unwrap().unwrap().id,
+                subject
+            );
+        }
+
+        /// A wallet moved to another user is unbound even when the account
+        /// also lost its contact: the contact refusal does not skip it.
+        #[tokio::test]
+        async fn a_reassigned_wallet_is_unbound_even_without_a_contact() {
+            let (app, state, fake, mock) = privy_app().await;
+            let client_id = register_grok(&app).await;
+            let token = fake.token_for(USER);
+            let (access, _) = privy_tokens(&app, &client_id, &token).await;
+            let subject = crate::privy::subject_for_user(USER);
+            let cli_token = issue_cli_token(&state, &subject).await;
+
+            // Privy moves the wallet away, and the account has no contact.
+            {
+                let mut wallets = mock.wallets.lock().unwrap();
+                let entry = wallets.remove(USER).unwrap();
+                wallets.insert("did:privy:someone_else".to_string(), entry);
+            }
+            mock.browser_creates_wallets
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            mock.passkey_only.lock().unwrap().insert(USER.to_string());
+            let request_id = start_authorization(&app, &client_id, None).await;
+            let refused = post_json_with(
+                &app,
+                &approve_path(&request_id),
+                json!({}),
+                None,
+                Some(&token),
+            )
+            .await;
+            assert_eq!(
+                refused.json()["error"],
+                "contact_required",
+                "{}",
+                refused.body
+            );
+
+            let oauth = state.oauth().unwrap();
+            assert!(
+                oauth.authenticate(&access).await.unwrap().is_none(),
+                "stale bearer revoked"
+            );
+            assert!(
+                state
+                    .cli()
+                    .authenticate(&cli_token)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                state.tenants().get(&subject).await.unwrap().is_none(),
+                "binding gone"
+            );
         }
 
         /// A wallet Privy moved to another user is that user's alone once
@@ -4100,26 +4789,35 @@ mod tests {
             let client_id = register_grok(&app).await;
             let (access, refresh) = privy_tokens(&app, &client_id, &fake.token_for(USER)).await;
             let former = crate::privy::subject_for_user(USER);
-            let wallet = state.tenants().get(&former).unwrap().wallet_id.clone();
-            state.tenants().bind({
-                let mut linked = (*state.tenants().get(&former).unwrap()).clone();
-                linked.subject = "guest_linked".to_string();
-                linked
-            });
-            let cli_token = state.cli().issue_token(former.clone(), None).unwrap();
+            let wallet = state
+                .tenants()
+                .get(&former)
+                .await
+                .unwrap()
+                .unwrap()
+                .wallet_id
+                .clone();
+            state
+                .tenants()
+                .bind({
+                    let mut linked =
+                        (*state.tenants().get(&former).await.unwrap().unwrap()).clone();
+                    linked.subject = "guest_linked".to_string();
+                    linked
+                })
+                .await
+                .unwrap();
+            let cli_token = issue_cli_token(&state, &former).await;
 
             // Another user signing in with their own wallet changes nothing.
             mock.wallets.lock().unwrap().insert(
                 "did:privy:bystander".to_string(),
-                (
-                    "w_other".to_string(),
-                    vec![crate::privy::tests::SIGNER.to_string()],
-                ),
+                ("w_other".to_string(), vec![]),
             );
             privy_tokens(&app, &client_id, &fake.token_for("did:privy:bystander")).await;
             let oauth = state.oauth().unwrap();
-            assert!(oauth.authenticate(&access).is_some());
-            assert!(state.tenants().get("guest_linked").is_some());
+            assert!(oauth.authenticate(&access).await.unwrap().is_some());
+            assert!(state.tenants().get("guest_linked").await.unwrap().is_some());
 
             {
                 let mut wallets = mock.wallets.lock().unwrap();
@@ -4128,15 +4826,34 @@ mod tests {
             }
             privy_tokens(&app, &client_id, &fake.token_for(NEW_USER)).await;
             let owner = crate::privy::subject_for_user(NEW_USER);
-            assert_eq!(state.tenants().get(&owner).unwrap().wallet_id, wallet);
-            assert!(state.tenants().get(&former).is_none());
-            assert!(state.tenants().get("guest_linked").is_none());
-            assert!(oauth.authenticate(&access).is_none(), "access revoked");
+            assert_eq!(
+                state
+                    .tenants()
+                    .get(&owner)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .wallet_id,
+                wallet
+            );
+            assert!(state.tenants().get(&former).await.unwrap().is_none());
+            assert!(state.tenants().get("guest_linked").await.unwrap().is_none());
             assert!(
-                oauth.refresh(&client_id, &refresh).is_err(),
+                oauth.authenticate(&access).await.unwrap().is_none(),
+                "access revoked"
+            );
+            assert!(
+                !refreshes(oauth, &client_id, &refresh).await,
                 "refresh revoked"
             );
-            assert!(state.cli().authenticate(&cli_token).is_none());
+            assert!(
+                state
+                    .cli()
+                    .authenticate(&cli_token)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         }
 
         /// A wallet the provider moves while it is being bound (here: while
@@ -4157,13 +4874,12 @@ mod tests {
             }
             for moves in [false, true] {
                 let mock = Arc::new(MockPrivy::default());
-                mock.wallets.lock().unwrap().insert(
-                    USER.to_string(),
-                    (
-                        "w_moving".to_string(),
-                        vec![crate::privy::tests::SIGNER.to_string()],
-                    ),
-                );
+                mock.browser_creates_wallets
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                mock.wallets
+                    .lock()
+                    .unwrap()
+                    .insert(USER.to_string(), ("w_moving".to_string(), vec![]));
                 let fake = FakeApp::new(&mock_privy(mock.clone()).await);
                 let state = AppState::new("https://cloud.test")
                     .with_mcp(crate::mcp::Config::new("https://cloud.test", vec![]))
@@ -4188,10 +4904,19 @@ mod tests {
                 if moves {
                     assert_eq!(approved.status, StatusCode::CONFLICT, "{}", approved.body);
                     assert_eq!(approved.json()["error"], "wallet_changed");
-                    assert!(state.tenants().get(&subject).is_none());
+                    assert!(state.tenants().get(&subject).await.unwrap().is_none());
                 } else {
                     assert_eq!(approved.status, StatusCode::OK, "{}", approved.body);
-                    assert_eq!(state.tenants().get(&subject).unwrap().wallet_id, "w_moving");
+                    assert_eq!(
+                        state
+                            .tenants()
+                            .get(&subject)
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .wallet_id,
+                        "w_moving"
+                    );
                 }
             }
         }
@@ -4209,6 +4934,8 @@ mod tests {
                 json!({ "keys": [jwk("kid_1", &first)] }).to_string(),
             )));
             let mock = Arc::new(MockPrivy::default());
+            mock.browser_creates_wallets
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             let mut cfg = FakeApp::new(&mock_privy(mock.clone()).await).cfg;
             cfg.verification_key = None;
             cfg.jwks_url = mock_jwks(doc.clone()).await;
@@ -4221,7 +4948,7 @@ mod tests {
             let (access, _) =
                 privy_tokens(&app, &client_id, &signed_by(&first, "kid_1", USER)).await;
             let oauth = state.oauth().unwrap();
-            assert!(oauth.authenticate(&access).is_some());
+            assert!(oauth.authenticate(&access).await.unwrap().is_some());
 
             let garbage = post_json_with(
                 &app,
@@ -4232,7 +4959,7 @@ mod tests {
             )
             .await;
             assert_eq!(garbage.status, StatusCode::UNAUTHORIZED, "{}", garbage.body);
-            assert!(oauth.authenticate(&access).is_some());
+            assert!(oauth.authenticate(&access).await.unwrap().is_some());
 
             *doc.lock().unwrap() = Some(json!({ "keys": [jwk("kid_2", &rotated)] }).to_string());
             let out = post_json_with(
@@ -4244,7 +4971,10 @@ mod tests {
             )
             .await;
             assert_eq!(out.status, StatusCode::NO_CONTENT, "{}", out.body);
-            assert!(oauth.authenticate(&access).is_none(), "access revoked");
+            assert!(
+                oauth.authenticate(&access).await.unwrap().is_none(),
+                "access revoked"
+            );
         }
 
         /// Sign-out ends what a session approved even when its Privy token
@@ -4256,13 +4986,20 @@ mod tests {
             let client_id = register_grok(&app).await;
             let oauth = state.oauth().unwrap();
 
-            // Refused: other users' sign-outs fill the list and raise the floor.
+            // Refused: a sign-out-everywhere floor refuses the token for sign-in.
             let token = fake.token_for(USER);
             let (access, refresh) = privy_tokens(&app, &client_id, &token).await;
-            let privy = state.privy().unwrap();
-            for i in 0..=crate::privy::MAX_REVOKED_SESSIONS {
-                privy.revoke_session(&format!("sub_{i}"), &format!("sess_other_{i}"));
-            }
+            // "Sign out everywhere" refuses every login proven before now.
+            let floor_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 1;
+            state
+                .grants()
+                .sign_out_everywhere(&crate::privy::subject_for_user(USER), floor_secs)
+                .await
+                .unwrap();
             let request_id = start_authorization(&app, &client_id, None).await;
             let refused = post_json_with(
                 &app,
@@ -4273,12 +5010,15 @@ mod tests {
             )
             .await;
             assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{}", refused.body);
-            assert!(oauth.authenticate(&access).is_some());
+            assert!(oauth.authenticate(&access).await.unwrap().is_some());
             let out =
                 post_json_with(&app, "/api/session/logout", json!({}), None, Some(&token)).await;
             assert_eq!(out.status, StatusCode::NO_CONTENT, "{}", out.body);
-            assert!(oauth.authenticate(&access).is_none(), "access revoked");
-            assert!(oauth.refresh(&client_id, &refresh).is_err());
+            assert!(
+                oauth.authenticate(&access).await.unwrap().is_none(),
+                "access revoked"
+            );
+            assert!(!refreshes(oauth, &client_id, &refresh).await);
 
             // Expired: the token that approved has lapsed by sign-out time.
             // Past the raised floor, so these tokens sign in.
@@ -4300,8 +5040,14 @@ mod tests {
             let out =
                 post_json_with(&app, "/api/session/logout", json!({}), None, Some(&expired)).await;
             assert_eq!(out.status, StatusCode::NO_CONTENT, "{}", out.body);
-            assert!(oauth.authenticate(&access).is_none(), "access revoked");
-            assert!(oauth.authenticate(&other).is_some(), "other sessions live");
+            assert!(
+                oauth.authenticate(&access).await.unwrap().is_none(),
+                "access revoked"
+            );
+            assert!(
+                oauth.authenticate(&other).await.unwrap().is_some(),
+                "other sessions live"
+            );
         }
 
         #[tokio::test]
@@ -4311,19 +5057,22 @@ mod tests {
             let token = fake.token_for(USER);
             let (access, refresh) = privy_tokens(&app, &client_id, &token).await;
             let oauth = state.oauth().unwrap();
-            assert!(oauth.authenticate(&access).is_some());
+            assert!(oauth.authenticate(&access).await.unwrap().is_some());
 
             // Signing out without the Privy token only clears the cookie.
             let out = post_json(&app, "/api/session/logout", json!({})).await;
             assert_eq!(out.status, StatusCode::NO_CONTENT);
-            assert!(oauth.authenticate(&access).is_some());
+            assert!(oauth.authenticate(&access).await.unwrap().is_some());
 
             let out =
                 post_json_with(&app, "/api/session/logout", json!({}), None, Some(&token)).await;
             assert_eq!(out.status, StatusCode::NO_CONTENT);
-            assert!(oauth.authenticate(&access).is_none(), "access revoked");
             assert!(
-                oauth.refresh(&client_id, &refresh).is_err(),
+                oauth.authenticate(&access).await.unwrap().is_none(),
+                "access revoked"
+            );
+            assert!(
+                !refreshes(oauth, &client_id, &refresh).await,
                 "refresh revoked"
             );
 
@@ -4346,24 +5095,28 @@ mod tests {
                 "iat": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
             }));
             let (access, _) = privy_tokens(&app, &client_id, &fresh).await;
-            assert!(oauth.authenticate(&access).is_some());
+            assert!(oauth.authenticate(&access).await.unwrap().is_some());
         }
 
-        /// A wallet created during sign-in is funded
-        /// before the host gets its code: Approve answers with the address
-        /// and the still-open request, and the funding page approves by
-        /// cookie when done.
+        /// A wallet that holds nothing, as one the browser just created
+        /// does, is funded before the host gets its code: Approve answers
+        /// with the address and the still-open request, and the funding
+        /// page approves by cookie when done.
         #[tokio::test]
-        async fn a_new_wallet_is_funded_before_the_host_gets_its_code() {
+        async fn an_empty_wallet_is_funded_before_the_host_gets_its_code() {
             let mock = Arc::new(MockPrivy::default());
+            // The page creates each user's wallet in the browser, owned by
+            // the user alone: pay-connect only ever finds it.
+            mock.browser_creates_wallets
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             let base = mock_privy(mock.clone()).await;
             let fake = FakeApp::new(&base);
             let state = AppState::new("https://cloud.test")
                 .with_mcp(crate::mcp::Config::new("https://cloud.test", vec![]))
                 .with_privy(crate::privy::Privy::new(fake.cfg.clone()).unwrap())
                 .with_spend_history(std::sync::Arc::new(crate::tenants::FixedHistory(0)))
-                // Once created, the wallet is treated as funded.
-                .with_wallet_probe(Arc::new(crate::FixedProbe(false)));
+                // The wallet the browser just created holds nothing.
+                .with_wallet_probe(Arc::new(crate::FixedProbe(true)));
             let app = crate::router(state.clone());
             let client_id = register_grok(&app).await;
             let request_id = start_authorization(&app, &client_id, None).await;
@@ -4383,7 +5136,13 @@ mod tests {
             assert!(first.json().get("redirect").is_none(), "no code yet");
             let cookie = cookie_of(&first);
             assert!(
-                state.oauth().unwrap().pending(&request_id).is_some(),
+                state
+                    .oauth()
+                    .unwrap()
+                    .pending(&request_id)
+                    .await
+                    .unwrap()
+                    .is_some(),
                 "the request stays open while the user funds"
             );
 
@@ -4397,15 +5156,20 @@ mod tests {
                     .unwrap()
                     .contains("code=")
             );
-            assert!(state.oauth().unwrap().pending(&request_id).is_none());
+            assert!(
+                state
+                    .oauth()
+                    .unwrap()
+                    .pending(&request_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
 
-            // A returning user whose wallet holds something is never detoured.
-            let again = start_authorization(&app, &client_id, None).await;
-            let third =
-                post_json_with(&app, &approve_path(&again), json!({}), None, Some(&token)).await;
-            assert_eq!(third.status, StatusCode::OK, "{}", third.body);
-            assert!(third.json()["redirect"].as_str().unwrap().contains("code="));
-            assert_eq!(mock.created.lock().unwrap().len(), 1);
+            assert!(
+                mock.created.lock().unwrap().is_empty(),
+                "pay-connect creates no wallet"
+            );
         }
 
         /// A guest connects with no wallet, browses, and is handed a link the
@@ -4426,8 +5190,19 @@ mod tests {
             .await;
             assert_eq!(approved.status, StatusCode::OK, "{}", approved.body);
             let guest_cookie = cookie_of(&approved);
-            assert!(guest_cookie.starts_with("pay_guest="), "{guest_cookie}");
-            assert!(state.tenants().is_empty(), "no wallet bound");
+            assert!(
+                guest_cookie.starts_with("__Host-pay_guest="),
+                "{guest_cookie}"
+            );
+            assert!(
+                state
+                    .tenants()
+                    .get(&crate::privy::subject_for_user(USER))
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "no wallet bound"
+            );
             let redirect = Url::parse(approved.json()["redirect"].as_str().unwrap()).unwrap();
             let code = redirect
                 .query_pairs()
@@ -4515,9 +5290,22 @@ mod tests {
             assert_eq!(linked.status, StatusCode::OK, "{}", linked.body);
             assert_eq!(linked.json()["address"], ADDRESS);
             assert_eq!(linked.json()["funded"], false, "new wallets need funding");
-            assert!(cookie_of(&linked).starts_with("pay_subject=sub_"));
-            assert_eq!(mock.created.lock().unwrap().len(), 1);
-            assert_eq!(state.tenants().len(), 2, "guest subject and privy subject");
+            assert!(cookie_of(&linked).starts_with("__Host-pay_subject=sub_"));
+            assert!(
+                mock.created.lock().unwrap().is_empty(),
+                "pay-connect creates no wallet"
+            );
+            let bound = state
+                .tenants()
+                .wallet_subjects(&crate::privy::subject_for_user(USER))
+                .await
+                .unwrap();
+            assert_eq!(bound.len(), 2, "guest subject and privy subject: {bound:?}");
+            assert!(
+                bound
+                    .iter()
+                    .any(|subject| crate::tenants::is_guest(subject))
+            );
 
             // The guest's token now pays from that wallet; the ticket is spent.
             assert!(topup_text(&app, &access).await.contains(ADDRESS));
@@ -4533,7 +5321,15 @@ mod tests {
             let out =
                 post_json_with(&app, "/api/session/logout", json!({}), None, Some(&token)).await;
             assert_eq!(out.status, StatusCode::NO_CONTENT);
-            assert!(state.oauth().unwrap().authenticate(&access).is_none());
+            assert!(
+                state
+                    .oauth()
+                    .unwrap()
+                    .authenticate(&access)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         }
 
         /// connect/07: a guest's wallet-link URL forwarded to someone else
@@ -4585,7 +5381,7 @@ mod tests {
             let view = get(&app, &path).await;
             assert_eq!(view.status, StatusCode::FORBIDDEN, "{}", view.body);
             assert_eq!(view.json()["error"], "other_browser");
-            let link_cookie = state.tenants().link_cookie(&ticket, true);
+            let link_cookie = state.tenants().link_cookie(&ticket);
             let link_cookie = link_cookie.to_str().unwrap().split(';').next().unwrap();
             let linked = post_json_with(
                 &app,
@@ -4597,7 +5393,15 @@ mod tests {
             .await;
             assert_eq!(linked.status, StatusCode::FORBIDDEN, "{}", linked.body);
             assert_eq!(linked.json()["error"], "other_browser");
-            assert!(state.tenants().is_empty(), "nothing bound to the guest");
+            assert!(
+                state
+                    .tenants()
+                    .get(&crate::privy::subject_for_user(USER))
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "nothing bound"
+            );
             assert_eq!(mock.created.lock().unwrap().len(), 0);
             let still = topup_message(&app, &access).await;
             assert!(still["error"].is_object(), "the guest still cannot pay");
@@ -4620,9 +5424,12 @@ mod tests {
             let cookie = cookie_of(&first);
             let by_cookie = |cookie: String| {
                 let app = app.clone();
+                let state = state.clone();
                 let client_id = client_id.clone();
                 async move {
                     let request = start_authorization(&app, &client_id, Some(&cookie)).await;
+                    // As after a fund answer: the request waits for this login session.
+                    park_for_cookie(&state, &request, &cookie).await;
                     post_json_as(&app, &approve_path(&request), json!({}), Some(&cookie)).await
                 }
             };
@@ -4649,14 +5456,17 @@ mod tests {
             let access = tokens.json()["access_token"].as_str().unwrap().to_string();
             let refresh = tokens.json()["refresh_token"].as_str().unwrap().to_string();
             let oauth = state.oauth().unwrap();
-            assert!(oauth.authenticate(&access).is_some());
+            assert!(oauth.authenticate(&access).await.unwrap().is_some());
 
             let out =
                 post_json_with(&app, "/api/session/logout", json!({}), None, Some(&token)).await;
             assert_eq!(out.status, StatusCode::NO_CONTENT);
-            assert!(oauth.authenticate(&access).is_none(), "access revoked");
             assert!(
-                oauth.refresh(&client_id, &refresh).is_err(),
+                oauth.authenticate(&access).await.unwrap().is_none(),
+                "access revoked"
+            );
+            assert!(
+                !refreshes(oauth, &client_id, &refresh).await,
                 "refresh revoked"
             );
 
@@ -4671,13 +5481,12 @@ mod tests {
         #[tokio::test]
         async fn an_existing_empty_wallet_is_funded_first() {
             let mock = Arc::new(MockPrivy::default());
-            mock.wallets.lock().unwrap().insert(
-                USER.to_string(),
-                (
-                    "w_existing".to_string(),
-                    vec![crate::privy::tests::SIGNER.to_string()],
-                ),
-            );
+            mock.browser_creates_wallets
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            mock.wallets
+                .lock()
+                .unwrap()
+                .insert(USER.to_string(), ("w_existing".to_string(), vec![]));
             let base = mock_privy(mock.clone()).await;
             let fake = FakeApp::new(&base);
             let state = AppState::new("https://cloud.test")
@@ -4738,9 +5547,24 @@ mod tests {
             .await;
             assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{}", refused.body);
             assert_eq!(refused.json()["error"], "invalid_login");
-            assert!(state.tenants().is_empty());
+            assert!(
+                state
+                    .tenants()
+                    .get(&crate::privy::subject_for_user(USER))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             // The request is still pending; the user can sign in properly.
-            assert!(state.oauth().unwrap().pending(&request_id).is_some());
+            assert!(
+                state
+                    .oauth()
+                    .unwrap()
+                    .pending(&request_id)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
 
             // A user whose wallet does not list pay as a signer is told to
             // add it; nothing is bound and no wallet is created.
@@ -4758,14 +5582,463 @@ mod tests {
             )
             .await;
             assert_eq!(conflict.status, StatusCode::CONFLICT, "{}", conflict.body);
-            assert_eq!(conflict.json()["error"], "signer_required");
+            assert_eq!(conflict.json()["error"], "signer_must_be_removed");
             assert_eq!(conflict.json()["details"]["address"], ADDRESS);
-            assert_eq!(
-                conflict.json()["details"]["signer_id"],
-                crate::privy::tests::SIGNER
+            assert!(
+                state
+                    .tenants()
+                    .get(&crate::privy::subject_for_user(USER))
+                    .await
+                    .unwrap()
+                    .is_none()
             );
-            assert!(state.tenants().is_empty());
             assert!(mock.created.lock().unwrap().is_empty());
         }
+
+        // ── The connections page API ───────────────────────────────────
+
+        /// GET carrying a bearer token.
+        async fn get_with_bearer(app: &Router, path: &str, bearer: Option<&str>) -> Reply {
+            let mut req = Request::builder()
+                .method(Method::GET)
+                .uri(path)
+                .header(header::HOST, "cloud.test");
+            if let Some(token) = bearer {
+                req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            send(app, req.body(Body::empty()).unwrap()).await
+        }
+
+        /// The listed connections, by kind and whether a linked guest made it.
+        fn listed(reply: &Reply) -> Vec<(String, String, bool)> {
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+            let mut rows: Vec<(String, String, bool)> = reply.json()["connections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    (
+                        row["kind"].as_str().unwrap().to_string(),
+                        row["host"].as_str().unwrap().to_string(),
+                        row["linked_guest"].as_bool().unwrap(),
+                    )
+                })
+                .collect();
+            rows.sort();
+            rows
+        }
+
+        /// The listed id of the one connection of `kind` (not a guest's).
+        fn id_of(reply: &Reply, kind: &str) -> String {
+            let rows = reply.json()["connections"].as_array().unwrap().clone();
+            let mut ids = rows
+                .iter()
+                .filter(|row| row["kind"] == kind && row["linked_guest"] == false)
+                .map(|row| row["id"].as_str().unwrap().to_string());
+            let id = ids.next().expect("one connection of this kind");
+            assert!(ids.next().is_none());
+            id
+        }
+
+        #[tokio::test]
+        async fn the_connections_api_lists_revokes_and_signs_out_everywhere() {
+            const OTHER: &str = "did:privy:someone-else";
+            let (app, state, fake, _) = privy_app().await;
+            let client_id = register_grok(&app).await;
+            let token = fake.token_for(USER);
+            let owner = crate::privy::subject_for_user(USER);
+            let (access, _) = privy_tokens(&app, &client_id, &token).await;
+            let cli_token = issue_cli_token(&state, &owner).await;
+            // A guest connection the owner linked to the same wallet.
+            state
+                .tenants()
+                .bind({
+                    let mut guest = (*state.tenants().get(&owner).await.unwrap().unwrap()).clone();
+                    guest.subject = "guest_linked".to_string();
+                    guest
+                })
+                .await
+                .unwrap();
+            let oauth = state.oauth().unwrap();
+            let client = oauth.client(&client_id).await.unwrap().unwrap();
+            let guest = grant(oauth, &client, "guest_linked", None).await.unwrap();
+            // Someone else's connection.
+            let (other_access, _) = privy_tokens(&app, &client_id, &fake.token_for(OTHER)).await;
+            let other_list =
+                get_with_bearer(&app, "/api/connections", Some(&fake.token_for(OTHER))).await;
+            let other_id = id_of(&other_list, "mcp_host");
+            // A browser cookie the owner signed in with.
+            let request_id = start_authorization(&app, &client_id, None).await;
+            let approved = post_json_with(
+                &app,
+                &approve_path(&request_id),
+                json!({}),
+                None,
+                Some(&token),
+            )
+            .await;
+            let cookie = cookie_of(&approved);
+
+            let list = get_with_bearer(&app, "/api/connections", Some(&token)).await;
+            assert_eq!(
+                listed(&list),
+                [
+                    ("cli".to_string(), "cli".to_string(), false),
+                    ("mcp_host".to_string(), "grok".to_string(), false),
+                    ("mcp_host".to_string(), "grok".to_string(), true),
+                ]
+            );
+            assert_eq!(
+                list.headers[header::CACHE_CONTROL],
+                "private, no-store",
+                "never cached"
+            );
+            assert!(
+                !list.body.contains(access.split('.').next().unwrap()),
+                "no credential or family id is listed"
+            );
+
+            // Another user's id is indistinguishable from an unknown one.
+            for id in [
+                other_id.as_str(),
+                "0123456789abcdef0123456789abcdef",
+                "nope",
+            ] {
+                let refused = post_json_with(
+                    &app,
+                    &format!("/api/connections/{id}/revoke"),
+                    json!({}),
+                    None,
+                    Some(&token),
+                )
+                .await;
+                assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+            }
+            assert!(oauth.authenticate(&other_access).await.unwrap().is_some());
+
+            // Revoking one connection ends exactly that one.
+            let mcp_id = id_of(&list, "mcp_host");
+            let revoked = post_json_with(
+                &app,
+                &format!("/api/connections/{mcp_id}/revoke"),
+                json!({}),
+                None,
+                Some(&token),
+            )
+            .await;
+            assert_eq!(revoked.status, StatusCode::NO_CONTENT, "{}", revoked.body);
+            assert!(oauth.authenticate(&access).await.unwrap().is_none());
+            assert!(
+                oauth
+                    .authenticate(&guest.access_token)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                state
+                    .cli()
+                    .authenticate(&cli_token)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            let list = get_with_bearer(&app, "/api/connections", Some(&token)).await;
+            assert_eq!(listed(&list).len(), 2);
+
+            // Revoke-all ends every connection on the wallet, and every
+            // browser sign-in made before it, this one included.
+            let all = post_json_with(
+                &app,
+                "/api/connections/revoke-all",
+                json!({}),
+                None,
+                Some(&token),
+            )
+            .await;
+            assert_eq!(all.status, StatusCode::NO_CONTENT, "{}", all.body);
+            assert_eq!(
+                cookie_of(&all),
+                "__Host-pay_subject=",
+                "the cookie is cleared"
+            );
+            assert!(
+                oauth
+                    .authenticate(&guest.access_token)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                state
+                    .cli()
+                    .authenticate(&cli_token)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(oauth.authenticate(&other_access).await.unwrap().is_some());
+            let request_id = start_authorization(&app, &client_id, None).await;
+            let by_cookie =
+                post_json_as(&app, &approve_path(&request_id), json!({}), Some(&cookie)).await;
+            assert_eq!(by_cookie.status, StatusCode::CONFLICT, "{}", by_cookie.body);
+            assert_eq!(by_cookie.json()["error"], "no_wallet");
+            let stale = get_with_bearer(&app, "/api/connections", Some(&token)).await;
+            assert_eq!(
+                stale.status,
+                StatusCode::UNAUTHORIZED,
+                "the old sign-in is refused"
+            );
+            // Had revoke-all failed after refusing this sign-in, the same
+            // bearer must be able to finish it: for that request only.
+            let again = post_json_with(
+                &app,
+                "/api/connections/revoke-all",
+                json!({}),
+                None,
+                Some(&token),
+            )
+            .await;
+            assert_eq!(again.status, StatusCode::NO_CONTENT, "{}", again.body);
+        }
+
+        #[tokio::test]
+        async fn the_connections_api_needs_a_verified_privy_sign_in() {
+            let (app, state, fake, _) = privy_app().await;
+            let forged = FakeApp::new("http://unused").token_for(USER);
+            for bearer in [None, Some("garbage"), Some(forged.as_str())] {
+                let list = get_with_bearer(&app, "/api/connections", bearer).await;
+                assert_eq!(list.status, StatusCode::UNAUTHORIZED, "{}", list.body);
+                assert_eq!(list.json()["error"], "login_required");
+                let all =
+                    post_json_with(&app, "/api/connections/revoke-all", json!({}), None, bearer)
+                        .await;
+                assert_eq!(all.status, StatusCode::UNAUTHORIZED, "{}", all.body);
+            }
+            // A signed-out session cannot manage connections either.
+            let token = fake.token_for(USER);
+            state.grants().revoke_session("sess_1").await.unwrap();
+            let list = get_with_bearer(&app, "/api/connections", Some(&token)).await;
+            assert_eq!(list.status, StatusCode::UNAUTHORIZED, "{}", list.body);
+            let all = post_json_with(
+                &app,
+                "/api/connections/revoke-all",
+                json!({}),
+                None,
+                Some(&token),
+            )
+            .await;
+            assert_eq!(all.status, StatusCode::UNAUTHORIZED, "{}", all.body);
+        }
+
+        // ── Restarts ───────────────────────────────────────────────────
+
+        /// Park `request` for the login session `cookie` was set in, as a
+        /// signed-in approval that answered `fund` does: the only request a
+        /// cookie may then finish.
+        async fn park_for_cookie(state: &AppState, request: &str, cookie: &str) {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::COOKIE, HeaderValue::from_str(cookie).unwrap());
+            let login = state
+                .tenants()
+                .login_from_cookie(&headers)
+                .expect("a cookie this process signed");
+            state
+                .oauth()
+                .unwrap()
+                .attach_session(request, Some(&login.session.id))
+                .await
+                .unwrap()
+                .expect("a pending request");
+        }
+
+        /// A process over `kv`, as a deploy would start one.
+        fn process(
+            kv: &crate::store::Kv,
+            cookies: &crate::store::CookieKeys,
+            fake: &FakeApp,
+        ) -> (Router, AppState) {
+            let state = AppState::with_store("https://cloud.test", kv.clone(), cookies.clone())
+                .with_mcp(crate::mcp::Config::new("https://cloud.test", vec![]))
+                .with_privy(crate::privy::Privy::new(fake.cfg.clone()).unwrap())
+                .with_spend_history(Arc::new(crate::tenants::FixedHistory(0)));
+            (crate::router(state.clone()), state)
+        }
+
+        /// The core promise of the durable store: a new process over the
+        /// same store serves every host, CLI and browser the old one did.
+        #[tokio::test]
+        async fn connections_survive_a_restart() {
+            let mock = Arc::new(MockPrivy::default());
+            mock.browser_creates_wallets
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let fake = FakeApp::new(&mock_privy(mock.clone()).await);
+            let kv = crate::store::Kv::memory();
+            let cookies = crate::store::CookieKeys::random();
+            let (before, state) = process(&kv, &cookies, &fake);
+            let client_id = register_grok(&before).await;
+            let token = fake.token_for(USER);
+            let (access, refresh) = privy_tokens(&before, &client_id, &token).await;
+            let cli_token = issue_cli_token(&state, &crate::privy::subject_for_user(USER)).await;
+            let request_id = start_authorization(&before, &client_id, None).await;
+            let approved = post_json_with(
+                &before,
+                &approve_path(&request_id),
+                json!({}),
+                None,
+                Some(&token),
+            )
+            .await;
+            let cookie = cookie_of(&approved);
+            drop((before, state));
+
+            let (after, state) = process(&kv, &cookies, &fake);
+            let oauth = state.oauth().unwrap();
+            assert_eq!(
+                oauth.authenticate(&access).await.unwrap().unwrap().id,
+                crate::privy::subject_for_user(USER)
+            );
+            assert!(
+                topup_text(&after, &access).await.contains(ADDRESS),
+                "the host still pays"
+            );
+            let rotated = post_form(
+                &after,
+                "/oauth/token",
+                &[
+                    ("grant_type", "refresh_token"),
+                    ("client_id", &client_id),
+                    ("refresh_token", &refresh),
+                ],
+            )
+            .await;
+            assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+            let wallets = get_with_bearer(&after, "/v1/wallets", Some(&cli_token)).await;
+            assert_eq!(wallets.status, StatusCode::OK, "{}", wallets.body);
+            let request_id = start_authorization(&after, &client_id, None).await;
+            park_for_cookie(&state, &request_id, &cookie).await;
+            let by_cookie =
+                post_json_as(&after, &approve_path(&request_id), json!({}), Some(&cookie)).await;
+            assert_eq!(by_cookie.status, StatusCode::OK, "{}", by_cookie.body);
+            assert!(
+                by_cookie.json()["redirect"].is_string(),
+                "{}",
+                by_cookie.body
+            );
+
+            // Control: a process with other cookie keys does not trust it.
+            let (stranger, _) = process(&kv, &crate::store::CookieKeys::random(), &fake);
+            let request_id = start_authorization(&stranger, &client_id, None).await;
+            let refused = post_json_as(
+                &stranger,
+                &approve_path(&request_id),
+                json!({}),
+                Some(&cookie),
+            )
+            .await;
+            assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+        }
+    }
+
+    // ── A failing store ────────────────────────────────────────────────
+
+    /// A backend that refuses every command, as Redis does mid-failover.
+    struct Down;
+
+    #[async_trait::async_trait]
+    impl crate::store::Backend for Down {
+        async fn get(&self, _: &str) -> Result<Option<Vec<u8>>, StoreError> {
+            Err(down())
+        }
+        async fn get_many(&self, _: &[String]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+            Err(down())
+        }
+        async fn set(&self, _: &str, _: &[u8], _: u64) -> Result<(), StoreError> {
+            Err(down())
+        }
+        async fn set_new(&self, _: &str, _: &[u8], _: u64) -> Result<bool, StoreError> {
+            Err(down())
+        }
+        async fn take(&self, _: &str) -> Result<Option<Vec<u8>>, StoreError> {
+            Err(down())
+        }
+        async fn delete(&self, _: &[String]) -> Result<(), StoreError> {
+            Err(down())
+        }
+        async fn zset_admit(&self, _: ZsetAdmit<'_>) -> Result<Admitted, StoreError> {
+            Err(down())
+        }
+        async fn zset_live(&self, _: &str, _: u64, _: usize) -> Result<Vec<String>, StoreError> {
+            Err(down())
+        }
+        async fn zset_remove(&self, _: &str, _: &str) -> Result<(), StoreError> {
+            Err(down())
+        }
+        async fn zset_rescore(&self, _: &str, _: &str, _: u64) -> Result<bool, StoreError> {
+            Err(down())
+        }
+        async fn within_rate(&self, _: &str, _: u64, _: u64) -> Result<bool, StoreError> {
+            Err(down())
+        }
+        async fn replace(&self, _: &str, _: &[u8], _: &[u8]) -> Result<bool, StoreError> {
+            Err(down())
+        }
+        async fn extend(&self, _: &str, _: u64) -> Result<bool, StoreError> {
+            Err(down())
+        }
+        async fn scan(&self, _: u64, _: usize) -> Result<crate::store::Page, StoreError> {
+            Err(down())
+        }
+    }
+
+    fn down() -> StoreError {
+        StoreError::Unavailable("failing over".to_string())
+    }
+
+    /// RFC 7009 §2.2.1: a revocation the store could not record answers
+    /// 503, so the client retries rather than believe it took effect; and
+    /// no endpoint mistakes an outage for an unknown credential.
+    #[tokio::test]
+    async fn a_store_outage_is_reported_never_mistaken_for_success() {
+        let kv = Kv::new(
+            Arc::new(Down),
+            Arc::new(crate::store::Sealer::random()),
+            crate::store::system_clock(),
+        );
+        let state =
+            AppState::with_store("https://cloud.test", kv, crate::store::CookieKeys::random())
+                .with_mcp(crate::mcp::Config::new("https://cloud.test", vec![]));
+        let app = crate::router(state);
+        let revoke = post_form(&app, "/oauth/revoke", &[("token", "anything")]).await;
+        assert_eq!(
+            revoke.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            revoke.body
+        );
+        let token = post_form(
+            &app,
+            "/oauth/token",
+            &[
+                ("grant_type", "refresh_token"),
+                ("client_id", "cli_x"),
+                ("refresh_token", "x.y"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            token.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            token.body
+        );
+        assert_eq!(token.json()["error"], "temporarily_unavailable");
+        let register = post_json(&app, "/oauth/register", grok_dcr_body()).await;
+        assert_eq!(
+            register.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            register.body
+        );
     }
 }

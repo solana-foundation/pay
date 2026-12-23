@@ -7,7 +7,7 @@ Owner: pay core team.
 
 Done on `feat/pay-connect`:
 
-- **A3** `/mcp` in pay-connect: rmcp streamable HTTP, a `PayMcp` per session,
+- **A3** `/connect` in pay-connect (first served at `/mcp`): rmcp streamable HTTP, a `PayMcp` per session,
   `Host` validation from the public URL, bearer middleware. Enabled by
   `PAY_CONNECT_MCP=1`; `PAY_CONNECT_MCP_TOKENS` adds static tokens for hosts
   that only take a header. Every refusal is a 401 with the RFC 9728
@@ -43,7 +43,7 @@ Done on `feat/pay-connect`:
 - **Grok, live (2026-09-17).** Through a Cloudflare quick tunnel, Grok's
   custom connector connected and listed the pay tools. What it took, and
   what it revealed about Grok's client:
-  - Grok probes `/mcp`, reads both well-known documents, registers as a
+  - Grok probes `/connect`, reads both well-known documents, registers as a
     public PKCE client with redirect
     `https://grok.com/connectors-oauth-exchange-code/`, receives the 201,
     and then never opens the authorization endpoint. It shows "connector is
@@ -123,10 +123,9 @@ Done on `feat/pay-connect`:
   host's existing tokens start paying. An empty wallet continues to the
   onramp, then the user goes back and asks again. Sign-up and funding thus
   happen the first time money is needed, not at connection time.
-- Not yet: a `/connect` page for limits and revocation, Redis for OAuth
-  state and MCP sessions across replicas, funding from inside the consent
-  flow (today `topup` hands the user the `/fund` URL), deployment, the
-  xAI report (`docs/grok-connector-report.md`) sent.
+- Not yet: a page for spending limits (revocation shipped, see ADR 0003),
+  MCP sessions and the spend ledger across replicas, the xAI report
+  (`docs/grok-connector-report.md`) sent.
 
 ## Milestone 1 status (2026-09-15)
 
@@ -236,8 +235,8 @@ a daily cap.
 ## One service, two front doors
 
 ```text
-              ┌──────────────── connect.pay.sh (pay-connect, Cloud Run) ────────────────┐
-MCP hosts ───►│ /mcp            streamable HTTP MCP, OAuth 2.1 bearer                │
+              ┌────────────────── mcp.pay.sh (pay-connect, Cloud Run) ──────────────────┐
+MCP hosts ───►│ /connect        streamable HTTP MCP, OAuth 2.1 bearer                │
               │ /oauth/*        DCR, PKCE, token, revoke; /.well-known/*             │
 pay setup ───►│ /onboard/*      sign-in, backend picker, provision, fund, caps       │
 (browser)     │ /v1/onboard/*   one-time code exchange, headless poll                │
@@ -346,11 +345,26 @@ freezes a tenant without moving funds.
     pay's authorization key is one additional signer constrained by the
     user's grant and Privy's policy, identity is Privy's signed token, and
     pay-connect holds only the app's operator credentials. The remaining
-    state (OAuth clients, codes, tokens, the daily spend counter) is short
-    lived and stays in memory behind the existing bounded stores; Redis
-    when there is more than one replica. The CLI path is unchanged: a
+    state (OAuth clients, codes, tokens, bindings) lives in a sealed Redis
+    store since 2026-12-14 (decision 12). The CLI path is unchanged: a
     user's own Openfort project and local keychain. Openfort's embedded
     wallet mode would fit the same shape if one vendor is preferred.
+12. **Connector state in a sealed Redis store (2026-12-14).** Revises 11:
+    in-memory state disconnected every host on each deploy and forgot
+    sign-outs. Grants, bindings and sign-outs move to a dedicated
+    Memorystore instance, every record AES-GCM sealed, and revocation is
+    checked on every use. See
+    [ADR 0003](adr/0003-connect-durable-state-and-revocation.md).
+13. **Hosted wallets are signed for by their owner (2026-12-15).** Reverses
+    the signing half of 11. pay's authorization key as an additional signer
+    meant its two Privy secrets could move every hosted wallet's funds.
+    pay-connect now holds no signer: the wallet is created in the user's
+    browser, a wallet with any other signer is refused, and each payment
+    is approved by its owner with a passkey on connect.pay.sh, reached by
+    MCP URL elicitation. Where this document describes pay-connect creating
+    wallets, adding its signer, `signer_required`, or signing through
+    pay-core's `privy` provider, that is how it worked before this
+    decision. See [ADR 0004](adr/0004-connect-owner-signed-payments.md).
 
 ## Track A: pay-connect service
 
@@ -394,7 +408,7 @@ pub trait PayContext: Send + Sync {
 - `crates/connect`: axum, tower-http, rmcp with `server-side-http`, sqlx
   (postgres, rustls), redis, figment YAML plus env, OpenTelemetry. Bootstrap
   mirrors `pay-api/src/main.rs`.
-- `/mcp`: `StreamableHttpService` with `stateful_mode = true`,
+- `/connect`: `StreamableHttpService` with `stateful_mode = true`,
   `allowed_hosts = ["mcp.pay.sh"]`, keep-alive 15 s. A middleware validates
   the bearer, loads the tenant, and inserts a `TenantHandle` into request
   extensions; `ConnectContext` reads it from the `http::request::Parts` rmcp
@@ -409,13 +423,13 @@ pub trait PayContext: Send + Sync {
 | Path | Purpose |
 | --- | --- |
 | `GET /.well-known/oauth-authorization-server` | PKCE `S256`, `code` and `refresh_token`, `none` client auth, registration endpoint |
-| `GET /.well-known/oauth-protected-resource` | RFC 9728, points `/mcp` at this AS |
+| `GET /.well-known/oauth-protected-resource` | RFC 9728, points `/connect` at this AS |
 | `POST /oauth/register` | DCR; accept `token_endpoint_auth_method: none`, `https://` or loopback redirects |
 | `GET /oauth/authorize` | Validate client and redirect, require `code_challenge`, hand off to sign-in and consent |
 | `POST /oauth/token` | Code exchange with PKCE; refresh with rotation |
 | `POST /oauth/revoke` | Revoke access and refresh tokens |
 
-Opaque random tokens stored hashed, 1 h access and 30 d refresh. `/mcp`
+Opaque random tokens stored hashed, 1 h access and 30 d refresh. `/connect`
 without a token returns `401` with `WWW-Authenticate: Bearer
 resource_metadata=…`. Static API tokens minted on `/connect/keys` serve hosts
 that only take headers and the CLI's `payconnect` provider. A conformance test
@@ -551,7 +565,7 @@ CLI
 - `PayConnectSigner` implements `SolanaSigner` and `TransactionSigner`: caches
   the pubkey, posts to `/v1/wallets/{id}/sign-transaction` and `sign-message`,
   verifies the returned signature locally before use. Base URL from
-  `PAY_CONNECT_URL`, default `https://connect.pay.sh`.
+  `PAY_CONNECT_URL`, default `https://mcp.pay.sh`.
 - Intent metadata: pay-core's builders know the URL, amount, and protocol
   when they sign. Thread an `Option<SignIntent>` into the signer through the
   existing `AuthIntent` that already carries amount and description.

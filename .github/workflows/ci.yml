@@ -26,6 +26,10 @@ jobs:
           node-version: lts/*
       - run: pnpm install
       - run: cd packages/solana-pay/core && npx vitest run --coverage
+      # The point-of-sale example's payment submission logic has no
+      # dependencies, so Node's own runner tests it without an install.
+      - name: Point-of-sale example tests
+        run: node --test 'packages/solana-pay/examples/point-of-sale/test/*.test.mts'
       - name: Upload TS coverage
         if: always()
         uses: actions/upload-artifact@v4
@@ -33,6 +37,26 @@ jobs:
           name: ts-coverage
           path: typescript/packages/solana-pay/core/coverage/coverage-summary.json
           if-no-files-found: ignore
+
+  # ── Payment debugger (web-ui) ──
+  # Its API funds the sandbox recipient and serves the MPP and x402 demos;
+  # the vitest suite covers both and was not run anywhere before.
+  debugger-test:
+    name: Debugger tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./web-ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
 
   # ── Rust lint ──
   rust-check:
@@ -62,6 +86,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy --workspace --all-targets --features pay/ledger,pay-core/ledger -- -D warnings
+      # pay-connect's connector must build without Privy; its tests need it.
+      - run: cargo clippy -p pay-connect --no-default-features --features mcp -- -D warnings
 
   deployment-payments:
     name: Deployment payments (local chain)
@@ -108,6 +134,9 @@ jobs:
   rust-windows-check:
     name: Rust check (Windows)
     runs-on: windows-latest
+    env:
+      # pay-kit's nested submodule fixtures exceed Windows paths under the default home.
+      CARGO_HOME: C:\c
     defaults:
       run:
         working-directory: ./rust

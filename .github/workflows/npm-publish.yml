@@ -135,6 +135,9 @@ jobs:
       - name: Type check
         run: pnpm --filter @solana/pay typecheck
 
+      - name: Check published types
+        run: pnpm --filter @solana/pay test:types
+
       - name: Pack package
         working-directory: typescript/packages/solana-pay/core
         run: |

@@ -3,7 +3,8 @@
 //! The kit uses a challenge's `recentBlockhash` only once the client's own
 //! RPC confirms it is live (`isBlockhashValid`), so a test that signs a
 //! canned challenge needs an RPC that answers it. This one confirms every
-//! blockhash, serves a fixed latest blockhash, and answers every other method
+//! blockhash, serves a fixed latest blockhash and test USDC mints, and
+//! answers every other method
 //! with a JSON-RPC error, so a test can never reach a real cluster through it.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -80,6 +81,31 @@ fn serve(stream: TcpStream) -> std::io::Result<()> {
 fn answer(call: &serde_json::Value) -> serde_json::Value {
     let id = call["id"].clone();
     match call["method"].as_str() {
+        Some("getAccountInfo") => {
+            use base64::Engine as _;
+            // The exact-payment client now validates the challenge's mint.
+            let value = if matches!(
+                call["params"][0].as_str(),
+                Some(
+                    "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU"
+                        | "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+                )
+            ) {
+                let mut mint = [0_u8; 82];
+                mint[44] = 6;
+                mint[45] = 1;
+                serde_json::json!({
+                    "data": [base64::engine::general_purpose::STANDARD.encode(mint), "base64"],
+                    "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                    "executable": false, "lamports": 1461600, "rentEpoch": 0, "space": 82
+                })
+            } else {
+                serde_json::Value::Null
+            };
+            serde_json::json!({"jsonrpc":"2.0", "id":id,
+                "result":{"context":{"slot":1},"value":value}})
+        }
+
         Some("isBlockhashValid") => serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,

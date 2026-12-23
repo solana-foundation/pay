@@ -28,6 +28,7 @@ use pay_kit::mpp::{
 use solana_pubkey::Pubkey;
 use tokio::sync::Mutex;
 
+use crate::keystore::{PaymentAmount, UsdAmount};
 use crate::{Error, Result};
 
 // Re-export so callers can construct their own sessions without depending on
@@ -394,12 +395,9 @@ pub fn open_payment_channel_session_header_with_override(
         .zip(&split_shares)
         .map(|(split, share)| (split.recipient.as_str(), share.as_str()))
         .collect();
-    let intent = crate::keystore::AuthIntent::authorize_spend_up_to(
-        limit.usd_amount.as_deref(),
-        &limit.display,
-        &prompt_context.operator,
-    )
-    .with_payment_destinations(&request.recipient, &splits);
+    let intent =
+        crate::keystore::AuthIntent::authorize_spend_up_to(&limit, &prompt_context.operator)
+            .with_payment_destinations(&request.recipient, &splits);
     let (signer, ephemeral_notice) =
         crate::signer::load_signer_for_network_with_intent_and_override(
             &network,
@@ -696,37 +694,17 @@ pub fn canonical_session_origin(resource_url: &str) -> Result<String> {
     Ok(url.origin().ascii_serialization())
 }
 
-struct SessionSpendLimit {
-    display: String,
-    usd_amount: Option<String>,
-}
-
-fn session_spend_limit(deposit: u64, request: &SessionRequest) -> SessionSpendLimit {
+/// The session's deposit ceiling: dollars only for a known stablecoin, whose
+/// decimals are known; any other asset is named in base units.
+fn session_spend_limit(deposit: u64, request: &SessionRequest) -> PaymentAmount {
     let stablecoin = pay_types::Stablecoin::from_mint(&request.currency)
         .or_else(|| pay_types::Stablecoin::parse_symbol(&request.currency));
-
-    if let Some(stablecoin) = stablecoin {
-        let amount = crate::client::send::format_token_amount(deposit, stablecoin.decimals());
-        let usd = if !amount.contains('.') {
-            format!("{amount}.00")
-        } else if amount
-            .split_once('.')
-            .is_some_and(|(_, fraction)| fraction.len() == 1)
-        {
-            format!("{amount}0")
-        } else {
-            amount.clone()
-        };
-        let usd_amount = format!("${usd}");
-        SessionSpendLimit {
-            display: usd_amount.clone(),
-            usd_amount: Some(usd_amount),
-        }
-    } else {
-        SessionSpendLimit {
-            display: format!("{deposit} base units of {}", request.currency),
-            usd_amount: None,
-        }
+    match stablecoin {
+        Some(coin) => PaymentAmount::Usd(
+            UsdAmount::new(deposit, coin.decimals())
+                .expect("every stablecoin has at most UsdAmount::DECIMALS_MAX decimals"),
+        ),
+        None => PaymentAmount::Unpriced(format!("{deposit} base units of {}", request.currency)),
     }
 }
 
@@ -1064,11 +1042,11 @@ mod tests {
     }
 
     #[test]
-    fn check_signer_rejects_program_abi_mismatch_before_wallet_capabilities() {
+    fn check_signer_rejects_unknown_abi_before_wallet_capabilities() {
         use crate::backend::testing::TransactionsOnly;
         let mut request = test_request();
         request.method_details.voucher_signer = Some(SessionVoucherSigner::Operator);
-        request.method_details.channel_version = Some(2);
+        request.method_details.channel_version = Some(3);
         let challenge = PaymentChallenge::with_challenge_binding_secret(
             "test-secret",
             "test-realm",
@@ -1077,7 +1055,7 @@ mod tests {
             Base64UrlJson::from_typed(&request).unwrap(),
         );
         let Err(Error::Mpp(message)) = check_signer(&challenge, &TransactionsOnly) else {
-            panic!("an incompatible program must fail before querying wallet capabilities");
+            panic!("an unknown ABI must fail before querying wallet capabilities");
         };
         assert!(message.contains("channel deployment"), "{message}");
     }
@@ -1166,8 +1144,8 @@ mod tests {
         let mut request = test_request();
         request.currency = "USDC".to_string();
         let limit = session_spend_limit(1_000_000, &request);
-        assert_eq!(limit.display, "$1.00");
-        assert_eq!(limit.usd_amount.as_deref(), Some("$1.00"));
+        assert_eq!(limit.to_string(), "$1.00");
+        assert_eq!(limit.usd().map(|usd| usd.minor_units()), Some(10_000));
     }
 
     #[test]
@@ -1177,10 +1155,10 @@ mod tests {
         let limit = session_spend_limit(1_000_000, &request);
 
         assert_eq!(
-            limit.display,
+            limit.to_string(),
             format!("1000000 base units of {}", request.currency)
         );
-        assert_eq!(limit.usd_amount, None);
+        assert_eq!(limit.usd(), None);
     }
 
     #[tokio::test]

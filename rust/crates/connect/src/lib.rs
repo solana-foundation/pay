@@ -7,7 +7,7 @@
 //! - `POST /v1/cli/complete` consumes its one-time code and returns only a
 //!   tenant-scoped pay-connect token.
 //! - `/v1/wallets/*` lets that scoped token reach the tenant's hosted wallet.
-//! - `/oauth/*` and `/mcp` serve MCP connector authentication and tools.
+//! - `/oauth/*` and `/connect` serve MCP connector authentication and tools.
 //!
 //! Privy operator credentials remain server-side. State is currently in
 //! memory and bounded; pending CLI requests expire in minutes.
@@ -22,11 +22,16 @@ use axum::routing::{get, post};
 use serde_json::json;
 
 #[cfg(feature = "mcp")]
-mod capacity;
+pub mod approval;
 #[cfg(feature = "mcp")]
 pub mod cli;
+#[cfg(feature = "privy")]
+pub mod connections;
+#[cfg(feature = "mcp")]
+pub mod grants;
 #[cfg(feature = "mcp")]
 pub mod hosts;
+mod icons;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 #[cfg(feature = "mcp")]
@@ -38,10 +43,12 @@ pub mod protocol;
 mod resource_context;
 #[cfg(feature = "sell")]
 pub mod sell;
+pub mod store;
 #[cfg(feature = "mcp")]
 pub mod tenants;
 #[cfg(feature = "mcp")]
 pub mod wallet_api;
+pub mod well_known;
 
 const DEFAULT_PAGES_URL: &str = "https://pay.sh";
 
@@ -64,6 +71,15 @@ pub struct AppState {
     /// Pending CLI links, one-time grants, and hashed CLI access tokens.
     #[cfg(feature = "mcp")]
     cli: Arc<cli::Store>,
+    /// Every grant's liveness and revocation, shared by OAuth, CLI and sign-in.
+    #[cfg(feature = "mcp")]
+    grants: grants::Grants,
+    /// Payments waiting for their wallet's owner to sign.
+    #[cfg(feature = "mcp")]
+    approvals: approval::Approvals,
+    /// The durable store every table above lives in.
+    #[cfg(feature = "mcp")]
+    kv: store::Kv,
     /// Privy login on the consent page; `None` until configured.
     #[cfg(feature = "privy")]
     privy: Option<Arc<privy::Privy>>,
@@ -223,8 +239,44 @@ impl WalletProbe for FixedProbe {
 }
 
 impl AppState {
-    /// `public_url` is how browsers reach this server.
+    /// `public_url` is how browsers reach this server. State is held in
+    /// this process only: for tests and local development.
     pub fn new(public_url: impl Into<String>) -> Self {
+        #[cfg(feature = "mcp")]
+        return Self::with_store(public_url, store::Kv::memory(), store::CookieKeys::random());
+        #[cfg(not(feature = "mcp"))]
+        Self::base(public_url)
+    }
+
+    /// State in `kv`, shared by every process using it; browser cookies
+    /// signed with `cookies`.
+    #[cfg(feature = "mcp")]
+    pub fn with_store(
+        public_url: impl Into<String>,
+        kv: store::Kv,
+        cookies: store::CookieKeys,
+    ) -> Self {
+        let public_url = public_url.into();
+        let secure_cookies = public_url.starts_with("https://");
+        let grants = grants::Grants::new(kv.clone());
+        Self {
+            tenants: Arc::new(tenants::TenantRegistry::with_store(
+                kv.clone(),
+                cookies,
+                Arc::new(pay_mcp::policy::MemoryLedger::new()),
+                secure_cookies,
+            )),
+            cli: Arc::new(cli::Store::new(grants.clone())),
+            grants,
+            approvals: approval::Approvals::new(kv.clone()),
+            kv,
+            ..Self::base(public_url)
+        }
+    }
+
+    fn base(public_url: impl Into<String>) -> Self {
+        #[cfg(feature = "mcp")]
+        let kv = store::Kv::memory();
         Self {
             public_url: public_url.into().trim_end_matches('/').to_string(),
             pages_url: DEFAULT_PAGES_URL.to_string(),
@@ -235,7 +287,13 @@ impl AppState {
             #[cfg(feature = "mcp")]
             tenants: Arc::default(),
             #[cfg(feature = "mcp")]
-            cli: Arc::default(),
+            cli: Arc::new(cli::Store::new(grants::Grants::new(kv.clone()))),
+            #[cfg(feature = "mcp")]
+            grants: grants::Grants::new(kv.clone()),
+            #[cfg(feature = "mcp")]
+            approvals: approval::Approvals::new(kv.clone()),
+            #[cfg(feature = "mcp")]
+            kv,
             #[cfg(feature = "privy")]
             privy: None,
             #[cfg(feature = "mcp")]
@@ -301,10 +359,28 @@ impl AppState {
         &self.cli
     }
 
-    /// Serve the MCP connector at `/mcp` and its OAuth server.
+    #[cfg(feature = "mcp")]
+    pub fn grants(&self) -> &grants::Grants {
+        &self.grants
+    }
+
+    #[cfg(feature = "mcp")]
+    pub fn approvals(&self) -> &approval::Approvals {
+        &self.approvals
+    }
+
+    #[cfg(feature = "mcp")]
+    pub fn kv(&self) -> &store::Kv {
+        &self.kv
+    }
+
+    /// Serve the MCP connector at `/connect` and its OAuth server.
     #[cfg(feature = "mcp")]
     pub fn with_mcp(mut self, cfg: mcp::Config) -> Self {
-        self.oauth = Some(Arc::new(oauth::Store::new(&cfg.public_url)));
+        self.oauth = Some(Arc::new(oauth::Store::new(
+            &cfg.public_url,
+            self.grants.clone(),
+        )));
         self.mcp = Some(Arc::new(cfg));
         self
     }
@@ -343,6 +419,12 @@ impl AppState {
         format!("{}/connect", self.pages_url())
     }
 
+    /// The page where a wallet's owner approves the payment `approval_id`.
+    #[cfg(feature = "mcp")]
+    pub fn approval_page_url(&self, approval_id: &str) -> String {
+        format!("{}/a/{approval_id}", self.pages_url())
+    }
+
     fn pages_url(&self) -> &str {
         &self.pages_url
     }
@@ -353,12 +435,13 @@ impl AppState {
 pub fn router(state: AppState) -> Router {
     let router = Router::new()
         .route("/health", get(health))
+        .merge(icons::routes())
         .route("/", get(redirect_pages_root))
         .route("/cli", get(cli::start_topup))
         .route("/fund", get(redirect_fund))
         .route("/authorize", get(redirect_authorize));
     // Metadata at the root and at the RFC 9728 / RFC 8414 path-based
-    // locations for the `/mcp` resource; hosts try either. OpenID discovery
+    // locations for the `/connect` resource; hosts try either. OpenID discovery
     // too, since some clients start there.
     #[cfg(feature = "mcp")]
     let router = router
@@ -367,7 +450,7 @@ pub fn router(state: AppState) -> Router {
             get(oauth::metadata),
         )
         .route(
-            "/.well-known/oauth-authorization-server/mcp",
+            "/.well-known/oauth-authorization-server/connect",
             get(oauth::metadata),
         )
         .route("/.well-known/openid-configuration", get(oauth::metadata))
@@ -376,7 +459,7 @@ pub fn router(state: AppState) -> Router {
             get(oauth::protected_resource),
         )
         .route(
-            "/.well-known/oauth-protected-resource/mcp",
+            "/.well-known/oauth-protected-resource/connect",
             get(oauth::protected_resource),
         )
         .route(
@@ -388,6 +471,26 @@ pub fn router(state: AppState) -> Router {
         .route("/oauth/authorize", get(oauth::authorize))
         .route("/oauth/token", post(oauth::token))
         .route("/oauth/revoke", post(oauth::revoke))
+        .route("/v1/cli", get(cli::start).delete(cli::revoke))
+        .route("/v1/cli/complete", post(cli::complete))
+        .route("/v1/wallets", get(wallet_api::list))
+        .route(
+            "/v1/wallets/{wallet}/sign-transaction",
+            post(wallet_api::sign_transaction),
+        )
+        .route(
+            "/v1/wallets/{wallet}/approvals/{id}",
+            get(wallet_api::approval),
+        )
+        .route(
+            "/v1/wallets/{wallet}/sign-message",
+            post(wallet_api::sign_message),
+        );
+    // The browser pages' API. Only the pages app's server-side proxy calls it
+    // (it checks the browser's Origin itself), so these routes answer no CORS
+    // preflight: no other web page can call them with a user's Privy token.
+    #[cfg(feature = "mcp")]
+    let proxied = Router::new()
         .route("/api/oauth/authorize/{request}", get(oauth::pending_view))
         .route(
             "/api/oauth/authorize/{request}/approve",
@@ -396,34 +499,53 @@ pub fn router(state: AppState) -> Router {
         .route("/api/oauth/authorize/{request}/deny", post(oauth::deny))
         .route("/api/oauth/link/{ticket}", get(oauth::link_view))
         .route("/api/oauth/link/{ticket}", post(oauth::link_complete))
-        .route("/v1/cli", get(cli::start).delete(cli::revoke))
-        .route("/v1/cli/complete", post(cli::complete))
         .route("/api/cli/{request}", get(cli::pending_view))
         .route("/api/cli/{request}/approve", post(cli::approve))
         .route("/api/cli/{request}/deny", post(cli::deny))
         .route("/api/cli/{request}/topup", post(cli::complete_topup))
-        .route("/v1/wallets", get(wallet_api::list))
-        .route(
-            "/v1/wallets/{wallet}/sign-transaction",
-            post(wallet_api::sign_transaction),
-        )
-        .route(
-            "/v1/wallets/{wallet}/sign-message",
-            post(wallet_api::sign_message),
-        )
         .route("/api/session/logout", post(oauth::sign_out));
+    #[cfg(feature = "privy")]
+    let proxied = proxied
+        .route("/api/connections", get(connections::list))
+        .route("/api/connections/revoke-all", post(connections::revoke_all))
+        .route("/api/connections/{id}/revoke", post(connections::revoke))
+        .route("/api/approvals", get(approval::routes::list))
+        .route("/api/payments", get(approval::routes::payments))
+        .route("/api/approvals/{id}", get(approval::routes::show))
+        .route(
+            "/api/approvals/{id}/prepare",
+            post(approval::routes::prepare),
+        )
+        .route("/api/approvals/{id}/sign", post(approval::routes::sign))
+        .route("/api/approvals/{id}/deny", post(approval::routes::deny));
+    #[cfg(feature = "mcp")]
+    let proxied = proxied.with_state(state.clone());
     #[cfg(feature = "mcp")]
     let mcp = state.mcp.clone().map(|cfg| {
+        // A browser opening the connector URL is sent to the pages' `/connect`,
+        // the same path the connector itself answers on: the two must be
+        // different origins or that redirect would loop.
+        assert!(
+            !same_origin(&cfg.public_url, state.pages_url()),
+            "PAY_CONNECT_PAGES_URL must be another origin than the public URL"
+        );
+        let context = Arc::new(
+            tenants::CloudContext::new(state.tenants.clone(), state.spend_history.clone())
+                .with_link_page(state.consent_page())
+                .with_owner_signing(tenants::OwnerSigning {
+                    approvals: state.approvals.clone(),
+                    grants: state.grants.clone(),
+                    pages_url: state.pages_url().to_string(),
+                }),
+        );
         (
             mcp::Auth {
                 cfg,
                 oauth: state.oauth.clone(),
                 pages_url: Some(state.pages_url().to_string()),
+                resolver: Some(context.clone()),
             },
-            Arc::new(
-                tenants::CloudContext::new(state.tenants.clone())
-                    .with_link_page(state.consent_page()),
-            ) as Arc<dyn pay_mcp::PayContext>,
+            context as Arc<dyn pay_mcp::PayContext>,
         )
     });
     #[cfg(feature = "sell")]
@@ -435,6 +557,7 @@ pub fn router(state: AppState) -> Router {
                 cfg,
                 oauth: state.oauth.clone(),
                 pages_url: Some(state.pages_url().to_string()),
+                resolver: None,
             }),
         });
         Arc::new(sell::SellState::new(
@@ -454,7 +577,8 @@ pub fn router(state: AppState) -> Router {
         Some(sell) => router.merge(sell::router(sell)),
         None => router,
     };
-    // Hosts and their browsers call the OAuth endpoints cross-origin;
+    // Hosts and their browsers call the OAuth endpoints and `/connect`
+    // cross-origin (the browser pages' `/api/*` is merged after, without it);
     // sessions ride on `mcp-session-id`, which the browser must be allowed
     // to read back.
     let cors = tower_http::cors::CorsLayer::new()
@@ -478,7 +602,10 @@ pub fn router(state: AppState) -> Router {
             axum::http::HeaderName::from_static("mcp-session-id"),
         ])
         .max_age(std::time::Duration::from_secs(600));
-    router.fallback(get(not_found)).layer(cors)
+    let router = router.layer(cors);
+    #[cfg(feature = "mcp")]
+    let router = router.merge(proxied);
+    router.fallback(get(not_found))
 }
 
 /// Who may create a `sell_inference` endpoint: a linked CLI's token, or a
@@ -491,22 +618,37 @@ struct Creators {
 }
 
 #[cfg(feature = "sell")]
+#[async_trait::async_trait]
 impl sell::routes::CreatorAuth for Creators {
-    fn authenticate(
+    async fn authenticate(
         &self,
         bearer: &str,
     ) -> Result<sell::routes::Creator, sell::routes::CreatorError> {
-        let subject = self
-            .cli
-            .authenticate(bearer)
-            .or_else(|| self.mcp.as_ref()?.authenticate(bearer).map(|t| t.id))
-            .ok_or(sell::routes::CreatorError::Unauthenticated)?;
+        use sell::routes::CreatorError;
+        let unavailable = |error: store::StoreError| {
+            tracing::error!(%error, "sell creator lookup failed");
+            CreatorError::Unavailable
+        };
+        let subject = match self.cli.authenticate(bearer).await.map_err(unavailable)? {
+            Some(subject) => subject,
+            None => match &self.mcp {
+                Some(auth) => auth
+                    .authenticate(bearer)
+                    .await
+                    .map_err(unavailable)?
+                    .map(|tenant| tenant.id)
+                    .ok_or(CreatorError::Unauthenticated)?,
+                None => return Err(CreatorError::Unauthenticated),
+            },
+        };
         let wallet = self
             .tenants
             .get(&subject)
-            .map(|t| t.pubkey.clone())
+            .await
+            .map_err(unavailable)?
+            .map(|tenant| tenant.pubkey.clone())
             .filter(|pubkey| !pubkey.is_empty())
-            .ok_or(sell::routes::CreatorError::NoWallet)?;
+            .ok_or(CreatorError::NoWallet)?;
         Ok(sell::routes::Creator { subject, wallet })
     }
 }
@@ -528,6 +670,16 @@ async fn redirect_authorize(
     OriginalUri(uri): OriginalUri,
 ) -> Redirect {
     redirect_to_page(&state, "/connect", uri.query())
+}
+
+#[cfg(feature = "mcp")]
+fn same_origin(left: &str, right: &str) -> bool {
+    match (url::Url::parse(left), url::Url::parse(right)) {
+        (Ok(left), Ok(right)) => left.origin() == right.origin(),
+        // Unparseable URLs are refused where they are configured; they cannot
+        // be the same origin as anything.
+        _ => false,
+    }
 }
 
 fn redirect_to_page(state: &AppState, path: &str, query: Option<&str>) -> Redirect {

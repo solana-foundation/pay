@@ -104,7 +104,7 @@ pub async fn logging_middleware(
                     } else {
                         let s = String::from_utf8_lossy(&bytes);
                         Some(if s.len() > 4096 {
-                            format!("{}…", &s[..4096])
+                            format!("{}…", &s[..s.floor_char_boundary(4096)])
                         } else {
                             s.to_string()
                         })
@@ -167,4 +167,51 @@ fn extract_headers(headers: &axum::http::HeaderMap) -> HashMap<String, String> {
                 .map(|v| (k.as_str().to_string(), v.to_string()))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, routing::get};
+    use std::io::{Read, Write};
+
+    /// The debugger keeps the first 4096 bytes of a response body. A body
+    /// with a multi-byte character across that cut must still be served.
+    #[test]
+    fn multibyte_body_past_the_capture_cut_is_served() {
+        let body = format!("{}é{}", "a".repeat(4095), "b".repeat(100));
+        let expected = body.clone();
+        let app = Router::new()
+            .route("/paid", get(move || async move { body }))
+            .layer(axum::middleware::from_fn(logging_middleware))
+            .layer(axum::Extension(Some(PdbState::new(serde_json::json!({})))));
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        runtime.spawn(async move { axum::serve(listener, app).await });
+
+        let mut stream = std::net::TcpStream::connect(addr).expect("connect");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .expect("timeout");
+        stream
+            .write_all(b"GET /paid HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .expect("write request");
+        let mut response = Vec::new();
+        let _ = stream.read_to_end(&mut response);
+        let response = String::from_utf8_lossy(&response);
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "no response: {:?}",
+            response
+        );
+        assert!(response.ends_with(&expected));
+    }
 }

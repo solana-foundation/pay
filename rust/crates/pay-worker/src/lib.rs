@@ -8,6 +8,7 @@
 pub mod channel;
 pub mod config;
 pub mod error;
+pub mod pending_open;
 pub mod rent_recovery;
 pub mod resource_cleanup;
 pub mod signer;

@@ -14,7 +14,7 @@ use crate::{Error, Result};
 
 const URL_ENV: &str = "PAY_CONNECT_URL";
 const LOCAL_ENV: &str = "PAY_CONNECT_LOCAL";
-const DEFAULT_URL: &str = "https://connect.pay.sh";
+const DEFAULT_URL: &str = "https://mcp.pay.sh";
 const LOCAL_URL: &str = "http://127.0.0.1:8402";
 /// Overrides where records live (tests).
 const DIR_ENV: &str = "PAY_SELL_DIR";

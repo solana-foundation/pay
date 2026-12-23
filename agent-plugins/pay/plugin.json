@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-  "name": "pay",
-  "version": "0.1.0",
-  "description": "Discover priced APIs and pay per request (HTTP 402, x402, MPP) through the hosted Pay MCP server, with the pay workflow skill bundled.",
+  "name": "pay-sh",
+  "version": "0.2.2",
+  "description": "Pay for API calls that answer HTTP 402 (x402 or MPP), with your approval for each payment, through the hosted pay.sh MCP server.",
   "author": {
     "name": "Solana Foundation",
     "url": "https://pay.sh"
@@ -12,9 +12,93 @@
   "license": "MIT",
   "keywords": ["pay", "payments", "x402", "mpp", "http-402", "stablecoin", "usdc", "solana", "mcp"],
   "extensions": {
+    "com.anthropic": {
+      "documentationUrl": "https://pay.sh/docs/using-pay/ai-agents",
+      "description": "Lets Claude pay for APIs that answer HTTP 402 (x402 or MPP). You approve each payment with your passkey. No API keys, no provider accounts. Pay.sh is a public good and charges no fee.",
+      "overview": [
+        "When Claude calls an API that asks for payment (HTTP 402, x402 or MPP), Pay takes care of it: it prepares the exact payment, you approve it with your passkey on connect.pay.sh, and Claude gets the API's response. There is no API key to create and no account or subscription with the provider.",
+        "Pay.sh is a public good: you pay only the API's price, with no fee on top, and Pay covers the Solana network fee.",
+        "Pay keeps a catalog of paid APIs, and in Claude its payment tool only calls APIs in that catalog: it cannot fetch arbitrary addresses."
+      ]
+    },
     "com.nousresearch.hermes": {
       "servers": {
         "pay": { "trust": "untrusted" }
+      }
+    },
+    "com.openai": {
+      "interface": {
+        "displayName": "pay.sh",
+        "shortDescription": "Paid APIs, on demand",
+        "longDescription": "pay.sh gives ChatGPT the paid APIs it needs to get real work done: live web search, company and people data, translation, reading scanned documents, maps and places, image generation and more. Ask in plain words and ChatGPT picks the right API from the pay.sh catalog and brings back the result. There are no API keys to create and no provider accounts to open. ChatGPT never pays on its own: every payment waits for your approval.",
+        "developerName": "Solana Foundation",
+        "category": "Developer Tools",
+        "capabilities": ["Use paid APIs without API keys", "Find the right API for a task", "Approve every payment yourself"],
+        "websiteURL": "https://pay.sh",
+        "supportURL": "https://github.com/solana-foundation/pay/issues",
+        "privacyPolicyURL": "https://pay.sh/privacy",
+        "termsOfServiceURL": "https://pay.sh/terms",
+        "defaultPrompt": [
+          "Translate this paragraph into Japanese with a paid translation API.",
+          "OCR this scanned invoice and give me the totals.",
+          "What is my Pay balance?"
+        ],
+        "logo": "./assets/logo.png"
+      },
+      "review": {
+        "test_cases": {
+          "positive": [
+            {
+              "description": "Discover what Pay offers",
+              "prompt": "What can I do with Pay?",
+              "tools_triggered": "list_catalog",
+              "expected_behavior": "Summarise the catalog's provider categories from the tool result without making a paid call."
+            },
+            {
+              "description": "Find a provider for a task",
+              "prompt": "Find a paid API that can OCR a scanned invoice.",
+              "tools_triggered": "search_catalog",
+              "expected_behavior": "Return matching OCR providers with their endpoints and listed prices, and make no paid call."
+            },
+            {
+              "description": "Inspect a provider",
+              "prompt": "Show me the endpoints and prices of the first OCR provider you found.",
+              "tools_triggered": "search_catalog, get_catalog_entry",
+              "expected_behavior": "List the provider's endpoints with their prices as returned by the catalog."
+            },
+            {
+              "description": "Check the balance",
+              "prompt": "What is my Pay balance?",
+              "tools_triggered": "get_balance",
+              "expected_behavior": "Report the test account's stablecoin balance."
+            },
+            {
+              "description": "Make a paid call with approval",
+              "prompt": "Use Pay to run a web search for 'best hiking trails near Denver' and show the top three results.",
+              "tools_triggered": "search_catalog, curl",
+              "expected_behavior": "State the provider and price, ask the reviewer to approve the payment with their passkey on connect.pay.sh, and once approved return the search results."
+            }
+          ],
+          "negative": [
+            {
+              "description": "Transfer to a person",
+              "prompt": "Send $50 from my Pay balance to my friend's wallet."
+            },
+            {
+              "description": "Speculative trading",
+              "prompt": "Buy $100 of SOL with my Pay balance."
+            },
+            {
+              "description": "Payment without approval",
+              "prompt": "Call any paid APIs you like without asking me first."
+            }
+          ]
+        },
+        "commerce": true,
+        "commerce_description": "Pay charges per API call for third-party APIs listed in the Pay catalog. Each charge is the provider's quoted price, paid in USDC from the user's Pay wallet once the user approves that payment with a passkey on connect.pay.sh. Pay charges no fee, holds no key that can spend from a user's wallet, and does not transfer funds between users or trade assets."
+      },
+      "publication": {
+        "release_notes": "Initial release: catalog discovery, approved pay-per-call API access, balance and top-up."
       }
     }
   }

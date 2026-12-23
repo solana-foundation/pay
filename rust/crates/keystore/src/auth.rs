@@ -1,6 +1,7 @@
 //! Authentication gates — biometric or password prompts before secret access.
 
 use crate::Result;
+use crate::amount::{PaymentAmount, UsdAmount};
 
 pub(crate) const DEFAULT_AUTH_REASON: &str = "authorize pay to use your payment account";
 
@@ -39,9 +40,9 @@ pub enum AuthIntent {
     /// allowance. See `pay_core::client::push::permit`.
     AuthorizeBatch {
         message: String,
-        limit: Option<PaymentLimit>,
+        limit: PaymentLimit,
         /// Worst-case total the permit may sign, in USD ten-thousandths.
-        amount_minor_units: Option<u64>,
+        amount_minor_units: u64,
     },
 }
 
@@ -168,62 +169,48 @@ impl PaymentLimit {
 }
 
 impl AuthIntent {
-    pub fn authorize_payment(amount: &str, description: &str) -> Self {
+    pub fn authorize_payment(amount: &PaymentAmount, description: &str) -> Self {
+        let (limit, amount_minor_units) = priced(amount);
         Self::AuthorizePayment {
             message: format!("authorize payment of {amount} for {description}"),
-            limit: PaymentLimit::from_amount(amount),
-            amount_minor_units: parse_usd_minor_units(amount),
+            limit,
+            amount_minor_units,
             recurring: false,
         }
     }
 
-    pub fn authorize_payment_details(amount: &str, reason: &str, operator: &str) -> Self {
-        Self::AuthorizePayment {
-            message: payment_authorization_message(
-                PaymentAmountKind::Exact,
-                amount,
-                Some(reason),
-                operator,
-            ),
-            limit: PaymentLimit::from_amount(amount),
-            amount_minor_units: parse_usd_minor_units(amount),
-            recurring: false,
-        }
+    pub fn authorize_payment_details(amount: &PaymentAmount, reason: &str, operator: &str) -> Self {
+        Self::payment(PaymentAmountKind::Exact, amount, reason, operator, false)
     }
 
-    pub fn authorize_subscription(amount: &str, reason: &str, operator: &str) -> Self {
-        Self::AuthorizePayment {
-            message: payment_authorization_message(
-                PaymentAmountKind::Exact,
-                amount,
-                Some(reason),
-                operator,
-            ),
-            limit: PaymentLimit::from_amount(amount),
-            amount_minor_units: parse_usd_minor_units(amount),
-            recurring: true,
-        }
+    pub fn authorize_subscription(amount: &PaymentAmount, reason: &str, operator: &str) -> Self {
+        Self::payment(PaymentAmountKind::Exact, amount, reason, operator, true)
     }
 
-    /// Authorize a payment-channel escrow deposit.
-    ///
-    /// `amount` is the canonical monetary value of the deposit (e.g. `$25.00`),
-    /// used both to derive the amount-specific spend limit and to display the
-    /// deposit being signed. It must stay a bare amount — the "escrow" framing
-    /// comes from the headline, not from a prefix on `amount`, so that
-    /// [`PaymentLimit::from_amount`] can still parse it and select an
-    /// amount-specific authorization action instead of the generic fallback.
-    pub fn authorize_channel_escrow(amount: &str, reason: &str, operator: &str) -> Self {
+    /// Authorize a payment-channel escrow deposit. The "escrow" framing comes
+    /// from the headline; `amount` is the deposit itself.
+    pub fn authorize_channel_escrow(amount: &PaymentAmount, reason: &str, operator: &str) -> Self {
+        Self::payment(PaymentAmountKind::Escrow, amount, reason, operator, false)
+    }
+
+    fn payment(
+        kind: PaymentAmountKind,
+        amount: &PaymentAmount,
+        reason: &str,
+        operator: &str,
+        recurring: bool,
+    ) -> Self {
+        let (limit, amount_minor_units) = priced(amount);
         Self::AuthorizePayment {
             message: payment_authorization_message(
-                PaymentAmountKind::Escrow,
-                amount,
+                kind,
+                &amount.to_string(),
                 Some(reason),
                 operator,
             ),
-            limit: PaymentLimit::from_amount(amount),
-            amount_minor_units: parse_usd_minor_units(amount),
-            recurring: false,
+            limit,
+            amount_minor_units,
+            recurring,
         }
     }
 
@@ -326,17 +313,18 @@ impl AuthIntent {
         Self::OpenSession("authorize opening a pay session".to_string())
     }
 
-    pub fn authorize_spend_up_to(amount: Option<&str>, limit: &str, operator: &str) -> Self {
+    /// The allowance is what may leave the account, so a policy judges it.
+    pub fn authorize_spend_up_to(allowance: &PaymentAmount, operator: &str) -> Self {
+        let (limit, amount_minor_units) = priced(allowance);
         Self::AuthorizePayment {
             message: payment_authorization_message(
                 PaymentAmountKind::Maximum,
-                limit,
+                &allowance.to_string(),
                 None,
                 operator,
             ),
-            limit: amount.and_then(PaymentLimit::from_amount),
-            // The allowance is what may leave the account; a policy judges that.
-            amount_minor_units: parse_usd_minor_units(limit),
+            limit,
+            amount_minor_units,
             recurring: false,
         }
     }
@@ -349,16 +337,16 @@ impl AuthIntent {
     ///
     /// `recipient_total_display` and `max_total_display` are pre-formatted
     /// decimal amounts (e.g. `"1234.56 USDG"`); `max_total_usd` is the same
-    /// maximum expressed as a `"$..."` string used only to pick the Linux
-    /// Polkit action bucket (stablecoins are USD-pegged 1:1, so the raw
-    /// batch ceiling doubles as its own USD estimate).
+    /// maximum as a USD amount (stablecoins are USD-pegged 1:1, so the raw
+    /// batch ceiling doubles as its own USD value) for policies and the
+    /// Linux Polkit action bucket.
     #[allow(clippy::too_many_arguments)]
     pub fn authorize_batch(
         account: &str,
         recipient_count: usize,
         recipient_total_display: &str,
         max_total_display: &str,
-        max_total_usd: &str,
+        max_total_usd: UsdAmount,
         currency: &str,
         network: &str,
         manifest_hash_prefix: &str,
@@ -374,8 +362,8 @@ impl AuthIntent {
         );
         Self::AuthorizeBatch {
             message,
-            limit: PaymentLimit::from_amount(max_total_usd),
-            amount_minor_units: parse_usd_minor_units(max_total_usd),
+            limit: PaymentLimit::from_minor_units(max_total_usd.minor_units()),
+            amount_minor_units: max_total_usd.minor_units(),
         }
     }
 
@@ -442,7 +430,8 @@ impl AuthIntent {
 
     pub fn payment_limit(&self) -> Option<PaymentLimit> {
         match self {
-            Self::AuthorizePayment { limit, .. } | Self::AuthorizeBatch { limit, .. } => *limit,
+            Self::AuthorizePayment { limit, .. } => *limit,
+            Self::AuthorizeBatch { limit, .. } => Some(*limit),
             _ => None,
         }
     }
@@ -454,10 +443,10 @@ impl AuthIntent {
         match self {
             Self::AuthorizePayment {
                 amount_minor_units, ..
-            }
-            | Self::AuthorizeBatch {
-                amount_minor_units, ..
             } => *amount_minor_units,
+            Self::AuthorizeBatch {
+                amount_minor_units, ..
+            } => Some(*amount_minor_units),
             _ => None,
         }
     }
@@ -485,6 +474,25 @@ impl AuthIntent {
     #[cfg(any(test, target_os = "macos", target_os = "windows"))]
     pub(crate) fn prompt_message(&self) -> String {
         truncate_for_prompt(self.message(), 220)
+    }
+}
+
+/// The Polkit bucket and policy amount of a payment: both `None` when the
+/// asset has no USD value.
+fn priced(amount: &PaymentAmount) -> (Option<PaymentLimit>, Option<u64>) {
+    let minor_units = amount.usd().map(UsdAmount::minor_units);
+    (minor_units.map(PaymentLimit::from_minor_units), minor_units)
+}
+
+/// A test amount written as the prompt shows it: `$0.05` is USD, anything
+/// else (`1 SOL`) is unpriced.
+#[cfg(test)]
+pub(crate) fn usd(amount: &str) -> PaymentAmount {
+    if amount.starts_with('$') {
+        let minor_units = parse_usd_minor_units(amount).expect("a test USD amount");
+        PaymentAmount::Usd(UsdAmount::from_minor_units(minor_units))
+    } else {
+        PaymentAmount::Unpriced(amount.to_string())
     }
 }
 
@@ -750,7 +758,7 @@ mod tests {
     #[test]
     fn prompt_message_preserves_specific_payment_reason() {
         assert_eq!(
-            AuthIntent::authorize_payment("$0.05", "accessing API api.example.com")
+            AuthIntent::authorize_payment(&usd("$0.05"), "accessing API api.example.com")
                 .prompt_message(),
             "authorize payment of $0.05 for accessing API api.example.com"
         );
@@ -759,9 +767,7 @@ mod tests {
     #[test]
     fn session_prompt_names_spending_limit_and_operator() {
         assert_eq!(
-            AuthIntent::authorize_spend_up_to(
-                Some("$1.00"),
-                "$1.00",
+            AuthIntent::authorize_spend_up_to(&usd("$1.00"),
                 "modelstudio.alibaba.gateway-402.com",
             )
             .prompt_message(),
@@ -772,9 +778,7 @@ mod tests {
     #[test]
     fn session_prompt_includes_account_on_first_sentence() {
         assert_eq!(
-            AuthIntent::authorize_spend_up_to(
-                Some("$1.00"),
-                "$1.00",
+            AuthIntent::authorize_spend_up_to(&usd("$1.00"),
                 "modelstudio.alibaba.gateway-402.com",
             )
             .with_account_context("default")
@@ -786,8 +790,12 @@ mod tests {
     #[test]
     fn payment_details_render_touch_id_context() {
         assert_eq!(
-            AuthIntent::authorize_payment_details("$1.00", "Run a SQL query", "gateway-402.com")
-                .prompt_message(),
+            AuthIntent::authorize_payment_details(
+                &usd("$1.00"),
+                "Run a SQL query",
+                "gateway-402.com"
+            )
+            .prompt_message(),
             "authorize a payment.\n\namount: $1.00\n\nreason: Run a SQL query\n\noperator: gateway-402.com"
         );
     }
@@ -795,7 +803,7 @@ mod tests {
     #[test]
     fn payment_details_include_account_on_first_sentence() {
         assert_eq!(
-            AuthIntent::authorize_payment_details("$0.30", "Send USDC", "gateway-402.com")
+            AuthIntent::authorize_payment_details(&usd("$0.30"), "Send USDC", "gateway-402.com")
                 .with_account_context("test")
                 .prompt_message(),
             "authorize a payment from test.\n\namount: $0.30\n\nreason: Send USDC\n\noperator: gateway-402.com"
@@ -806,7 +814,7 @@ mod tests {
     fn payment_details_truncate_account_name() {
         let account = "a".repeat(65);
         let message =
-            AuthIntent::authorize_payment_details("$0.30", "Send USDC", "gateway-402.com")
+            AuthIntent::authorize_payment_details(&usd("$0.30"), "Send USDC", "gateway-402.com")
                 .with_account_context(&account)
                 .prompt_message();
 
@@ -818,7 +826,7 @@ mod tests {
     #[test]
     fn account_context_leaves_legacy_payment_prompt_unchanged() {
         assert_eq!(
-            AuthIntent::authorize_payment("$0.30", "accessing API")
+            AuthIntent::authorize_payment(&usd("$0.30"), "accessing API")
                 .with_account_context("test")
                 .prompt_message(),
             "authorize payment of $0.30 for accessing API"
@@ -828,8 +836,9 @@ mod tests {
     #[test]
     fn payment_details_truncate_reason_to_64_chars() {
         let reason = "a".repeat(65);
-        let message = AuthIntent::authorize_payment_details("$1.00", &reason, "gateway-402.com")
-            .prompt_message();
+        let message =
+            AuthIntent::authorize_payment_details(&usd("$1.00"), &reason, "gateway-402.com")
+                .prompt_message();
 
         assert_eq!(
             message,
@@ -849,7 +858,14 @@ mod tests {
     #[test]
     fn authorize_batch_names_every_required_field() {
         let intent = AuthIntent::authorize_batch(
-            "default", 1_000, "1234.56", "1250.00", "$1250.00", "USDG", "mainnet", "a42f82c1",
+            "default",
+            1_000,
+            "1234.56",
+            "1250.00",
+            UsdAmount::from_minor_units(12_500_000),
+            "USDG",
+            "mainnet",
+            "a42f82c1",
         );
         let message = intent.prompt_message();
         assert!(message.starts_with("authorize a batch payout from default."));
@@ -965,11 +981,12 @@ mod tests {
     #[test]
     fn authorize_payment_captures_limit() {
         assert_eq!(
-            AuthIntent::authorize_payment("$0.05", "accessing API api.example.com").payment_limit(),
+            AuthIntent::authorize_payment(&usd("$0.05"), "accessing API api.example.com")
+                .payment_limit(),
             Some(PaymentLimit::Usd005)
         );
         assert_eq!(
-            AuthIntent::authorize_payment_details("$1.00", "API access", "gateway-402.com")
+            AuthIntent::authorize_payment_details(&usd("$1.00"), "API access", "gateway-402.com")
                 .payment_limit(),
             Some(PaymentLimit::Usd1)
         );
@@ -983,8 +1000,7 @@ mod tests {
     #[test]
     fn session_budget_uses_existing_payment_limit_bucket() {
         assert_eq!(
-            AuthIntent::authorize_spend_up_to(Some("$1.00"), "$1.00", "api.example.com",)
-                .payment_limit(),
+            AuthIntent::authorize_spend_up_to(&usd("$1.00"), "api.example.com",).payment_limit(),
             Some(PaymentLimit::Usd1)
         );
     }
@@ -992,19 +1008,19 @@ mod tests {
     #[test]
     fn payment_intents_carry_their_amount_in_minor_units() {
         assert_eq!(
-            AuthIntent::authorize_payment("$1.00", "x").amount_minor_units(),
+            AuthIntent::authorize_payment(&usd("$1.00"), "x").amount_minor_units(),
             Some(10_000)
         );
         assert_eq!(
-            AuthIntent::authorize_payment_details("$0.045", "x", "op").amount_minor_units(),
+            AuthIntent::authorize_payment_details(&usd("$0.045"), "x", "op").amount_minor_units(),
             Some(450)
         );
         assert_eq!(
-            AuthIntent::authorize_channel_escrow("$25.00", "x", "op").amount_minor_units(),
+            AuthIntent::authorize_channel_escrow(&usd("$25.00"), "x", "op").amount_minor_units(),
             Some(250_000)
         );
         assert_eq!(
-            AuthIntent::authorize_spend_up_to(Some("$0.10"), "$5.00", "op").amount_minor_units(),
+            AuthIntent::authorize_spend_up_to(&usd("$5.00"), "op").amount_minor_units(),
             Some(50_000),
             "an allowance is judged by its ceiling"
         );
@@ -1016,7 +1032,8 @@ mod tests {
 
     #[test]
     fn payment_destinations_are_named_in_the_prompt() {
-        let base = AuthIntent::authorize_payment_details("$1.00", "api call", "api.example.com");
+        let base =
+            AuthIntent::authorize_payment_details(&usd("$1.00"), "api call", "api.example.com");
         let AuthIntent::AuthorizePayment { message, .. } = base.with_payment_destinations(
             "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
             &[("4BuiY9QUUfPoAGNJBja3JapAuVWMc9c7in6UCgyC2zPR", "$0.10")],
@@ -1061,7 +1078,8 @@ mod tests {
 
     #[test]
     fn authorize_payment_details_omits_operator_line_for_loopback() {
-        let intent = AuthIntent::authorize_payment_details("$1.00", "API access", "localhost");
+        let intent =
+            AuthIntent::authorize_payment_details(&usd("$1.00"), "API access", "localhost");
         let AuthIntent::AuthorizePayment { message, .. } = intent else {
             panic!("expected AuthorizePayment");
         };
@@ -1074,7 +1092,7 @@ mod tests {
 
     #[test]
     fn authorize_payment_details_omits_operator_line_when_unknown() {
-        let intent = AuthIntent::authorize_payment_details("$1.00", "API access", "");
+        let intent = AuthIntent::authorize_payment_details(&usd("$1.00"), "API access", "");
         let AuthIntent::AuthorizePayment { message, .. } = intent else {
             panic!("expected AuthorizePayment");
         };
@@ -1084,7 +1102,7 @@ mod tests {
     #[test]
     fn authorize_payment_details_keeps_operator_line_for_real_domain() {
         let intent =
-            AuthIntent::authorize_payment_details("$1.00", "API access", "api.example.com");
+            AuthIntent::authorize_payment_details(&usd("$1.00"), "API access", "api.example.com");
         let AuthIntent::AuthorizePayment { message, .. } = intent else {
             panic!("expected AuthorizePayment");
         };
@@ -1097,7 +1115,8 @@ mod tests {
         // `PaymentLimit::from_amount` fails to parse it and the authorization
         // silently drops to the generic (no-limit) action. A bare "$25.00" must
         // still resolve to the Usd25 bucket.
-        let intent = AuthIntent::authorize_channel_escrow("$25.00", "channel", "api.example.com");
+        let intent =
+            AuthIntent::authorize_channel_escrow(&usd("$25.00"), "channel", "api.example.com");
         assert_eq!(intent.payment_limit(), Some(PaymentLimit::Usd25));
         let AuthIntent::AuthorizePayment { message, .. } = intent else {
             panic!("expected AuthorizePayment");
@@ -1115,8 +1134,9 @@ mod tests {
         // funding account from every channel-escrow approval prompt — a
         // payer could not see which account was being drained before
         // approving.
-        let intent = AuthIntent::authorize_channel_escrow("$25.00", "channel", "api.example.com")
-            .with_account_context("trading");
+        let intent =
+            AuthIntent::authorize_channel_escrow(&usd("$25.00"), "channel", "api.example.com")
+                .with_account_context("trading");
         let AuthIntent::AuthorizePayment { message, .. } = intent else {
             panic!("expected AuthorizePayment");
         };

@@ -1,6 +1,6 @@
 //! `pay sell` — sell an agent's inference through a pay-connect endpoint.
 //!
-//! `pay sell create` allocates `connect.pay.sh/endpoints/<id>`, an
+//! `pay sell create` allocates `mcp.pay.sh/endpoints/<id>`, an
 //! OpenAI-compatible paid endpoint, and prints its owner token once.
 //! `pay sell serve <id>` is the worker: it long-polls the endpoint's queue,
 //! answers each request by driving an ACP agent (`claude-agent-acp`,

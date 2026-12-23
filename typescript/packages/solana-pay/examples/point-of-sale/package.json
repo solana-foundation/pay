@@ -14,6 +14,7 @@
         "build": "next build",
         "start": "next start",
         "lint": "next lint",
+        "test": "node -e \"process.features.typescript || (console.error('These tests need Node.js 22.18 or later, which runs TypeScript directly.'), process.exit(1))\" && node --test 'test/*.test.mts'",
         "fmt": "prettier --write '{*,**/*}.{js,ts,jsx,tsx,json}'",
         "nuke": "shx rm -rf node_modules package-lock.json || true",
         "proxy": "local-ssl-proxy --source 3001 --target 3000"

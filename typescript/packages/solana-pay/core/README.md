@@ -186,6 +186,25 @@ A Solana Pay transaction request URL describes an interactive request for any So
 
 A Solana Pay transfer request URL describes a non-interactive request for a SOL or SPL Token transfer. The parameters in the URL are used by a wallet to directly compose the transaction.
 
+## Trailing instructions
+
+`validateTransfer` requires the transfer to be the last instruction of the transaction, as the spec does for transfer requests. Wallets may append instructions to a transaction request, such as Compute Budget instructions that set a priority fee, and those payments are rejected by default. To accept them, list the programs whose instructions may follow the transfer:
+
+```ts
+import { COMPUTE_BUDGET_PROGRAM_ADDRESS, validateTransfer } from '@solana/pay';
+
+await validateTransfer(
+    rpc,
+    signature,
+    { recipient, amount: 1, reference },
+    { allowedTrailingPrograms: [COMPUTE_BUDGET_PROGRAM_ADDRESS] },
+);
+```
+
+A non-empty `allowedTrailingPrograms` does not comply with the Solana Pay spec, so only set it when you need to accept these payments. Only the contiguous run of instructions at the end of the transaction that belong to listed programs is skipped. The recipient, reference, amount and memo checks still apply to the transfer, and the memo must still immediately precede it.
+
+Skipped instructions are not inspected, so listing a program accepts every instruction it can execute, including ones added by a later upgrade of an upgradeable program. Set the list from your own configuration, never from a payment request or anything else a payer can influence.
+
 ## Transaction versions
 
 The library supports legacy, v0, and v1 transactions:

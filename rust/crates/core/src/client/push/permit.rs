@@ -28,7 +28,7 @@ use crate::client::push::planner::{
     token_program_id, transfer_checked_discriminator,
 };
 use crate::client::send::format_token_amount;
-use crate::keystore::AuthIntent;
+use crate::keystore::{AuthIntent, UsdAmount};
 use crate::signer::{
     AuthOverride, ResolvedSigner, load_signer_for_network_with_intent_and_override,
 };
@@ -58,27 +58,35 @@ pub struct BatchAuthorizationSummary<'a> {
 }
 
 /// Build the `AuthIntent::AuthorizeBatch` prompt for a plan. Stablecoins are
-/// USD-pegged 1:1, so the raw ceiling doubles as its own dollar estimate for
-/// the Linux Polkit payment-limit bucket.
+/// USD-pegged 1:1, so the raw ceiling is its own dollar amount for spending
+/// policies and the Linux Polkit payment-limit bucket.
 fn authorization_intent(
     summary: &BatchAuthorizationSummary<'_>,
     recipient_count: usize,
     manifest_hash_prefix: &str,
-) -> AuthIntent {
+) -> Result<AuthIntent> {
+    // The decimals come from the mint account an RPC node returned. Check
+    // them before formatting, which overflows past `UsdAmount::DECIMALS_MAX`.
+    let max_total_usd = UsdAmount::new(summary.max_total_raw, summary.currency_decimals)
+        .ok_or_else(|| {
+            Error::Config(format!(
+                "{} reports {} decimals, more than any amount needs",
+                summary.currency, summary.currency_decimals
+            ))
+        })?;
     let recipient_total_display =
         format_token_amount(summary.recipient_total_raw, summary.currency_decimals);
     let max_total_display = format_token_amount(summary.max_total_raw, summary.currency_decimals);
-    let max_total_usd = format!("${max_total_display}");
-    AuthIntent::authorize_batch(
+    Ok(AuthIntent::authorize_batch(
         summary.account,
         recipient_count,
         &recipient_total_display,
         &max_total_display,
-        &max_total_usd,
+        max_total_usd,
         summary.currency,
         summary.network,
         manifest_hash_prefix,
-    )
+    ))
 }
 
 /// Prove that every row `plan` intends to sign is exactly the row the
@@ -231,7 +239,7 @@ impl BatchSigningPermit {
 
         let manifest_hash_prefix = super::manifest_hash_prefix(&manifest.hash_hex()).to_string();
         let recipient_count = manifest.rows.len();
-        let intent = authorization_intent(&summary, recipient_count, &manifest_hash_prefix);
+        let intent = authorization_intent(&summary, recipient_count, &manifest_hash_prefix)?;
 
         let (signer, _ephemeral) = load_signer_for_network_with_intent_and_override(
             network,
@@ -1339,6 +1347,24 @@ mod tests {
         let tx = build_unsigned_transaction(&plan, &permit);
         let err = permit.sign_chunk(0, &tx, 1_000).unwrap_err();
         assert!(err.to_string().contains("expired"), "{err}");
+    }
+
+    #[test]
+    fn batch_approval_carries_the_ceiling_as_a_usd_amount() {
+        let summary = |currency_decimals| BatchAuthorizationSummary {
+            account: "default",
+            currency: "USDG",
+            currency_decimals,
+            network: "localnet",
+            recipient_total_raw: 1_000_000,
+            max_total_raw: 1_000_001,
+        };
+        // The worst case is counted to the unit, rounded up.
+        let intent = authorization_intent(&summary(6), 1, "a42f82c1").unwrap();
+        assert_eq!(intent.amount_minor_units(), Some(10_001));
+        // A mint an RPC node reports with absurd decimals is refused, not a panic.
+        let error = authorization_intent(&summary(u8::MAX), 1, "a42f82c1").unwrap_err();
+        assert!(error.to_string().contains("255 decimals"), "{error}");
     }
 
     #[test]

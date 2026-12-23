@@ -31,6 +31,26 @@ pub trait PayContext: Send + Sync {
     ) -> Result<Option<crate::authority::AuthorityBinding>, rmcp::ErrorData> {
         Ok(None)
     }
+    /// Which URLs `curl` may request for the caller of `call`: the same
+    /// answer [`Self::scope`] puts in [`CallScope::curl_reach`], also asked
+    /// for a `tools/list`, so the tool is described as it behaves.
+    fn curl_reach(&self, call: &RequestContext<RoleServer>) -> CurlReach;
+}
+
+/// Which URLs `curl` may request for a caller, within its
+/// [`CallScope::outbound_policy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CurlReach {
+    /// Any URL the outbound policy admits.
+    AnyUrl,
+    /// Only URLs on the origin of an API in Pay's catalog (see
+    /// `catalog_reach.rs`). For hosts whose connector directory does
+    /// not accept a general-purpose fetch tool in a scoped product: Claude's.
+    /// Relies on the hosted transport following only same-origin redirects,
+    /// so it requires [`OutboundPolicy::PublicInternetOnly`].
+    ///
+    /// [`OutboundPolicy::PublicInternetOnly`]: pay_core::client::fetch::OutboundPolicy::PublicInternetOnly
+    PayCatalogOnly,
 }
 
 /// One call's view of the world.
@@ -53,6 +73,8 @@ pub struct CallScope {
     /// Network destinations `curl` may reach. Hosted contexts must use the
     /// public-only policy; local contexts retain localhost/dev access.
     pub outbound_policy: pay_core::client::fetch::OutboundPolicy,
+    /// Which URLs `curl` may request within `outbound_policy`.
+    pub curl_reach: CurlReach,
 }
 
 impl CallScope {
@@ -70,7 +92,15 @@ impl CallScope {
         sign: impl FnOnce(AuthOverride) -> pay_core::Result<T>,
     ) -> pay_core::Result<T> {
         let (gate, hold) = self.approval.gate_with_hold(peer);
-        let signed = sign(gate)?;
+        let signed = sign(gate).map_err(|error| {
+            // A signer's own error type carries no detail by design. When
+            // the approval knows why the signature did not happen (the
+            // owner declined, or has not approved yet), say that instead.
+            match self.approval.failure_note() {
+                Some(note) => pay_core::Error::Config(note),
+                None => error,
+            }
+        })?;
         hold.commit();
         Ok(signed)
     }
@@ -141,6 +171,45 @@ pub trait ApprovalPolicy: Send + Sync {
     fn gate_with_hold(&self, peer: Option<&Peer<RoleServer>>) -> (AuthOverride, ApprovalHold) {
         (self.gate(peer), ApprovalHold::default())
     }
+
+    /// Why the last signing operation under this approval failed, in words
+    /// meant for the user, when the approval itself knows. Read once.
+    fn failure_note(&self) -> Option<String> {
+        None
+    }
+
+    /// For approvals made outside the client (a hosted wallet's owner, on a
+    /// web page): a channel that fires once if the call ends up waiting on an
+    /// approval the client cannot show. The tool then answers the agent with
+    /// the link at once and the call finishes in the background. `None`: the
+    /// call always runs to its end before answering.
+    fn early_answer(&self) -> Option<EarlyAnswer> {
+        None
+    }
+
+    /// Who this caller pays as, so a call that answered early is collected
+    /// only by the same payer. `None` where calls never answer early.
+    fn payer(&self) -> Option<String> {
+        None
+    }
+}
+
+/// What a tool call tells the agent while its approval is still open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApproval {
+    /// The approval's id: what `get_payment_result` collects the call by.
+    pub id: String,
+    /// For the agent to show the user, with the link to approve at.
+    pub message: String,
+}
+
+/// See [`ApprovalPolicy::early_answer`].
+pub struct EarlyAnswer {
+    /// The payer, as [`ApprovalPolicy::payer`] names it.
+    pub payer: String,
+    /// Sent at most once; dropped unsent when the call never waits on an
+    /// approval the client cannot show.
+    pub pending: tokio::sync::oneshot::Receiver<PendingApproval>,
 }
 
 /// Reservations made for one signing operation, released on drop unless
@@ -243,7 +312,13 @@ impl PayContext for LocalContext {
             payment_permissions: self.permissions.clone(),
             local_files: Some(LocalFiles::on_user_machine()),
             outbound_policy: pay_core::client::fetch::OutboundPolicy::Unrestricted,
+            curl_reach: CurlReach::AnyUrl,
         })
+    }
+
+    fn curl_reach(&self, _call: &RequestContext<RoleServer>) -> CurlReach {
+        // The user's own machine, outside any host's connector directory.
+        CurlReach::AnyUrl
     }
 }
 
@@ -262,6 +337,7 @@ mod tests {
             payment_permissions: None,
             local_files: Some(LocalFiles::on_user_machine()),
             outbound_policy: pay_core::client::fetch::OutboundPolicy::Unrestricted,
+            curl_reach: CurlReach::AnyUrl,
         };
         assert_eq!(
             scope.rpc_url("mainnet"),

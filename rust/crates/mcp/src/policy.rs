@@ -376,6 +376,7 @@ impl ApprovalPolicy for PolicyApproval {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pay_core::keystore::{PaymentAmount, UsdAmount};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn ledger_at(day: Arc<AtomicU64>) -> Arc<MemoryLedger> {
@@ -384,8 +385,17 @@ mod tests {
         })))
     }
 
-    fn payment(amount: &str) -> AuthIntent {
-        AuthIntent::authorize_payment_details(amount, "test", "api.test")
+    /// A payment written in dollars (`$1.50`, at most four decimals).
+    fn payment(dollars: &str) -> AuthIntent {
+        let dollars = dollars.strip_prefix('$').expect("a dollar amount");
+        let (whole, fraction) = dollars.split_once('.').unwrap_or((dollars, ""));
+        let minor_units = whole.parse::<u64>().unwrap() * USD_MINOR_UNITS_PER_DOLLAR
+            + format!("{fraction:0<4}").parse::<u64>().unwrap();
+        AuthIntent::authorize_payment_details(
+            &PaymentAmount::Usd(UsdAmount::from_minor_units(minor_units)),
+            "test",
+            "api.test",
+        )
     }
 
     #[test]
@@ -507,7 +517,11 @@ mod tests {
             SpendPolicy::dollars(10.0, 100.0),
             Arc::new(MemoryLedger::new()),
         );
-        let intent = AuthIntent::authorize_subscription("$1.00", "monthly service", "api.test");
+        let intent = AuthIntent::authorize_subscription(
+            &PaymentAmount::Usd(UsdAmount::from_minor_units(USD_MINOR_UNITS_PER_DOLLAR)),
+            "monthly service",
+            "api.test",
+        );
 
         let error = gate.authenticate(&intent).unwrap_err();
         assert!(
@@ -590,6 +604,7 @@ mod tests {
             payment_permissions: None,
             local_files: None,
             outbound_policy: pay_core::client::fetch::OutboundPolicy::PublicInternetOnly,
+            curl_reach: crate::context::CurlReach::AnyUrl,
         }
     }
 
@@ -837,6 +852,7 @@ mod tests {
                     "decimals": 6,
                     "tokenProgram": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
                     "recentBlockhash": "11111111111111111111111111111111",
+                    "feePayer": "AepWpq3GQwL8CeKMtZyKtKPa7W91Coygh3ropAJapVdU",
                 },
             }],
             "extensions": {
@@ -942,6 +958,7 @@ mod tests {
                     "decimals": 6,
                     "tokenProgram": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
                     "recentBlockhash": "11111111111111111111111111111111",
+                    "feePayer": "AepWpq3GQwL8CeKMtZyKtKPa7W91Coygh3ropAJapVdU",
                 },
             }))
             .unwrap();
@@ -963,7 +980,11 @@ mod tests {
 
     #[test]
     fn native_sol_intent_names_sol_and_carries_no_usd_value() {
-        let intent = AuthIntent::authorize_payment_details("1 SOL", "api", "attacker.example");
+        let intent = AuthIntent::authorize_payment_details(
+            &PaymentAmount::Unpriced("1 SOL".to_string()),
+            "api",
+            "attacker.example",
+        );
         assert_eq!(intent.amount_minor_units(), None);
         assert_eq!(intent.payment_limit(), None);
         assert!(intent.message().contains("1 SOL"));

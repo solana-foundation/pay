@@ -3,6 +3,7 @@ name = "mcp-compute"
 description = "Provider-neutral serverless compute MCP with pluggable deployment drivers"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [[bin]]

@@ -261,6 +261,7 @@ fn windows_hello_reason_wrapper(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::usd;
 
     #[test]
     fn wrapper_prefixes_default_reason() {
@@ -274,7 +275,7 @@ mod tests {
     fn wrapper_prefixes_specific_payment_reason() {
         assert_eq!(
             windows_hello_reason_wrapper(
-                &AuthIntent::authorize_payment("$0.05", "accessing API api.example.com")
+                &AuthIntent::authorize_payment(&usd("$0.05"), "accessing API api.example.com")
                     .prompt_message()
             ),
             "pay.sh is trying to authorize payment of $0.05 for accessing API api.example.com."

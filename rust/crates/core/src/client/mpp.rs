@@ -162,6 +162,7 @@ pub fn build_credential_with_override(
                 &request.currency,
                 decimals,
             )
+            .map(|amount| amount.to_string())
         })
         .collect::<Result<Vec<_>>>()?;
     let destinations: Vec<(&str, &str)> = splits
@@ -221,7 +222,7 @@ pub fn build_credential_with_override(
             &network,
             store,
             account_override,
-            &amount,
+            &amount.to_string(),
             &intent,
             auth_override,
         )?;
@@ -396,10 +397,10 @@ fn charge_build_options(
 
 /// Select a stablecoin charge challenge the configured wallet can actually pay.
 ///
-/// If balances cannot be fetched, the first stablecoin Solana charge challenge is
-/// returned so older payment paths continue to work. If balances are known and
-/// none of the advertised currencies is funded enough, payment is rejected
-/// before the client signs anything.
+/// If balances cannot be fetched, the cheapest stablecoin Solana charge
+/// challenge is returned so older payment paths continue to work. If balances
+/// are known and none of the advertised currencies is funded enough, payment
+/// is rejected before the client signs anything.
 pub fn select_challenge_by_balance<'a>(
     challenges: &'a [Challenge],
     store: &dyn AccountsStore,
@@ -407,6 +408,38 @@ pub fn select_challenge_by_balance<'a>(
     account_override: Option<&str>,
 ) -> Result<Option<&'a Challenge>> {
     let candidates = decoded_charge_candidates(challenges, network_override)?;
+    select_candidate_by_balance(challenges, &candidates, store, account_override)
+}
+
+/// Select a Solana MPP session challenge whose opening deposit the configured
+/// wallet can fund.
+///
+/// A session open locks its whole deposit up front, so the balance has to
+/// cover the deposit the open would sign ([`operator_session_deposit`]), not
+/// the per-unit price. Opening anyway is not harmless: the server records the
+/// pending open before its transaction is simulated, so every unfundable
+/// attempt leaves state behind that the operator has to reconcile.
+///
+/// [`operator_session_deposit`]: crate::client::session::operator_session_deposit
+pub fn select_session_challenge_by_balance<'a>(
+    challenges: &'a [Challenge],
+    store: &dyn AccountsStore,
+    network_override: Option<&str>,
+    account_override: Option<&str>,
+) -> Result<Option<&'a Challenge>> {
+    let candidates = decoded_session_candidates(challenges, network_override)?;
+    select_candidate_by_balance(challenges, &candidates, store, account_override)
+}
+
+/// The cheapest candidate the wallet can fund, or the cheapest overall when
+/// the wallet's balances are unknown. Rejects when balances are known and no
+/// candidate is funded.
+fn select_candidate_by_balance<'a>(
+    challenges: &'a [Challenge],
+    candidates: &[DecodedPaymentCandidate],
+    store: &dyn AccountsStore,
+    account_override: Option<&str>,
+) -> Result<Option<&'a Challenge>> {
     let Some(first) = candidates.first() else {
         return Ok(None);
     };
@@ -433,18 +466,19 @@ pub fn select_challenge_by_balance<'a>(
         warn!(error = %e, "Could not auto-fund wallet via Surfpool before challenge selection");
     }
 
-    let balances = match rt.block_on(crate::client::balance::get_spendable_stablecoin_balances(
+    let lookup = rt.block_on(crate::client::balance::get_spendable_stablecoin_balances(
         &rpc_url, &pubkey,
-    )) {
-        Ok(balances) => balances,
-        Err(e) => {
-            warn!(error = %e, %rpc_url, %pubkey, "Could not fetch balances for MPP challenge selection");
-            return Ok(Some(cheapest));
-        }
+    ));
+    let Some(balances) = known_balances(lookup, &rpc_url, &pubkey) else {
+        return Ok(Some(cheapest));
     };
 
-    if let Some(index) = select_candidate_index_for_balances(&candidates, &balances) {
+    if let Some(index) = select_candidate_index_for_balances(candidates, &balances) {
         let selected = &candidates[index];
+        assert!(
+            selected.index < challenges.len(),
+            "a candidate indexes the challenge list it was decoded from"
+        );
         info!(
             currency = %selected.currency,
             amount = selected.amount,
@@ -536,14 +570,11 @@ pub fn choose_payment(
         warn!(error = %e, "Could not auto-fund wallet via Surfpool before payment selection");
     }
 
-    let balances = match rt.block_on(crate::client::balance::get_spendable_stablecoin_balances(
+    let lookup = rt.block_on(crate::client::balance::get_spendable_stablecoin_balances(
         &rpc_url, &pubkey,
-    )) {
-        Ok(balances) => balances,
-        Err(e) => {
-            warn!(error = %e, %rpc_url, %pubkey, "Could not fetch balances for payment selection");
-            return Ok(legacy_first_mpp());
-        }
+    ));
+    let Some(balances) = known_balances(lookup, &rpc_url, &pubkey) else {
+        return Ok(legacy_first_mpp());
     };
 
     // The wallet's spendable stablecoins become the (mint, network, available)
@@ -589,8 +620,35 @@ pub fn choose_payment(
     }
 }
 
+/// The wallet's balances to choose a payment by, or `None` when they are
+/// unknown: the lookup failed, or it answered without the token list because
+/// neither pay-api nor the RPC fallback could read it (`tokens_unavailable`,
+/// with `tokens` empty). Unknown is not zero: callers fall back to the
+/// cheapest offer rather than refuse a wallet that may well be funded.
+fn known_balances(
+    lookup: crate::Result<crate::client::balance::AccountBalances>,
+    rpc_url: &str,
+    pubkey: &str,
+) -> Option<crate::client::balance::AccountBalances> {
+    match lookup {
+        Ok(balances) if balances.tokens_unavailable => {
+            debug_assert!(
+                balances.tokens.is_empty(),
+                "an unavailable token list carries no tokens"
+            );
+            warn!(%rpc_url, %pubkey, "Token balances unavailable; choosing a payment without them");
+            None
+        }
+        Ok(balances) => Some(balances),
+        Err(e) => {
+            warn!(error = %e, %rpc_url, %pubkey, "Could not fetch balances for payment selection");
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
-struct DecodedChargeCandidate {
+struct DecodedPaymentCandidate {
     index: usize,
     amount: u64,
     currency: String,
@@ -603,7 +661,7 @@ struct DecodedChargeCandidate {
 fn decoded_charge_candidates(
     challenges: &[Challenge],
     network_override: Option<&str>,
-) -> Result<Vec<DecodedChargeCandidate>> {
+) -> Result<Vec<DecodedPaymentCandidate>> {
     let mut candidates = Vec::new();
 
     for (index, challenge) in challenges.iter().enumerate() {
@@ -649,12 +707,67 @@ fn decoded_charge_candidates(
         let user_opted_into_sandbox =
             should_auto_fund_surfpool(network_override, embedded_blockhash.as_deref());
 
-        candidates.push(DecodedChargeCandidate {
+        candidates.push(DecodedPaymentCandidate {
             index,
             amount: request
                 .amount
                 .parse()
                 .map_err(|_| Error::Mpp(format!("Invalid challenge amount: {}", request.amount)))?,
+            currency: request.currency,
+            mint,
+            network,
+            embedded_blockhash,
+            user_opted_into_sandbox,
+        });
+    }
+
+    Ok(candidates)
+}
+
+/// Session challenges as balance candidates: the amount a wallet must hold is
+/// the deposit the open locks, in the session's currency.
+fn decoded_session_candidates(
+    challenges: &[Challenge],
+    network_override: Option<&str>,
+) -> Result<Vec<DecodedPaymentCandidate>> {
+    let mut candidates = Vec::new();
+
+    for (index, challenge) in challenges.iter().enumerate() {
+        if challenge.method.as_str() != "solana" || challenge.intent.as_str() != "session" {
+            continue;
+        }
+
+        let request: pay_kit::mpp::SessionRequest = challenge
+            .request
+            .decode()
+            .map_err(|e| Error::Mpp(format!("Failed to decode session challenge request: {e}")))?;
+        let details = &request.method_details;
+        let challenge_network = crate::accounts::canonical_network(&details.network).to_string();
+        if let Some(forced) = network_override {
+            if forced != challenge_network {
+                continue;
+            }
+            check_client_network_intent(
+                Some(forced),
+                &challenge_network,
+                details.recent_blockhash.as_deref(),
+            )?;
+        }
+
+        let network = network_override
+            .map(str::to_string)
+            .unwrap_or(challenge_network);
+        let Some(mint) = resolve_challenge_mint(&request.currency, &network) else {
+            continue;
+        };
+        let amount = crate::client::session::operator_session_deposit(&request)?;
+        let embedded_blockhash = details.recent_blockhash.clone();
+        let user_opted_into_sandbox =
+            should_auto_fund_surfpool(network_override, embedded_blockhash.as_deref());
+
+        candidates.push(DecodedPaymentCandidate {
+            index,
+            amount,
             currency: request.currency,
             mint,
             network,
@@ -683,7 +796,7 @@ fn resolve_challenge_mint(currency: &str, network: &str) -> Option<String> {
 /// The cheapest candidate the wallet can fund. Server order only breaks ties,
 /// so a 402 cannot steer the wallet into a dearer offer by listing it first.
 fn select_candidate_index_for_balances(
-    candidates: &[DecodedChargeCandidate],
+    candidates: &[DecodedPaymentCandidate],
     balances: &crate::client::balance::AccountBalances,
 ) -> Option<usize> {
     cheapest_candidate_index(
@@ -698,7 +811,7 @@ fn select_candidate_index_for_balances(
 /// candidate is a USD stablecoin (see [`resolve_challenge_mint`]), so amounts
 /// compare once scaled to a common number of decimals.
 fn cheapest_candidate_index<'a>(
-    candidates: impl Iterator<Item = (usize, &'a DecodedChargeCandidate)>,
+    candidates: impl Iterator<Item = (usize, &'a DecodedPaymentCandidate)>,
 ) -> Option<usize> {
     const SCALE_DECIMALS: u32 = 18;
     candidates
@@ -711,7 +824,7 @@ fn cheapest_candidate_index<'a>(
 }
 
 fn has_sufficient_balance(
-    candidate: &DecodedChargeCandidate,
+    candidate: &DecodedPaymentCandidate,
     balances: &crate::client::balance::AccountBalances,
 ) -> bool {
     balances
@@ -720,7 +833,14 @@ fn has_sufficient_balance(
         .any(|token| token.mint == candidate.mint && token.raw_amount >= candidate.amount)
 }
 
-fn account_pubkey_for_network(
+/// Public key of the account a payment on `network` is signed from, read
+/// from `store`: the named account when `account_override` is set, otherwise
+/// the network's active account. `None` when the store has no such account.
+///
+/// Every caller that resolves a payer must go through `store` so the balance
+/// it checks, the key it signs with and the sender it reports agree even when
+/// the store is not the default `accounts.yml`.
+pub(crate) fn account_pubkey_for_network(
     store: &dyn AccountsStore,
     network: &str,
     account_override: Option<&str>,
@@ -832,7 +952,9 @@ pub(crate) fn check_client_network_intent(
 
 #[cfg(test)]
 fn format_amount(amount: &str, currency: &str) -> String {
-    crate::client::prompt::payment_display_amount(amount, currency, None).unwrap()
+    crate::client::prompt::payment_display_amount(amount, currency, None)
+        .unwrap()
+        .to_string()
 }
 
 #[cfg(test)]
@@ -1045,41 +1167,6 @@ mod tests {
     }
 
     #[test]
-    fn format_value_zero() {
-        assert_eq!(crate::client::prompt::format_value(0.0), "0");
-    }
-
-    #[test]
-    fn format_value_large() {
-        assert_eq!(crate::client::prompt::format_value(1.5), "1.50");
-    }
-
-    #[test]
-    fn format_value_preserves_fractional_cent_fees() {
-        assert_eq!(crate::client::prompt::format_value(1.0015), "1.0015");
-    }
-
-    #[test]
-    fn format_value_cents() {
-        assert_eq!(crate::client::prompt::format_value(0.01), "0.01");
-    }
-
-    #[test]
-    fn format_value_milli() {
-        assert_eq!(crate::client::prompt::format_value(0.005), "0.005");
-    }
-
-    #[test]
-    fn format_value_micro() {
-        assert_eq!(crate::client::prompt::format_value(0.0005), "0.0005");
-    }
-
-    #[test]
-    fn format_value_tiny() {
-        assert_eq!(crate::client::prompt::format_value(0.00005), "0.000050");
-    }
-
-    #[test]
     fn format_amount_usdc() {
         // 1000000 = 1.0 USDC
         assert_eq!(format_amount("1000000", "USDC"), "$1.00");
@@ -1102,8 +1189,10 @@ mod tests {
     }
 
     #[test]
-    fn format_amount_invalid() {
-        assert_eq!(format_amount("not_a_number", "USDC"), "$0");
+    fn non_numeric_amount_is_rejected_not_shown_as_zero() {
+        assert!(
+            crate::client::prompt::payment_display_amount("not_a_number", "USDC", None).is_err()
+        );
     }
 
     #[test]
@@ -1317,6 +1406,29 @@ mod tests {
         assert_eq!(candidates[selected].currency, "USDT");
     }
 
+    #[test]
+    fn unavailable_token_balances_are_unknown_not_zero() {
+        let unavailable = crate::client::balance::AccountBalances {
+            tokens_unavailable: true,
+            ..funded(&[])
+        };
+        assert!(known_balances(Ok(unavailable), "rpc", "payer").is_none());
+        assert!(known_balances(Err(Error::Mpp("pay-api down".into())), "rpc", "payer").is_none());
+    }
+
+    #[test]
+    fn an_empty_wallet_is_a_known_balance() {
+        // A wallet read as holding nothing is still refused: only an unread
+        // token list falls back to the cheapest offer.
+        let empty = known_balances(Ok(funded(&[])), "rpc", "payer").expect("known");
+        let challenges = vec![challenge_for_currency("USDC", "1000000")];
+        let candidates = decoded_charge_candidates(&challenges, None).unwrap();
+        assert_eq!(
+            select_candidate_index_for_balances(&candidates, &empty),
+            None
+        );
+    }
+
     fn funded(tokens: &[(&str, u64)]) -> crate::client::balance::AccountBalances {
         crate::client::balance::AccountBalances {
             sol_lamports: 0,
@@ -1330,6 +1442,81 @@ mod tests {
             credits_unavailable: false,
             tokens_unavailable: false,
         }
+    }
+
+    /// An operator-signed session challenge in `currency` whose open locks
+    /// `deposit` base units, priced at one base unit per unit of usage.
+    fn session_challenge_for_currency(currency: &str, deposit: &str) -> Challenge {
+        let request = serde_json::json!({
+            "amount": "1",
+            "currency": currency,
+            "recipient": "11111111111111111111111111111111",
+            "minimumDeposit": deposit,
+            "suggestedDeposit": deposit,
+            "methodDetails": {
+                "network": "mainnet",
+                "channelProgram": "11111111111111111111111111111111",
+                "voucherSigner": "operator",
+            },
+        });
+        Challenge::new(
+            "session-test",
+            "test",
+            "solana",
+            "session",
+            pay_kit::mpp::Base64UrlJson::from_value(&request).unwrap(),
+        )
+    }
+
+    #[test]
+    fn session_candidates_require_the_deposit_not_the_unit_price() {
+        use pay_kit::mpp::protocol::solana::mints::{USDC_MAINNET, USDT_MAINNET};
+        let challenges = vec![
+            session_challenge_for_currency("USDT", "250000"),
+            session_challenge_for_currency("USDC", "250000"),
+            challenge_for_currency("USDC", "1"),
+        ];
+        let candidates = decoded_session_candidates(&challenges, None).unwrap();
+        assert_eq!(
+            candidates.len(),
+            2,
+            "charge challenges are not session candidates"
+        );
+        assert!(
+            candidates
+                .iter()
+                .all(|candidate| candidate.amount == 250_000)
+        );
+
+        // The production failure: USDT listed, wallet holds no USDT. The
+        // selector must move to the currency the wallet can fund.
+        let usdc_only = funded(&[(USDC_MAINNET, 250_000), (USDT_MAINNET, 0)]);
+        let selected = select_candidate_index_for_balances(&candidates, &usdc_only).unwrap();
+        assert_eq!(candidates[selected].currency, "USDC");
+    }
+
+    #[test]
+    fn session_selection_refuses_a_wallet_below_every_deposit() {
+        use pay_kit::mpp::protocol::solana::mints::{USDC_MAINNET, USDT_MAINNET};
+        let challenges = vec![
+            session_challenge_for_currency("USDC", "250000"),
+            session_challenge_for_currency("USDT", "250000"),
+        ];
+        let candidates = decoded_session_candidates(&challenges, None).unwrap();
+        // One base unit short of the deposit in USDC, nothing in USDT: enough
+        // to pay many units of usage, not enough to open.
+        let short = funded(&[(USDC_MAINNET, 249_999), (USDT_MAINNET, 0)]);
+        assert_eq!(
+            select_candidate_index_for_balances(&candidates, &short),
+            None
+        );
+    }
+
+    #[test]
+    fn session_candidates_skip_other_networks_when_forced() {
+        let challenges = vec![session_challenge_for_currency("USDC", "250000")];
+        let candidates = decoded_session_candidates(&challenges, Some("devnet")).unwrap();
+        assert!(candidates.is_empty());
     }
 
     #[test]

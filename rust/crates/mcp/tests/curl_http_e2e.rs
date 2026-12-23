@@ -43,7 +43,12 @@ impl PayContext for TestContext {
             payment_permissions: None,
             local_files: (!self.hosted).then(LocalFiles::on_user_machine),
             outbound_policy: pay_core::client::fetch::OutboundPolicy::Unrestricted,
+            curl_reach: pay_mcp::CurlReach::AnyUrl,
         })
+    }
+
+    fn curl_reach(&self, _: &RequestContext<RoleServer>) -> pay_mcp::CurlReach {
+        pay_mcp::CurlReach::AnyUrl
     }
 }
 
@@ -236,7 +241,7 @@ async fn call_http(case: &HttpCase) -> CallToolResult {
     // Poll both initialization futures together; there is no detached startup task.
     let (server, client) = tokio::join!(
         if case.hosted {
-            PayMcp::with_hosted_context(Arc::new(TestContext { hosted: true }))
+            PayMcp::with_hosted_context(Arc::new(TestContext { hosted: true }), Arc::default())
         } else {
             PayMcp::with_context(Arc::new(TestContext { hosted: false }))
         }

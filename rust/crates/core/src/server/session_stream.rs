@@ -2884,6 +2884,107 @@ data: {"type":"message_delta","usage":{"output_tokens":5}}
         assert_eq!(session.committed_watermark(&channel_id), Some(300));
     }
 
+    /// A real RPC response keeps the open-channel fixture valid even when
+    /// coverage instrumentation makes stream processing outlive snapshot freshness.
+    async fn serve_open_channel(
+        channel: &mut DelegatedChannel,
+        store: &Arc<dyn ChannelStore>,
+        label: &str,
+    ) -> tokio::task::JoinHandle<()> {
+        let mut stored = store
+            .get_channel(&channel.channel_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let data = open_channel_data(channel, &stored);
+        let owner = channel
+            .config
+            .channel_deployment()
+            .unwrap()
+            .program_id
+            .to_string();
+        let channel_id = channel.channel_id.clone();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(move |axum::Json(call): axum::Json<serde_json::Value>| {
+                let data = data.clone();
+                let owner = owner.clone();
+                let channel_id = channel_id.clone();
+                async move {
+                    assert_eq!(call["method"], "getAccountInfo");
+                    let value = if call["params"][0] == channel_id {
+                        serde_json::json!({"data":[data,"base64"],"owner":owner,
+                            "executable":false,"lamports":1_000_000,"rentEpoch":0})
+                    } else {
+                        serde_json::Value::Null
+                    };
+                    axum::Json(serde_json::json!({"jsonrpc":"2.0", "id":call["id"],
+                        "result":{"context":{"slot":43},"value":value}}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        channel.config.rpc_url = Some(format!("http://{}", listener.local_addr().unwrap()));
+        let rpc = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        channel.session = delegated_replica(&channel.config, &channel.operator, label, store);
+        // Force the real refresh path on every run, not only on slow CI runners.
+        stored.record_onchain_observation(
+            pay_kit::core::store::OnchainObservation {
+                slot: None,
+                lifecycle: pay_kit::core::store::ObservedLifecycle::Open,
+            },
+            1,
+        );
+        store
+            .update_channel(
+                &channel.channel_id,
+                Box::new(move |existing| {
+                    assert!(existing.is_some());
+                    Ok(stored)
+                }),
+            )
+            .await
+            .unwrap();
+        rpc
+    }
+
+    fn open_channel_data(
+        channel: &DelegatedChannel,
+        stored: &pay_kit::mpp::store::ChannelState,
+    ) -> String {
+        use base64::Engine as _;
+        use pay_kit::core::payment_channels;
+        use payment_channels::generated::generated::{
+            accounts::Channel, types::SettlementWatermarks,
+        };
+        let key = |value: &str| payment_channels::to_address(&value.parse().unwrap());
+        let account = Channel {
+            discriminator: 1,
+            version: 1,
+            bump: 1,
+            status: 0,
+            salt: 7,
+            deposit: stored.deposit,
+            settlement: SettlementWatermarks {
+                settled: 0,
+                payout_watermark: 0,
+            },
+            closure_started_at: 0,
+            payer_withdrawn_at: 0,
+            grace_period: channel.config.grace_period_seconds,
+            distribution_hash: [0; 32],
+            payer: key(&stored.payer),
+            payee: key(&channel.config.recipient),
+            authorized_signer: key(&stored.authorized_signer),
+            mint: key(&channel.config.currency),
+            rent_payer: key(&stored.rent_payer),
+            open_slot: 42,
+        };
+        base64::engine::general_purpose::STANDARD.encode(borsh::to_vec(&account).unwrap())
+    }
+
     /// Streams one text event under `capacity`, returning what reached the
     /// client and how the stream ended.
     async fn capacity_bound_stream(
@@ -2911,7 +3012,8 @@ data: {"type":"message_delta","usage":{"output_tokens":5}}
         chunks: Vec<Vec<u8>>,
     ) -> (Arc<SessionMpp>, String, Vec<u8>, Result<(), BoxError>) {
         let store: Arc<dyn ChannelStore> = Arc::new(MemoryChannelStore::new());
-        let channel = delegated_channel(label, &store).await;
+        let mut channel = delegated_channel(label, &store).await;
+        let rpc = serve_open_channel(&mut channel, &store, label).await;
         let meter = delegated_meter_with_capacity(
             &channel.session,
             &channel.channel_id,
@@ -2940,10 +3042,12 @@ data: {"type":"message_delta","usage":{"output_tokens":5}}
                 }
             }
         }
+        rpc.abort();
+        assert!(rpc.await.unwrap_err().is_cancelled());
         (channel.session, channel.channel_id, served, outcome)
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn delegated_stream_missing_usage_settles_its_whole_authorization() {
         // SOLA1-274: the text is released at its one-word lower bound and
         // the provider never reports usage. The 512-byte bound exceeds the
@@ -2966,7 +3070,7 @@ data: {"type":"message_delta","usage":{"output_tokens":5}}
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn delegated_stream_releases_output_its_authorization_covers() {
         let (session, channel_id, served, outcome) =
             capacity_bound_stream("bound-within-capacity", 512).await;
@@ -2986,7 +3090,7 @@ data: {"type":"message_delta","usage":{"output_tokens":5}}
         (chunks, event)
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stream_whose_usage_arrives_last_is_not_cut_at_its_byte_bound() {
         let (chunks, event) = answer_with_trailing_usage();
         let expected: Vec<u8> = chunks.concat();
@@ -3010,7 +3114,7 @@ data: {"type":"message_delta","usage":{"output_tokens":5}}
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stream_whose_live_usage_exceeds_its_authorization_is_cut() {
         let (chunks, event) = answer_with_trailing_usage();
         // 4 words per event: the 26th crosses 100.
@@ -3041,7 +3145,7 @@ data: {"type":"message_delta","usage":{"output_tokens":5}}
         bytes.chunks(1024 * 1024).map(<[u8]>::to_vec).collect()
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_delegated_stream_refuses_an_sse_record_too_large_to_hold() {
         // An upstream that never ends its event.
         let event = sse_text_event(&"x".repeat(MAX_SSE_EVENT_BYTES));
@@ -3059,7 +3163,7 @@ data: {"type":"message_delta","usage":{"output_tokens":5}}
         assert_eq!(session.committed_watermark(&channel_id).unwrap_or(0), 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_delegated_stream_holds_a_large_sse_record_within_the_bound() {
         let chunks = event_in_pieces(MAX_SSE_EVENT_BYTES - 1024);
         let expected = chunks.concat();

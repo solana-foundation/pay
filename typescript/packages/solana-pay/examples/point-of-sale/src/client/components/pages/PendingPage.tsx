@@ -11,7 +11,7 @@ import css from './PendingPage.module.css';
 
 const PendingPage: NextPage = () => {
     const { symbol, connectWallet: connectWalletConfig } = useConfig();
-    const { amount, reset } = usePayment();
+    const { amount, reset, submissionError } = usePayment();
     const { address, connected } = useAccount();
     const { connect } = useConnectWallet();
     const connectors = useWalletConnectors();
@@ -48,6 +48,7 @@ const PendingPage: NextPage = () => {
                 </div>
                 <div className={css.scan}>Scan this code with your Solana Pay wallet</div>
                 <div className={css.confirm}>You'll be asked to approve the transaction</div>
+                {submissionError ? <p role="alert">{submissionError}</p> : null}
             </div>
             <div className={css.footer}>
                 <PoweredBy />

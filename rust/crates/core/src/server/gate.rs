@@ -1849,7 +1849,6 @@ impl<S: PaymentState> PaymentGate<S> {
     /// Verify an MPP `charge` credential across the configured MPPs. On success,
     /// forward with a receipt; on failure, re-challenge with 402.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     async fn charge_verify(
         &self,
         api: &pay_types::metering::ApiSpec,
@@ -2663,6 +2662,13 @@ enum SessionPricing<'a> {
     Fixed(u64),
 }
 
+/// Whether a client may usefully resend a request the session path refused.
+/// Only an open the cluster rejected at simulation is known to be permanent;
+/// every other failure keeps the historical retryable answer.
+fn session_error_is_retryable(error: &crate::Error) -> bool {
+    !matches!(error, crate::Error::SessionOpenRejected(_))
+}
+
 /// Process a session credential and map the outcome to a [`GateDecision`].
 #[allow(clippy::too_many_arguments)]
 async fn session_authorized(
@@ -2877,19 +2883,20 @@ async fn session_authorized(
             GateDecision::Respond(resp)
         }
         Err(e) => {
+            let retryable = session_error_is_retryable(&e);
             telemetry::record_settlement_error(
                 "mpp/session",
                 subdomain,
                 path,
                 &e.to_string(),
-                true,
+                retryable,
             );
             GateDecision::Respond(GateResponse::json(
                 StatusCode::PAYMENT_REQUIRED,
                 serde_json::to_vec(&json!({
                     "error": "session_failed",
                     "message": e.to_string(),
-                    "retryable": true,
+                    "retryable": retryable,
                 }))
                 .unwrap_or_default(),
             ))
@@ -2900,6 +2907,19 @@ async fn session_authorized(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_refused_open_is_reported_non_retryable() {
+        assert!(!session_error_is_retryable(
+            &crate::Error::SessionOpenRejected("insufficient funds".into())
+        ));
+        assert!(session_error_is_retryable(&crate::Error::Mpp(
+            "Session open failed: RPC error".into()
+        )));
+        assert!(session_error_is_retryable(&crate::Error::PaymentRejected(
+            "concurrent channel update".into()
+        )));
+    }
 
     // Ceiling $0.10 at 6 decimals == 100_000 base units (USDC).
     const CEILING_USD: f64 = 0.10;
@@ -3299,6 +3319,8 @@ mod tests {
         let rpc = crate::test_rpc::install_blockhash_rpc();
         let x402 = X402::new(pay_kit::x402::server::Config {
             rpc_url: Some(rpc.to_string()),
+            // The kit's client refuses an exact offer that names no fee payer.
+            fee_payer_key: Some(solana_pubkey::Pubkey::new_unique().to_string()),
             ..x402_test_config()
         })
         .unwrap();

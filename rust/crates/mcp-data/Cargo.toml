@@ -3,6 +3,7 @@ name = "mcp-data"
 description = "Provider-neutral paid data-service MCP with typed drivers"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [[bin]]

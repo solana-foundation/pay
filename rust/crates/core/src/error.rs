@@ -25,6 +25,13 @@ pub enum Error {
     #[error("Payment rejected: {0}")]
     PaymentRejected(String),
 
+    /// The cluster refused a session open's transaction at simulation (for
+    /// example the payer cannot fund the deposit). Sending the same open
+    /// again cannot succeed, so clients must not be told to retry it. The
+    /// message keeps the `Mpp` wording clients and dashboards already match.
+    #[error("MPP payment error: Session open failed: {0}")]
+    SessionOpenRejected(String),
+
     #[error("Request validation error: {0}")]
     RequestValidation(String),
 }

@@ -1,0 +1,28 @@
+{
+  "name": "pay-sh",
+  "displayName": "pay.sh",
+  "version": "0.2.2",
+  "description": "Lets Claude pay for APIs that answer HTTP 402 (x402 or MPP). You approve each payment with your passkey. No API keys, no provider accounts. Pay.sh is a public good and charges no fee.",
+  "author": {
+    "name": "Solana Foundation",
+    "url": "https://pay.sh"
+  },
+  "homepage": "https://pay.sh",
+  "repository": "https://github.com/solana-foundation/pay",
+  "license": "MIT",
+  "keywords": [
+    "pay",
+    "payments",
+    "x402",
+    "mpp",
+    "http-402",
+    "stablecoin",
+    "usdc",
+    "solana",
+    "mcp"
+  ],
+  "documentationUrl": "https://pay.sh/docs/using-pay/ai-agents",
+  "supportUrl": "https://github.com/solana-foundation/pay/issues",
+  "privacyPolicyUrl": "https://pay.sh/privacy",
+  "termsOfServiceUrl": "https://pay.sh/terms"
+}

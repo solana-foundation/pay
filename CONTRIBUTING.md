@@ -9,7 +9,7 @@ The `main` branch is the integration branch. All feature work and bug fixes shou
 ### Prerequisites
 
 - [Just](https://github.com/casey/just) (command runner)
-- Rust 1.86+
+- Rust 1.91+
 - Solana CLI 2.2+
 - Node.js 20+ and pnpm (for SDK)
 
@@ -41,6 +41,7 @@ just ts build              # Build the core package
 just ts lint               # Check lint + formatting
 just ts fmt                # Auto-fix formatting + lint
 just ts typecheck          # Typecheck
+just ts test-types         # Type-check built dist as CJS and ESM consumers
 just ts test               # Run tests
 just ts test-watch         # Run tests in watch mode
 ```
