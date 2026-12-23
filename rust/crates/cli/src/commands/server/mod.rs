@@ -1,6 +1,7 @@
 pub mod demo;
 pub mod inference;
 pub mod local_registration;
+pub mod media;
 pub(crate) mod payments;
 pub(crate) mod plan_yaml;
 pub mod plans;
@@ -20,6 +21,9 @@ pub enum GateCommand {
     /// Discover local AI inference servers (Ollama, LM Studio, llama.cpp,
     /// vLLM, exo) and proxy them with live request tracking.
     Inference(inference::InferenceCommand),
+    /// Sell local audio files by the second as x402 metered streams.
+    #[command(alias = "stream")]
+    Media(media::MediaCommand),
     /// Create a paywall YAML file that defines endpoints and payment requirements.
     Scaffold(scaffold::ScaffoldCommand),
     /// Legacy alias for `pay gate api`.
@@ -66,6 +70,7 @@ impl GateCommand {
             Self::Demo(cmd) => cmd.otlp_sidecar.as_deref(),
             Self::Api(cmd) => cmd.otlp_sidecar.as_deref(),
             Self::Inference(_) => None,
+            Self::Media(_) => None,
             Self::Scaffold(_) => None,
             Self::Start(cmd) => cmd.otlp_sidecar.as_deref(),
         }
@@ -81,6 +86,7 @@ impl GateCommand {
             Self::Demo(cmd) => cmd.run(legacy_signer_source, account_override, sandbox),
             Self::Api(cmd) => cmd.run(legacy_signer_source, account_override, sandbox),
             Self::Inference(cmd) => cmd.run(legacy_signer_source, account_override, sandbox),
+            Self::Media(cmd) => cmd.run(legacy_signer_source, account_override, sandbox),
             Self::Scaffold(cmd) => cmd.run(),
             Self::Start(cmd) => cmd.run(legacy_signer_source, account_override, sandbox),
         }

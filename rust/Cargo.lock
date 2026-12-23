@@ -8931,6 +8931,7 @@ version = "0.10.0"
 source = "git+https://github.com/solana-foundation/pay-kit.git?rev=882743368d95f510b2640b8fbc6f8dea05fc2820#882743368d95f510b2640b8fbc6f8dea05fc2820"
 dependencies = [
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "bincode",
  "borsh",
@@ -8941,6 +8942,7 @@ dependencies = [
  "ed25519-dalek",
  "five8",
  "five8_core 0.1.2",
+ "futures-core",
  "getrandom 0.3.4",
  "hmac 0.12.1",
  "num-derive 0.4.2",
