@@ -438,6 +438,24 @@ impl Command {
     }
 }
 
+/// A 402 that offers a metered stream: one payment and a retry cannot buy
+/// it, since every chunk is a refill. curl runs on the stream proxy; the
+/// other tools are pointed at the commands that can play it.
+fn pay_metered_stream(
+    tool: &Tool,
+    resource_url: &str,
+    context: play::PaymentContext<'_>,
+) -> pay_core::Result<()> {
+    match tool {
+        Tool::Curl(args) => std::process::exit(play::reroute_curl(args, resource_url, context)?),
+        Tool::Wget(_) | Tool::Http(_) | Tool::Fetch { .. } => {
+            Err(pay_core::Error::PaymentRejected(format!(
+                "{resource_url} is an x402 metered stream; use `pay fetch --stream {resource_url}`, `pay curl {resource_url}` or `pay mpv {resource_url}`"
+            )))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_outcome(
     outcome: RunOutcome,
@@ -826,6 +844,19 @@ fn handle_outcome(
             resource_url,
         } => {
             print_verbose_challenges(&advertised_challenges, verbose, is_json);
+            if auto_pay
+                && pay_core::client::stream::advertises_metered_stream(&advertised_challenges.x402)
+            {
+                return pay_metered_stream(
+                    tool,
+                    &resource_url,
+                    play::PaymentContext {
+                        payment_cap,
+                        network_override,
+                        account_override,
+                    },
+                );
+            }
             if auto_pay {
                 enforce_payment_cap(
                     &challenge.requirements.amount,

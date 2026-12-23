@@ -4,7 +4,8 @@
 //! `pay play <url> -- <player> {url} [args]` approve the stream's budget once,
 //! serve the stream's decoded bytes on a loopback URL (the payer proxy's
 //! stream mode), run the player on that URL, and stop the stream when the
-//! player exits. `pay fetch --stream` reuses the same pieces.
+//! player exits. `pay fetch --stream` and `pay curl` on a stream offer reuse
+//! the same pieces.
 
 use clap::Args;
 use futures_util::FutureExt as _;
@@ -157,6 +158,25 @@ pub(crate) fn fetch_stream(
     }
 }
 
+/// `pay curl` hit a metered stream: curl cannot pay refills, so run it on
+/// the loopback URL instead. Returns curl's exit code.
+pub(crate) fn reroute_curl(
+    args: &[String],
+    resource_url: &str,
+    context: PaymentContext<'_>,
+) -> pay_core::Result<i32> {
+    // Refuse before approval when the URL cannot be swapped.
+    replace_url_arg(args, resource_url, URL_PLACEHOLDER)?;
+    eprintln!("{resource_url} is a metered stream; curl will read it through pay.");
+    let stream = open_paid_stream(resource_url, None, context)?;
+    play(stream, |local| {
+        Ok(Launch {
+            program: "curl".to_string(),
+            args: replace_url_arg(args, resource_url, local)?,
+        })
+    })
+}
+
 /// Probe `url`, then ask the wallet once for the stream's budget.
 fn open_paid_stream(
     url: &str,
@@ -273,6 +293,25 @@ fn command_launch(command: &[String], local_url: &str) -> pay_core::Result<Launc
             .map(|arg| arg.replace(URL_PLACEHOLDER, local_url))
             .collect(),
     })
+}
+
+/// Swap every curl argument equal to the stream URL for the local one.
+fn replace_url_arg(args: &[String], url: &str, local_url: &str) -> pay_core::Result<Vec<String>> {
+    if !args.iter().any(|arg| arg == url) {
+        return Err(pay_core::Error::RequestValidation(format!(
+            "{url} is a metered stream, but its URL is not one of curl's arguments; use `pay fetch --stream {url}`"
+        )));
+    }
+    Ok(args
+        .iter()
+        .map(|arg| {
+            if arg == url {
+                local_url.to_string()
+            } else {
+                arg.clone()
+            }
+        })
+        .collect())
 }
 
 fn describe_outcome(outcome: Option<&StreamOutcome>, asset: &str) -> String {
@@ -415,6 +454,16 @@ mod tests {
         assert!(command_launch(&[], "u").is_err());
         let long = vec!["{url}".to_string(); PLAYER_ARGS_MAX + 1];
         assert!(command_launch(&[vec!["mpv".to_string()], long].concat(), "u").is_err());
+    }
+
+    #[test]
+    fn curl_gets_the_local_url_in_place_of_the_stream_url() {
+        let args = strings(&["-sS", "-o", "song.mp3", "https://host/song"]);
+        assert_eq!(
+            replace_url_arg(&args, "https://host/song", "http://l/t").unwrap(),
+            strings(&["-sS", "-o", "song.mp3", "http://l/t"])
+        );
+        assert!(replace_url_arg(&args, "https://host/other", "http://l/t").is_err());
     }
 
     #[test]
