@@ -63,6 +63,71 @@ pub(crate) fn load_auto_fee_payer_signer(
     Ok((Arc::new(signer) as Arc<dyn TransactionSigner>, generated))
 }
 
+/// A sandbox gateway's operator: the auto fee-payer wallet on localnet,
+/// funded on Surfpool, holding the USDC account it is paid into. Payouts go
+/// to the operator's own wallet; sandbox gateways take no recipient flag.
+pub(crate) struct SandboxOperator {
+    pub(crate) network: SolanaNetwork,
+    pub(crate) rpc_url: String,
+    pub(crate) signer: Arc<dyn TransactionSigner>,
+    pub(crate) recipient: String,
+    /// `(symbol, mint, decimals)`: USDC only.
+    pub(crate) currency_configs: Vec<(String, String, u8)>,
+}
+
+/// Load, fund and prepare the sandbox operator, as `pay gate inference` and
+/// `pay gate media` do under `--sandbox`.
+pub(crate) async fn prepare_sandbox_operator() -> pay_core::Result<SandboxOperator> {
+    let network = SolanaNetwork::Localnet;
+    let rpc_url = resolve_sandbox_rpc_url(None);
+
+    let (signer, generated) = load_auto_fee_payer_signer(&network)?;
+    if generated.is_some() {
+        eprintln!("⏺ generated a gateway account on localnet");
+    }
+    let recipient = signer.pubkey().to_string();
+    let recipient_pubkey = solana_pubkey::Pubkey::from_str(&recipient)
+        .map_err(|e| pay_core::Error::Config(format!("gateway wallet pubkey: {e}")))?;
+
+    let currency_configs = vec![{
+        let (mint, decimals) = resolve_currency("USDC", network.slug());
+        ("USDC".to_string(), mint, decimals)
+    }];
+    let stable_requirements = stable_token_account_requirements(&currency_configs, network.slug())?;
+
+    let surfpool_targets = surfpool_funding_targets(&recipient, Some(&recipient));
+    let payout_targets = vec![PayoutRecipientTarget {
+        label: "gateway wallet".to_string(),
+        pubkey: recipient_pubkey,
+    }];
+    let (should_fund, _balances) = prepare_funding_targets(
+        true,
+        &network,
+        &rpc_url,
+        &surfpool_targets,
+        &payout_targets,
+        &stable_requirements,
+    )
+    .await?;
+    ensure_payout_recipient_token_accounts(
+        &[recipient_pubkey],
+        &stable_requirements,
+        network.slug(),
+        &rpc_url,
+        should_fund,
+        Some(signer.clone()),
+    )
+    .await?;
+
+    Ok(SandboxOperator {
+        network,
+        rpc_url,
+        signer,
+        recipient,
+        currency_configs,
+    })
+}
+
 /// Sandbox RPC URL fallback chain.
 ///
 /// In sandbox the spec's `operator.rpc_url` is deliberately dropped from the

@@ -19,7 +19,6 @@ pub mod pricing;
 pub mod providers;
 pub mod spec;
 
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -814,77 +813,37 @@ struct SandboxPayments {
 async fn build_sandbox_payments(
     config: pricing::PricingConfig,
 ) -> pay_core::Result<SandboxPayments> {
-    let network = crate::network::SolanaNetwork::Localnet;
-    let rpc_url = payments::resolve_sandbox_rpc_url(None);
-
-    let (fee_payer_signer, generated) = payments::load_auto_fee_payer_signer(&network)?;
-    if generated.is_some() {
-        eprintln!("⏺ generated a gateway account on localnet");
-    }
-    // Funds land in the gateway's own sandbox wallet — no separate
-    // recipient flag in sandbox monetization.
-    let recipient = fee_payer_signer.pubkey().to_string();
-    let recipient_pubkey = solana_pubkey::Pubkey::from_str(&recipient)
-        .map_err(|e| pay_core::Error::Config(format!("gateway wallet pubkey: {e}")))?;
-
-    let currency_configs = vec![{
-        let (mint, decimals) = payments::resolve_currency("USDC", network.slug());
-        ("USDC".to_string(), mint, decimals)
-    }];
-    let stable_requirements =
-        payments::stable_token_account_requirements(&currency_configs, network.slug())?;
-
-    let surfpool_targets = payments::surfpool_funding_targets(&recipient, Some(&recipient));
-    let payout_targets = vec![payments::PayoutRecipientTarget {
-        label: "gateway wallet".to_string(),
-        pubkey: recipient_pubkey,
-    }];
-    let (should_fund, _balances) = payments::prepare_funding_targets(
-        true,
-        &network,
-        &rpc_url,
-        &surfpool_targets,
-        &payout_targets,
-        &stable_requirements,
-    )
-    .await?;
+    let operator = payments::prepare_sandbox_operator().await?;
 
     // Mirror the charge HMAC secret into the env for any subscription
     // middleware that lazy-builds; the x402-upto backend itself signs vouchers
     // with the operator key and doesn't consume it, so we don't hold the value.
     let _ = payments::init_challenge_binding_secret();
 
-    payments::ensure_payout_recipient_token_accounts(
-        &[recipient_pubkey],
-        &stable_requirements,
-        network.slug(),
-        &rpc_url,
-        should_fund,
-        Some(fee_payer_signer.clone()),
-    )
-    .await?;
-
-    let blockhash_cache = payments::spawn_blockhash_cache(&rpc_url);
+    let blockhash_cache = payments::spawn_blockhash_cache(&operator.rpc_url);
     // Charging is x402-upto only: the client opens a channel with a per-request
     // ceiling and the operator settles the ACTUAL token cost after serving the
     // response (mpp-charge cannot settle post-response). The backend-level
     // resource is a fallback label; each endpoint carries its own resource for
     // per-challenge memo uniqueness.
     let x402_upto = payments::build_sandbox_upto_backend(
-        &currency_configs,
-        &recipient,
-        network.slug(),
-        &rpc_url,
+        &operator.currency_configs,
+        &operator.recipient,
+        operator.network.slug(),
+        &operator.rpc_url,
         "inference",
-        fee_payer_signer.clone(),
+        operator.signer.clone(),
         &blockhash_cache,
     )?;
-    let fee_payer_wallet = FeePayerWallet::new(rpc_url, recipient.clone());
+    let fee_payer_wallet = FeePayerWallet::new(operator.rpc_url, operator.recipient.clone());
 
     Ok(SandboxPayments {
-        pricing: spec::SpecPricing { config, recipient },
+        pricing: spec::SpecPricing {
+            config,
+            recipient: operator.recipient,
+        },
         x402_upto,
-        fee_payer_signer,
+        fee_payer_signer: operator.signer,
         fee_payer_wallet,
     })
 }
