@@ -4045,7 +4045,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "mcp-compute"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -4077,7 +4077,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-data"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -4103,7 +4103,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-wallet"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -4987,7 +4987,7 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "pay"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -5050,7 +5050,7 @@ dependencies = [
 
 [[package]]
 name = "pay-acp"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5060,7 +5060,7 @@ dependencies = [
 
 [[package]]
 name = "pay-api"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -5104,7 +5104,7 @@ dependencies = [
 
 [[package]]
 name = "pay-api-core"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -5133,7 +5133,7 @@ dependencies = [
 
 [[package]]
 name = "pay-api-types"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "schemars 0.8.22",
  "serde",
@@ -5143,7 +5143,7 @@ dependencies = [
 
 [[package]]
 name = "pay-bench"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5208,7 +5208,7 @@ dependencies = [
 
 [[package]]
 name = "pay-connect"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -5253,7 +5253,7 @@ dependencies = [
 
 [[package]]
 name = "pay-core"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -5326,7 +5326,7 @@ dependencies = [
 
 [[package]]
 name = "pay-integration"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -5348,7 +5348,7 @@ dependencies = [
 
 [[package]]
 name = "pay-keystore"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "base64 0.22.1",
  "bs58",
@@ -5368,7 +5368,7 @@ dependencies = [
 
 [[package]]
 name = "pay-mcp"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "base64 0.22.1",
  "crc32fast",
@@ -5395,7 +5395,7 @@ dependencies = [
 
 [[package]]
 name = "pay-pdb"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "async-stream",
  "axum",
@@ -5418,7 +5418,7 @@ dependencies = [
 
 [[package]]
 name = "pay-proxy"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5443,7 +5443,7 @@ dependencies = [
 
 [[package]]
 name = "pay-types"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "schemars 0.8.22",
  "serde",
@@ -5456,7 +5456,7 @@ dependencies = [
 
 [[package]]
 name = "pay-worker"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "async-trait",
  "axum",
