@@ -580,10 +580,16 @@ fn response_usage_documents(
     if !is_sse {
         // A streaming API that is not SSE (Gemini `streamGenerateContent`
         // without `alt=sse`) answers one JSON array of chunks; each chunk is
-        // a usage observation, like an SSE event.
+        // a usage observation, like an SSE event. The whole array stays an
+        // observation too, so explicit paths such as `/0/usage` still match.
         return serde_json::from_slice(body)
             .map(|json| match json {
-                serde_json::Value::Array(chunks) => chunks,
+                serde_json::Value::Array(ref chunks) => {
+                    let mut documents = Vec::with_capacity(chunks.len() + 1);
+                    documents.extend(chunks.iter().cloned());
+                    documents.push(json);
+                    documents
+                }
                 document => vec![document],
             })
             .map_err(|error| UptoUsageError::InvalidJson(error.to_string()));
@@ -2191,6 +2197,33 @@ mod tests {
             price(&HeaderMap::new(), four_k.as_bytes()).base_units,
             240_200
         );
+    }
+
+    #[test]
+    fn explicit_paths_into_a_json_array_still_match() {
+        let metering = upto_metering(
+            vec![usage_dim(
+                MeterDirection::Usage,
+                BillingUnit::Tokens,
+                1_000,
+                0.02,
+                Some(response_json("/0/usage/tokens")),
+            )],
+            Some(pay_types::metering::UptoMetering {
+                max_usd: Some(1.0),
+                ..Default::default()
+            }),
+        );
+        let body = br#"[{"usage":{"tokens":1000}},{"note":"tail"}]"#;
+        let actual = upto_actual_amount_from_response(
+            &settlement_plan(metering, 1.0),
+            1_000_000,
+            &HeaderMap::new(),
+            Some(body),
+        )
+        .unwrap();
+        // 1,000 tokens at $0.02 per 1,000, read through the whole-array path.
+        assert_eq!(actual.base_units, 20_000);
     }
 
     #[test]
