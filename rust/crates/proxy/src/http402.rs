@@ -47,6 +47,7 @@ use pay_types::metering::ApiSpec;
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::{ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
+use std::time::Duration;
 
 const BUFFERED_REQUEST_BODY_LIMIT: usize = 16 * 1024 * 1024;
 const DEFAULT_RESPONSE_BODY_LIMIT: usize = 1024 * 1024;
@@ -1244,7 +1245,7 @@ impl<S: PaymentState> ProxyHttp for Http402Gate<S> {
     ) -> pingora::Result<Box<HttpPeer>> {
         match &ctx.target {
             Some(Target::Api { addr, tls, sni, .. }) => {
-                Ok(Box::new(HttpPeer::new(addr.clone(), *tls, sni.clone())))
+                Ok(Box::new(api_peer(addr.clone(), *tls, sni.clone())))
             }
             Some(Target::ControlPlane) => Ok(Box::new(HttpPeer::new(
                 self.control_plane.clone(),
@@ -1586,18 +1587,19 @@ fn buffered_response_limit(
     upto: Option<&UptoSettlementPlan>,
     session: Option<&UptoSettlementPlan>,
 ) -> usize {
-    if let Some(plan) = upto {
+    // A plan that prices from the response body is bounded by its parser; a
+    // session or upto charged per request only waits for the body to
+    // complete, so a multi-megabyte image is not refused as too large.
+    if let Some(plan) = upto.or(session) {
         return metering::upto_buffered_response_limit(
             &plan.metering,
             plan.variant_hint.as_deref(),
         );
     }
-    session
-        .map(|plan| metering::upto_response_body_limit(&plan.metering))
-        // Fixed-price upto and body-signing endpoints are buffered for
-        // completion or request preparation, not response metering. Allow
-        // their normal API responses up to the same bounded size as requests.
-        .unwrap_or(BUFFERED_REQUEST_BODY_LIMIT)
+    // Fixed-price upto and body-signing endpoints are buffered for
+    // completion or request preparation, not response metering. Allow
+    // their normal API responses up to the same bounded size as requests.
+    BUFFERED_REQUEST_BODY_LIMIT
 }
 
 fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
@@ -1903,12 +1905,76 @@ async fn write_axum_response(
 #[path = "http402_batch_commit_tests.rs"]
 mod batch_commit_tests;
 
+/// A pooled upstream connection idle longer than this is closed rather than
+/// reused. Load balancers and NATs in front of providers drop idle connections
+/// without telling either end, and a request written into one stalls until TCP
+/// gives up, which took minutes on a gateway with little traffic.
+const UPSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// One TCP connect attempt; providers answer within a second when healthy.
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// TCP and TLS together, so a stuck handshake fails fast too.
+const UPSTREAM_TOTAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Probe a connection idle this long, every interval, up to the count: a
+/// silently dropped connection is found within about 30 seconds.
+const UPSTREAM_KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
+const UPSTREAM_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+const UPSTREAM_KEEPALIVE_PROBES: usize = 3;
+/// Sent bytes unacknowledged this long close the connection (Linux only), so
+/// a request written into a dead connection fails instead of waiting on TCP
+/// retransmission. Reading a slow response is not affected.
+#[cfg(target_os = "linux")]
+const UPSTREAM_UNACKNOWLEDGED_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The peer for a paid API's upstream. No read timeout: a model may take
+/// minutes to stream a long response.
+fn api_peer(addr: String, tls: bool, sni: String) -> HttpPeer {
+    let mut peer = HttpPeer::new(addr, tls, sni);
+    peer.options.idle_timeout = Some(UPSTREAM_IDLE_TIMEOUT);
+    peer.options.connection_timeout = Some(UPSTREAM_CONNECT_TIMEOUT);
+    peer.options.total_connection_timeout = Some(UPSTREAM_TOTAL_CONNECT_TIMEOUT);
+    peer.options.tcp_keepalive = Some(pingora::protocols::TcpKeepalive {
+        idle: UPSTREAM_KEEPALIVE_IDLE,
+        interval: UPSTREAM_KEEPALIVE_INTERVAL,
+        count: UPSTREAM_KEEPALIVE_PROBES,
+        #[cfg(target_os = "linux")]
+        user_timeout: UPSTREAM_UNACKNOWLEDGED_TIMEOUT,
+    });
+    peer
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         Http402Gate, buffered_upstream_headers, filtered_response_headers, gateway_host,
         header_pairs, is_control_plane, is_streamed_response, request_host,
     };
+
+    #[test]
+    fn api_peers_drop_idle_connections_and_time_out_connects() {
+        use super::{
+            UPSTREAM_CONNECT_TIMEOUT, UPSTREAM_IDLE_TIMEOUT, UPSTREAM_KEEPALIVE_IDLE,
+            UPSTREAM_KEEPALIVE_PROBES, UPSTREAM_TOTAL_CONNECT_TIMEOUT, api_peer,
+        };
+        use pingora::upstreams::peer::Peer;
+
+        let peer = api_peer("203.0.113.7:443".into(), true, "api.example.com".into());
+        assert_eq!(peer.idle_timeout(), Some(UPSTREAM_IDLE_TIMEOUT));
+        assert_eq!(peer.connection_timeout(), Some(UPSTREAM_CONNECT_TIMEOUT));
+        assert_eq!(
+            peer.total_connection_timeout(),
+            Some(UPSTREAM_TOTAL_CONNECT_TIMEOUT)
+        );
+        // Streaming responses may legitimately take minutes.
+        assert_eq!(peer.options.read_timeout, None);
+        let keepalive = peer
+            .tcp_keepalive()
+            .expect("keepalive probes dead connections");
+        assert_eq!(keepalive.idle, UPSTREAM_KEEPALIVE_IDLE);
+        assert_eq!(keepalive.count, UPSTREAM_KEEPALIVE_PROBES);
+        // A dead connection is found before a pooled one would be reused.
+        assert!(UPSTREAM_KEEPALIVE_IDLE < UPSTREAM_IDLE_TIMEOUT);
+        assert!(UPSTREAM_CONNECT_TIMEOUT < UPSTREAM_TOTAL_CONNECT_TIMEOUT);
+    }
     use http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
     use pay_core::PaymentState;
     use pay_core::server::gate::delegated_session_receipt_annotation;
@@ -3068,6 +3134,24 @@ mod tests {
         assert_eq!(
             super::buffered_response_limit(None, None),
             super::BUFFERED_REQUEST_BODY_LIMIT
+        );
+        // A session follows the same rule: per-request prices only wait for
+        // the body, body-metered ones keep the parse bound.
+        let per_request = pay_core::server::metering::UptoSettlementPlan {
+            metering: serde_json::from_value(serde_json::json!({
+                "dimensions": [{
+                    "direction": "usage", "unit": "requests", "scale": 1,
+                    "tiers": [{"price_usd": 0.134}],
+                }],
+            }))
+            .unwrap(),
+            ..plan(serde_json::json!({"source": "response_header", "header": "x-usage"}))
+        };
+        let image_bytes = 6 * 1024 * 1024;
+        assert!(super::buffered_response_limit(None, Some(&per_request)) > image_bytes);
+        assert_eq!(
+            super::buffered_response_limit(None, Some(&body)),
+            1024 * 1024
         );
     }
 

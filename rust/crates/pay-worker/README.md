@@ -25,20 +25,25 @@ hand-copied program logic or account layout.
 - A transaction is only signed and sent when **`DRY_RUN=false`** is explicitly
   set. Any other value (unset, `true`, `1`, garbage) keeps dry-run on.
 - Always run a dry-run first and read the plan before setting `DRY_RUN=false`.
-- The V1 `close-channels` path requires an existing, unbound session record before acting
-  when Redis is configured. Missing, malformed, or deployment-bound ownership
-  is not permission to adopt a channel discovered on-chain. Live runs require
-  Redis; a dry-run without Redis cannot establish ownership.
-- Atomic V2 charges have one narrow exception: automatic discovery on `devnet`
-  or `localnet` can reclaim already-`Distributed` channels whose immutable rent
-  payer is the configured fee-payer signer. No session record is needed for
-  that reclaim-only path; it cannot seal, distribute, fund, or settle a channel.
+- The V1 `close-channels` path requires an existing, unbound session record before
+  it settles, seals or distributes a channel when Redis is configured. Missing,
+  malformed, or deployment-bound ownership is not permission to adopt a channel
+  discovered on-chain. Live runs require Redis; a dry-run without Redis cannot
+  establish ownership.
+- Rent has one narrow exception: an already-`Distributed` channel whose
+  immutable rent payer is the configured fee-payer signer is reclaimed without a
+  session record. This covers V1 channels on every network, including the one
+  channel x402 `upto` settles per request and bound session channels, and
+  atomic V2 charges on `devnet` or `localnet`. `reclaim` is permissionless,
+  allowed only after `open_slot + 1500`, and pays only the recorded rent payer,
+  so this path moves no stablecoins; it cannot seal, distribute, fund, or settle
+  a channel.
 
 ## Environment variables
 
 | Var | Required | Default | Purpose |
 | --- | --- | --- | --- |
-| `CHANNEL_ADDRESSES` | no | empty | Comma-separated base58 channel pubkeys. Empty scans all on-chain `Distributed` channels for rent reclaim. |
+| `CHANNEL_ADDRESSES` | no | empty | Comma-separated base58 channel pubkeys. Empty scans the fee payer's on-chain `Distributed` channels for rent reclaim. |
 | `NETWORK` | no | `mainnet` | Selects the RPC + treasury. `mainnet` and `sandbox` have defaults; `devnet` or `localnet` require `RPC_URL` or a `JOBS_NETWORKS__*__RPC_URL` override and enable V2 rent recovery. |
 | `RPC_URL` | no | per-network YAML | Overrides the RPC URL for the active network (Helius, etc.). |
 | `DRY_RUN` | no | `true` | `false` to actually sign + broadcast. Anything else = dry-run. |
@@ -110,15 +115,17 @@ sweep on a cadence longer than the expected job runtime to avoid overlapping
 executions. The Redis lease also rejects an overlapping run, so reclaim work
 survives proxy restarts and does not depend on an in-process timer.
 
-### Atomic V2 charge rent
+### Distributed channel rent
 
-For scheduled V2 rent recovery, leave `CHANNEL_ADDRESSES` empty, set `NETWORK`
-to `devnet` or `localnet`, and configure its `RPC_URL` and the same fee-payer
-signer that sponsored the charges. Start with `DRY_RUN=true`. Live runs still
+Scheduled rent recovery runs when `CHANNEL_ADDRESSES` is empty. It finds the
+fee payer's `Distributed` V1 channels on every network, and on `devnet` or
+`localnet` its atomic V2 charges too; configure `RPC_URL` and the same
+fee-payer signer that sponsored the channels. Start with `DRY_RUN=true`. Live runs still
 require `PAY_MPP_REDIS_URL` (or `PAY_SESSION_REDIS_URL`) for reclaim leases.
 Explicit address maintenance remains V1-only.
 
-The job scans only the canonical V2 program
+The job scans the V1 program `CHNLxYvVA28MJP9PrFuDXccuoGXAx7jBacfLEkahyGsX` and,
+where enabled, the canonical V2 program
 `CHNLxBtXw7VPqd5GMcbtVoEbn4ehyaSoiHj56Ao5sWkJ`, with RPC account-size and
 configured rent-payer filters. The shared RPC wrapper supports one memcmp filter,
 so the worker checks `Distributed` status locally. It verifies owner, layout, version,
@@ -228,11 +235,12 @@ the current payout instructions before each send, including retries. It cannot
 recall an already submitted transaction or provide atomic Redis/on-chain fencing.
 
 Bound records never enter fleet resource cleanup, static batch settlement, or
-`close-channels` reclamation. Their final ownership records are retained
-without the legacy finalized-record TTL. This prevents later chain discovery
-from treating an expired bound row as legacy, but means durable storage grows
-with channel count and bound rent reclamation is not implemented here. A
-separate audited tombstone-retention and bound-reclamation policy is required.
+`close-channels` settlement. Once a bound channel is `Distributed`, only its
+rent is reclaimed, by the reclaim-only path above. Their final ownership
+records are retained without the legacy finalized-record TTL. This prevents
+later chain discovery from treating an expired bound row as legacy, but means
+durable storage grows with channel count; a tombstone-retention policy for
+those records is still required.
 
 If an ownership row is missing, restore the original validated record from a
 trusted durable backup, including binding, snapshot, pending intent, and
