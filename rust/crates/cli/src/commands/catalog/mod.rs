@@ -46,6 +46,8 @@ impl CatalogCommand {
 pub fn derive_fqn_from_path(path: &Path) -> pay_core::Result<(String, String, String, String)> {
     let cwd =
         std::env::current_dir().map_err(|e| pay_core::Error::Config(format!("get cwd: {e}")))?;
+    // Callers pass a canonical path, which on Windows starts with `\\?\`.
+    let cwd = cwd.canonicalize().unwrap_or(cwd);
     let rel = path.strip_prefix(&cwd).unwrap_or(path);
 
     let basename = rel
@@ -87,4 +89,34 @@ pub fn derive_fqn_from_path(path: &Path) -> pay_core::Result<(String, String, St
     };
 
     Ok((fqn, name, operator, origin))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::derive_fqn_from_path;
+
+    /// `pay catalog check <file>` canonicalizes the path first. On Windows
+    /// that adds a `\?\` verbatim prefix the plain working directory
+    /// lacks, so the cwd must not stay in the FQN.
+    #[test]
+    fn derive_fqn_strips_cwd_from_canonical_paths() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let root = tempfile::Builder::new()
+            .prefix("fqn-check")
+            .tempdir_in(&cwd)
+            .expect("tempdir in cwd");
+        let provider = root.path().join("acme").join("weather");
+        std::fs::create_dir_all(&provider).expect("provider dir");
+        let file = provider.join("PAY.md");
+        std::fs::write(&file, "").expect("PAY.md");
+
+        let canonical = file.canonicalize().expect("canonicalize");
+        let (fqn, name, operator, origin) = derive_fqn_from_path(&canonical).expect("fqn");
+
+        let root_name = root.path().file_name().unwrap().to_str().unwrap();
+        assert_eq!(fqn, format!("{root_name}/acme/weather"));
+        assert_eq!(name, "weather");
+        assert_eq!(operator, root_name);
+        assert_eq!(origin, "acme");
+    }
 }
