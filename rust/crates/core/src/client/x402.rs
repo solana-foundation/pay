@@ -525,24 +525,6 @@ fn prepare_channel_payment(
     auth_override: crate::signer::AuthOverride,
     cached_signer: Option<std::sync::Arc<crate::signer::ResolvedSigner>>,
 ) -> Result<ChannelPaymentSetup> {
-    // The escrow framing is carried by the intent kind, not the amount.
-    let display_amount =
-        crate::client::prompt::payment_display_amount(offer.amount, offer.asset, None)?;
-    let prompt_context = crate::client::prompt::payment_prompt_context(None, &[resource_url]);
-    let intent = if offer.channel_escrow {
-        crate::keystore::AuthIntent::authorize_channel_escrow(
-            &display_amount,
-            &prompt_context.reason,
-            &prompt_context.operator,
-        )
-    } else {
-        crate::keystore::AuthIntent::authorize_payment_details(
-            &display_amount,
-            &prompt_context.reason,
-            &prompt_context.operator,
-        )
-    };
-
     // Channel requirements carry only the CAIP-2 `network` (no `cluster`), so
     // map it to one. Normalize to a pay slug ("mainnet-beta" -> "mainnet"):
     // `cluster_for_caip2_network` returns the SDK cluster name, and the bare
@@ -553,18 +535,14 @@ fn prepare_channel_payment(
 
     let (signer, ephemeral_notice) = match cached_signer {
         Some(signer) => (signer, None),
-        None => {
-            let (signer, notice) =
-                crate::signer::load_signer_for_network_payment_with_intent_and_override(
-                    &route.network,
-                    store,
-                    account_override,
-                    &display_amount.to_string(),
-                    &intent,
-                    auth_override,
-                )?;
-            (std::sync::Arc::new(signer), notice)
-        }
+        None => load_channel_signer(
+            &offer,
+            &route,
+            store,
+            account_override,
+            resource_url,
+            auth_override,
+        )?,
     };
 
     let rpc = RpcClient::new(route.rpc_url.clone());
@@ -589,6 +567,93 @@ fn prepare_channel_payment(
         ephemeral_notice,
         rpc,
         rt,
+    })
+}
+
+/// Load the wallet for `route`, asking for approval of `offer.amount`: the
+/// escrow framing when `offer.channel_escrow`, a plain payment otherwise.
+fn load_channel_signer(
+    offer: &ChannelOffer<'_>,
+    route: &ChannelRoute,
+    store: &dyn AccountsStore,
+    account_override: Option<&str>,
+    resource_url: Option<&str>,
+    auth_override: crate::signer::AuthOverride,
+) -> Result<(
+    std::sync::Arc<crate::signer::ResolvedSigner>,
+    Option<ResolvedEphemeral>,
+)> {
+    // The escrow framing is carried by the intent kind, not the amount.
+    let display_amount =
+        crate::client::prompt::payment_display_amount(offer.amount, offer.asset, None)?;
+    let prompt_context = crate::client::prompt::payment_prompt_context(None, &[resource_url]);
+    let intent = if offer.channel_escrow {
+        crate::keystore::AuthIntent::authorize_channel_escrow(
+            &display_amount,
+            &prompt_context.reason,
+            &prompt_context.operator,
+        )
+    } else {
+        crate::keystore::AuthIntent::authorize_payment_details(
+            &display_amount,
+            &prompt_context.reason,
+            &prompt_context.operator,
+        )
+    };
+    let (signer, notice) = crate::signer::load_signer_for_network_payment_with_intent_and_override(
+        &route.network,
+        store,
+        account_override,
+        &display_amount.to_string(),
+        &intent,
+        auth_override,
+    )?;
+    Ok((std::sync::Arc::new(signer), notice))
+}
+
+/// A wallet approved to escrow a metered stream's whole budget.
+pub struct StreamEscrowApproval {
+    /// The approved signer; it signs the channel open and every voucher.
+    pub signer: std::sync::Arc<crate::signer::ResolvedSigner>,
+    /// Set when a throwaway wallet was generated for this network.
+    pub ephemeral_notice: Option<ResolvedEphemeral>,
+    /// RPC for the channel's chain reads (terms, blockhash, slot).
+    pub rpc_url: String,
+    /// Whether the route is a Surfpool sandbox whose wallet pay may fund.
+    pub auto_fund_surfpool: bool,
+}
+
+/// Approve escrowing `budget_base_units` of a `batch-settlement` stream offer:
+/// the same route resolution, network-intent check and wallet approval as
+/// [`build_batch_payment`], asked once for the stream's whole budget rather
+/// than once per chunk.
+pub fn approve_stream_escrow(
+    requirements: &pay_kit::x402::batch_settlement::BatchRequirements,
+    budget_base_units: u64,
+    store: &dyn AccountsStore,
+    network_override: Option<&str>,
+    account_override: Option<&str>,
+    resource_url: Option<&str>,
+) -> Result<StreamEscrowApproval> {
+    assert!(budget_base_units > 0, "a stream budget is positive");
+    let budget = budget_base_units.to_string();
+    let offer = ChannelOffer {
+        network: &requirements.network,
+        amount: &budget,
+        asset: &requirements.asset,
+        channel_escrow: true,
+        recent_blockhash: requirements.extra.recent_blockhash.as_deref(),
+    };
+    let route = resolve_channel_route(&offer, network_override)?;
+    let (signer, ephemeral_notice) =
+        load_channel_signer(&offer, &route, store, account_override, resource_url, None)?;
+    // Vouchers are raw message signatures by the payer key.
+    signer.require_raw_message_signing("a metered stream voucher")?;
+    Ok(StreamEscrowApproval {
+        signer,
+        ephemeral_notice,
+        rpc_url: route.rpc_url,
+        auto_fund_surfpool: route.should_auto_fund_surfpool,
     })
 }
 

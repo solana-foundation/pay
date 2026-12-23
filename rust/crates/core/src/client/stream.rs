@@ -1,0 +1,532 @@
+//! Paying x402 metered streams (x402 `streaming.md`) from pay's wallet.
+//!
+//! pay-kit's [`StreamClient`] runs the wire protocol: it opens the stream,
+//! decodes the SSE frames, writes the application bytes to a sink and pays
+//! every refill through a [`RefillGuard`]. This module adds what pay owns:
+//!
+//! 1. [`probe_stream`] reads the open offer and keeps its `batch-settlement`
+//!    entry, the only scheme pay streams with;
+//! 2. [`ApprovedStream::approve`] runs pay's route resolution, network-intent
+//!    check and wallet approval once, for the stream's whole budget;
+//! 3. [`ApprovedStream::run`] escrows that budget in one channel and pays
+//!    every chunk from it, refusing an open whose terms changed since the
+//!    approval.
+//!
+//! [`RefillGuard`]: pay_kit::x402::client::stream::RefillGuard
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use pay_kit::x402::PAYMENT_REQUIRED_HEADER;
+use pay_kit::x402::batch_settlement::{BATCH_SETTLEMENT_SCHEME, BatchRequirements};
+use pay_kit::x402::client::stream::{
+    BatchStreamPayer, DataEncoding, StreamClient, StreamLimits, StreamPayer,
+};
+use pay_kit::x402::protocol::stream::{
+    OfferedRequirements, PaymentRequiredFrame, PaymentResponseFrame, PinnedTerms, StreamOffer,
+};
+use pay_kit::x402::solana_rpc_client::rpc_client::RpcClient;
+use tokio::io::AsyncWrite;
+use tracing::warn;
+
+pub use pay_kit::x402::client::stream::{StreamError, StreamSummary};
+
+use crate::accounts::AccountsStore;
+use crate::{Error, Result};
+
+/// Largest budget one stream may approve, in base units of a six-decimal
+/// stablecoin (10 USDC). A stream escrows its whole budget up front.
+pub const STREAM_BUDGET_MAX_BASE_UNITS: u64 = 10_000_000;
+
+/// Budget when the caller names none, in base units (0.10 USDC).
+pub const STREAM_BUDGET_DEFAULT_BASE_UNITS: u64 = 100_000;
+
+/// Most chunks one stream may buy, whatever the budget allows: at two
+/// seconds a chunk, about 55 hours.
+pub const STREAM_CHUNKS_MAX: u64 = 100_000;
+
+/// Longest the payer may take to sign one refill. A refill the server does
+/// not receive in time pauses the stream, then ends it at its refill timeout.
+pub const REFILL_SIGN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Longest the unpaid probe of a stream's open offer may take.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Largest `PAYMENT-REQUIRED` header the probe decodes, base64 included.
+const PAYMENT_REQUIRED_HEADER_BYTES_MAX: usize = 64 * 1024;
+
+/// Decimals the budget is denominated in: pay's caps are stablecoin
+/// micro-units, so only six-decimal assets are priced.
+const BUDGET_DECIMALS: u8 = 6;
+
+/// How much one stream may spend, in base units of the offered stablecoin.
+/// Built only through [`StreamBudget::new`], which enforces the bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamBudget(u64);
+
+impl StreamBudget {
+    /// A budget of `base_units`, in `1..=STREAM_BUDGET_MAX_BASE_UNITS`.
+    pub fn new(base_units: u64) -> Result<Self> {
+        if base_units == 0 {
+            return Err(Error::RequestValidation(
+                "the stream budget must be positive".into(),
+            ));
+        }
+        if base_units > STREAM_BUDGET_MAX_BASE_UNITS {
+            return Err(Error::RequestValidation(format!(
+                "the stream budget {base_units} is above the limit of {STREAM_BUDGET_MAX_BASE_UNITS} base units"
+            )));
+        }
+        Ok(Self(base_units))
+    }
+
+    /// The budget in base units.
+    pub fn base_units(self) -> u64 {
+        self.0
+    }
+}
+
+/// A metered stream's open offer: the resource and the `batch-settlement`
+/// entry pay will pay chunk 1 with.
+#[derive(Debug, Clone)]
+pub struct StreamOpenOffer {
+    url: String,
+    requirements: BatchRequirements,
+}
+
+impl StreamOpenOffer {
+    /// The stream's URL.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// The entry chunk 1 will be paid against.
+    pub fn requirements(&self) -> &BatchRequirements {
+        &self.requirements
+    }
+}
+
+/// Fetch `url` unpaid and read its metered stream offer.
+pub async fn probe_stream(url: &str) -> Result<StreamOpenOffer> {
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(PROBE_TIMEOUT)
+        .build()
+        .map_err(|e| Error::Config(format!("stream probe client: {e}")))?;
+    let response = http
+        .get(url)
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .send()
+        .await
+        .map_err(|e| Error::Mpp(format!("stream probe of {url} failed: {e}")))?;
+    if response.status() != reqwest::StatusCode::PAYMENT_REQUIRED {
+        return Err(Error::InvalidChallenge(format!(
+            "{url} answered {} instead of 402; it is not a paid stream",
+            response.status()
+        )));
+    }
+    let header = response
+        .headers()
+        .get(PAYMENT_REQUIRED_HEADER)
+        .ok_or_else(|| Error::InvalidChallenge("402 without PAYMENT-REQUIRED".into()))?;
+    let frame = decode_payment_required(header.as_bytes())?;
+    Ok(StreamOpenOffer {
+        url: url.to_string(),
+        requirements: open_stream_entry(&frame)?,
+    })
+}
+
+/// Decode a base64 `PAYMENT-REQUIRED` header value.
+pub fn decode_payment_required(value: &[u8]) -> Result<PaymentRequiredFrame> {
+    if value.len() > PAYMENT_REQUIRED_HEADER_BYTES_MAX {
+        return Err(Error::InvalidChallenge(
+            "PAYMENT-REQUIRED is too large".into(),
+        ));
+    }
+    let json = base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .map_err(|e| Error::InvalidChallenge(format!("PAYMENT-REQUIRED is not base64: {e}")))?;
+    serde_json::from_slice(&json)
+        .map_err(|e| Error::InvalidChallenge(format!("PAYMENT-REQUIRED shape: {e}")))
+}
+
+/// The `batch-settlement` entry of an offer that opens a metered stream.
+pub fn open_stream_entry(frame: &PaymentRequiredFrame) -> Result<BatchRequirements> {
+    let entry = frame
+        .accepts
+        .iter()
+        .filter(|entry| entry.scheme == BATCH_SETTLEMENT_SCHEME)
+        .find(|entry| opens_stream(&entry.extra))
+        .ok_or_else(|| {
+            Error::InvalidChallenge(
+                "the 402 offers no batch-settlement metered stream (extra.stream)".into(),
+            )
+        })?;
+    let value = serde_json::to_value(entry)?;
+    serde_json::from_value(value)
+        .map_err(|e| Error::InvalidChallenge(format!("batch-settlement stream offer: {e}")))
+}
+
+/// Whether any advertised x402 offer (decoded JSON, as the runner reports
+/// them) opens a metered stream.
+pub fn advertises_metered_stream(offers: &[serde_json::Value]) -> bool {
+    offers.iter().any(|offer| {
+        offer
+            .get("extra")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(opens_stream)
+    })
+}
+
+/// Metered streaming is detected from `extra.stream`, never the media type.
+fn opens_stream(extra: &serde_json::Map<String, serde_json::Value>) -> bool {
+    matches!(
+        StreamOffer::from_extra(extra),
+        Ok(Some(StreamOffer::Open(_)))
+    )
+}
+
+/// A stream whose budget the wallet approved; [`ApprovedStream::run`] pays it.
+pub struct ApprovedStream {
+    url: String,
+    asset: String,
+    pinned: PinnedTerms,
+    budget: StreamBudget,
+    max_chunks: u64,
+    approval: crate::client::x402::StreamEscrowApproval,
+}
+
+impl ApprovedStream {
+    /// Ask the wallet, once, to escrow `budget` for `offer`. Runs the same
+    /// network-intent check as every other channel payment.
+    pub fn approve(
+        offer: StreamOpenOffer,
+        budget: StreamBudget,
+        store: &dyn AccountsStore,
+        network_override: Option<&str>,
+        account_override: Option<&str>,
+    ) -> Result<Self> {
+        let max_chunks = chunks_affordable(&offer.requirements, budget)?;
+        let pinned = PinnedTerms::of(&offered(&offer.requirements)?)
+            .map_err(|e| Error::InvalidChallenge(format!("stream terms: {e}")))?;
+        let approval = crate::client::x402::approve_stream_escrow(
+            &offer.requirements,
+            budget.base_units(),
+            store,
+            network_override,
+            account_override,
+            Some(&offer.url),
+        )?;
+        Ok(Self {
+            url: offer.url,
+            asset: offer.requirements.asset,
+            pinned,
+            budget,
+            max_chunks,
+            approval,
+        })
+    }
+
+    /// The paying wallet's address.
+    pub fn payer_pubkey(&self) -> String {
+        use pay_kit::x402::solana_keychain::SolanaSigner;
+        self.approval.signer.pubkey().to_string()
+    }
+
+    /// The approved budget.
+    pub fn budget(&self) -> StreamBudget {
+        self.budget
+    }
+
+    /// The stream's URL.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// The mint every chunk is paid in.
+    pub fn asset(&self) -> &str {
+        &self.asset
+    }
+
+    /// Open the stream, write its decoded bytes to `sink`, and pay every
+    /// chunk from one channel escrowing the whole budget. Returns when the
+    /// server ends the stream; dropping the future closes it.
+    pub async fn run<W>(self, sink: &mut W) -> Result<StreamSummary>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        if self.approval.auto_fund_surfpool {
+            let pubkey = self.payer_pubkey();
+            let funded =
+                crate::client::sandbox::fund_via_surfpool(&self.approval.rpc_url, &pubkey).await;
+            if let Err(error) = funded {
+                warn!(%error, "could not fund the sandbox wallet; the channel open may fail");
+            }
+        }
+        let rpc = Arc::new(RpcClient::new(self.approval.rpc_url.clone()));
+        let signer: Arc<dyn pay_kit::x402::solana_keychain::TransactionSigner> =
+            self.approval.signer.clone();
+        let inner = BatchStreamPayer::new(signer, rpc, self.budget.base_units());
+        let mut payer = ApprovedPayer {
+            pinned: self.pinned,
+            inner,
+        };
+        let limits = StreamLimits {
+            max_chunks: Some(self.max_chunks),
+            max_total: Some(self.budget.base_units()),
+        };
+        run_stream(&self.url, &mut payer, limits, sink).await
+    }
+}
+
+/// Run one metered stream with any payer. [`ApprovedStream::run`] is the
+/// production caller; tests drive it with a fake payer.
+pub async fn run_stream<P, W>(
+    url: &str,
+    payer: &mut P,
+    limits: StreamLimits,
+    sink: &mut W,
+) -> Result<StreamSummary>
+where
+    P: StreamPayer,
+    W: AsyncWrite + Unpin,
+{
+    assert!(
+        limits.max_chunks.is_some() && limits.max_total.is_some(),
+        "pay never runs an uncapped stream"
+    );
+    let client = StreamClient::new(limits, DataEncoding::Base64)
+        .map_err(|e| Error::Config(format!("stream client: {e}")))?;
+    client
+        .run(url, payer, sink)
+        .await
+        .map_err(|error| match error {
+            // The sink's reader went away (a player quit, a pipe closed): the
+            // caller tells that apart from a failed payment.
+            StreamError::Sink(io) => Error::Io(io),
+            other => Error::Mpp(format!("metered stream: {other}")),
+        })
+}
+
+/// Chunks `budget` buys at the offer's price, capped by the offer's own
+/// `maxChunks` and [`STREAM_CHUNKS_MAX`].
+fn chunks_affordable(requirements: &BatchRequirements, budget: StreamBudget) -> Result<u64> {
+    let stablecoin = pay_types::Stablecoin::from_mint(&requirements.asset).ok_or_else(|| {
+        Error::PaymentRejected(format!(
+            "stream budgets are stablecoin-denominated and cannot price asset {}",
+            requirements.asset
+        ))
+    })?;
+    if stablecoin.decimals() != BUDGET_DECIMALS {
+        return Err(Error::PaymentRejected(format!(
+            "stream budgets assume {BUDGET_DECIMALS} decimals; {} has {}",
+            requirements.asset,
+            stablecoin.decimals()
+        )));
+    }
+    let price = requirements
+        .amount()
+        .map_err(|e| Error::InvalidChallenge(format!("stream price: {e}")))?;
+    if price == 0 {
+        return Err(Error::InvalidChallenge(
+            "a free chunk is not a paid stream".into(),
+        ));
+    }
+    if price > budget.base_units() {
+        return Err(Error::PaymentRejected(format!(
+            "one chunk costs {price} base units, above the stream budget of {}",
+            budget.base_units()
+        )));
+    }
+    let minimum_deposit = requirements
+        .extra
+        .min_deposit
+        .as_deref()
+        .map(str::parse::<u64>)
+        .transpose()
+        .map_err(|e| Error::InvalidChallenge(format!("minDeposit: {e}")))?;
+    if minimum_deposit.is_some_and(|minimum| minimum > budget.base_units()) {
+        return Err(Error::PaymentRejected(format!(
+            "the server's minimum deposit is above the stream budget of {}",
+            budget.base_units()
+        )));
+    }
+    let offered_max = match &requirements.extra.stream {
+        Some(StreamOffer::Open(open)) => open.max_chunks(),
+        _ => None,
+    };
+    let affordable = (budget.base_units() / price)
+        .min(STREAM_CHUNKS_MAX)
+        .min(offered_max.unwrap_or(u64::MAX));
+    assert!(affordable >= 1, "price <= budget buys at least one chunk");
+    Ok(affordable)
+}
+
+fn offered(requirements: &BatchRequirements) -> Result<OfferedRequirements> {
+    let value = serde_json::to_value(requirements)?;
+    Ok(serde_json::from_value(value)?)
+}
+
+/// pay-kit's `batch-settlement` payer, held to the terms the wallet approved.
+struct ApprovedPayer {
+    pinned: PinnedTerms,
+    inner: BatchStreamPayer,
+}
+
+#[async_trait]
+impl StreamPayer for ApprovedPayer {
+    async fn pay_open(
+        &mut self,
+        offer: &PaymentRequiredFrame,
+    ) -> std::result::Result<(String, OfferedRequirements), pay_kit::x402::Error> {
+        // The client fetches the offer again before paying; the approval
+        // covered the probed terms only.
+        let (header, accepted) = self.inner.pay_open(offer).await?;
+        if !self.pinned.matches(&accepted) {
+            return Err(pay_kit::x402::Error::Other(
+                "the stream's terms changed after the budget was approved".into(),
+            ));
+        }
+        Ok((header, accepted))
+    }
+
+    async fn pay_refill(
+        &mut self,
+        chunk: u64,
+        offer: &PaymentRequiredFrame,
+    ) -> std::result::Result<String, pay_kit::x402::Error> {
+        tokio::time::timeout(REFILL_SIGN_TIMEOUT, self.inner.pay_refill(chunk, offer))
+            .await
+            .map_err(|_| {
+                pay_kit::x402::Error::Other(format!(
+                    "signing chunk {chunk} took longer than {REFILL_SIGN_TIMEOUT:?}"
+                ))
+            })?
+    }
+
+    fn apply_receipt(
+        &mut self,
+        receipt: &PaymentResponseFrame,
+    ) -> std::result::Result<(), pay_kit::x402::Error> {
+        self.inner.apply_receipt(receipt)
+    }
+
+    fn abandon(&mut self, chunk: u64) {
+        self.inner.abandon(chunk);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const USDC_DEVNET: &str = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU";
+
+    fn entry(scheme: &str, amount: &str, stream: serde_json::Value) -> serde_json::Value {
+        json!({
+            "scheme": scheme,
+            "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+            "amount": amount,
+            "asset": USDC_DEVNET,
+            "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+            "maxTimeoutSeconds": 300,
+            "extra": {
+                "feePayer": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+                "withdrawDelay": 3600,
+                "tokenProgram": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                "stream": stream,
+            },
+        })
+    }
+
+    fn frame(accepts: Vec<serde_json::Value>) -> PaymentRequiredFrame {
+        serde_json::from_value(json!({"x402Version": 2, "accepts": accepts})).unwrap()
+    }
+
+    fn open() -> serde_json::Value {
+        json!({"chunk": 1, "unit": "second", "unitsPerChunk": 2, "refillAt": 1})
+    }
+
+    #[test]
+    fn budget_is_positive_and_bounded() {
+        assert!(StreamBudget::new(0).is_err());
+        assert!(StreamBudget::new(STREAM_BUDGET_MAX_BASE_UNITS + 1).is_err());
+        assert_eq!(
+            StreamBudget::new(STREAM_BUDGET_MAX_BASE_UNITS)
+                .unwrap()
+                .base_units(),
+            STREAM_BUDGET_MAX_BASE_UNITS
+        );
+        assert!(StreamBudget::new(STREAM_BUDGET_DEFAULT_BASE_UNITS).is_ok());
+    }
+
+    #[test]
+    fn the_open_entry_must_be_batch_settlement_with_an_open_stream() {
+        let exact = entry("exact", "1000", open());
+        let refill = entry(
+            "batch-settlement",
+            "1000",
+            json!({"id": "ms_9f3c7e2a81b44d0e9c6f1a2b3c4d5e6f", "chunk": 2}),
+        );
+        assert!(open_stream_entry(&frame(vec![exact.clone()])).is_err());
+        assert!(open_stream_entry(&frame(vec![refill])).is_err());
+        let plain = entry("batch-settlement", "1000", serde_json::Value::Null);
+        assert!(open_stream_entry(&frame(vec![plain])).is_err());
+        let chosen = open_stream_entry(&frame(vec![
+            exact,
+            entry("batch-settlement", "1000", open()),
+        ]))
+        .unwrap();
+        assert_eq!(chosen.amount, "1000");
+        assert!(matches!(chosen.extra.stream, Some(StreamOffer::Open(_))));
+    }
+
+    #[test]
+    fn advertised_offers_are_detected_from_extra_stream() {
+        let stream = entry("batch-settlement", "1000", open());
+        let mut plain = stream.clone();
+        plain["extra"].as_object_mut().unwrap().remove("stream");
+        assert!(advertises_metered_stream(&[plain.clone(), stream]));
+        assert!(!advertises_metered_stream(&[plain]));
+        assert!(!advertises_metered_stream(&[]));
+    }
+
+    #[test]
+    fn payment_required_headers_are_bounded() {
+        let oversized = vec![b'A'; PAYMENT_REQUIRED_HEADER_BYTES_MAX + 4];
+        assert!(decode_payment_required(&oversized).is_err());
+        let json = serde_json::to_vec(&json!({
+            "x402Version": 2,
+            "accepts": [entry("batch-settlement", "1000", open())],
+        }))
+        .unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(json);
+        let decoded = decode_payment_required(encoded.as_bytes()).unwrap();
+        assert_eq!(decoded.accepts.len(), 1);
+    }
+
+    #[test]
+    fn the_budget_caps_the_chunks_bought() {
+        let budget = StreamBudget::new(10_500).unwrap();
+        let requirements =
+            open_stream_entry(&frame(vec![entry("batch-settlement", "1000", open())])).unwrap();
+        assert_eq!(chunks_affordable(&requirements, budget).unwrap(), 10);
+
+        let capped = json!({"chunk": 1, "unitsPerChunk": 2, "maxChunks": 3});
+        let requirements =
+            open_stream_entry(&frame(vec![entry("batch-settlement", "1000", capped)])).unwrap();
+        assert_eq!(chunks_affordable(&requirements, budget).unwrap(), 3);
+
+        let pricey =
+            open_stream_entry(&frame(vec![entry("batch-settlement", "20000", open())])).unwrap();
+        assert!(chunks_affordable(&pricey, budget).is_err());
+
+        let mut unpriced = entry("batch-settlement", "1000", open());
+        unpriced["asset"] = json!("So11111111111111111111111111111111111111112");
+        let unpriced = open_stream_entry(&frame(vec![unpriced])).unwrap();
+        assert!(chunks_affordable(&unpriced, budget).is_err());
+    }
+}
