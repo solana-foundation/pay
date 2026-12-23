@@ -33,7 +33,7 @@ use pay_worker::error::JobError;
 use pay_worker::pending_open::{self, PendingOpenOutcome};
 use pay_worker::resource_cleanup::ResourceCleaner;
 use pay_worker::signer::build_fee_payer_signer;
-use pay_worker::telemetry::{self, SettleSessionsMetrics};
+use pay_worker::telemetry::{self, RunOutcome, SettleSessionsMetrics};
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 use tokio::task::JoinSet;
@@ -317,7 +317,7 @@ fn record_iteration(
         Err(error) => {
             let metrics = SettleSessionsMetrics {
                 scheme: "all",
-                outcome: "aborted",
+                outcome: RunOutcome::Aborted,
                 failures: 1,
                 ..SettleSessionsMetrics::default()
             };
@@ -340,7 +340,7 @@ fn record_iteration(
 fn record_startup_failure(error: JobError) -> std::process::ExitCode {
     let metrics = SettleSessionsMetrics {
         scheme: "all",
-        outcome: "aborted",
+        outcome: RunOutcome::Aborted,
         failures: 1,
         ..SettleSessionsMetrics::default()
     };
@@ -363,7 +363,7 @@ async fn run(runtime: &SettlementRuntime) -> Result<Vec<SettleSessionsMetrics>, 
                 error!(scheme = "mpp/session", %error, "session reconciliation aborted");
                 SettleSessionsMetrics {
                     scheme: "mpp/session",
-                    outcome: "aborted",
+                    outcome: RunOutcome::Aborted,
                     failures: 1,
                     ..SettleSessionsMetrics::default()
                 }
@@ -377,7 +377,7 @@ async fn run(runtime: &SettlementRuntime) -> Result<Vec<SettleSessionsMetrics>, 
                 error!(scheme = "x402/batch", %error, "batch reconciliation aborted");
                 SettleSessionsMetrics {
                     scheme: "x402/batch",
-                    outcome: "aborted",
+                    outcome: RunOutcome::Aborted,
                     failures: 1,
                     ..SettleSessionsMetrics::default()
                 }
@@ -902,7 +902,7 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
     let Some(session) = runtime.session.as_ref() else {
         return Ok(SettleSessionsMetrics {
             scheme: "mpp/session",
-            outcome: "disabled",
+            outcome: RunOutcome::Disabled,
             duration_seconds: started_at.elapsed().as_secs_f64(),
             ..SettleSessionsMetrics::default()
         });
@@ -920,7 +920,7 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
         );
         return Ok(SettleSessionsMetrics {
             scheme: "mpp/session",
-            outcome: "lease_contended",
+            outcome: RunOutcome::LeaseContended,
             lease_contended: 1,
             duration_seconds: started_at.elapsed().as_secs_f64(),
             ..SettleSessionsMetrics::default()
@@ -954,6 +954,8 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
     let mut skipped = 0_usize;
     let mut failures = 0_usize;
     let mut finalized = 0_usize;
+    // Finished sessions whose records are kept; scanning them is routine.
+    let mut retained_finished = 0_usize;
     let mut pending_opens = 0_usize;
     let mut opens_retired = 0_usize;
     let mut inventory = LifecycleInventory::default();
@@ -966,7 +968,7 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
     let mut bound_close_ownership = HashMap::new();
     for scanned_state in channels {
         if session_open_is_terminal(&scanned_state) {
-            skipped += 1;
+            retained_finished += 1;
             if !runtime.dry_run
                 && pending_open::needs_retention(&scanned_state)
                 && let Err(error) = session
@@ -992,8 +994,8 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
         // An unbound open has nothing on-chain to close: retire it once it
         // provably never landed, and never let it reach the idle-close claim,
         // whose live-reservation check would refuse it on every pass.
+        // Counted as pending or retired below, not as skipped.
         if bound_config.is_none() && pending_open::is_pending_open(&scanned_state) {
-            skipped += 1;
             match settle_unbound_pending_open(
                 &pipeline,
                 &session.store,
@@ -1226,12 +1228,13 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
         let watermark_planned = planned.saturating_sub(idle_close_planned);
         let metrics = SettleSessionsMetrics {
             scheme: "mpp/session",
-            outcome: "dry_run",
+            outcome: RunOutcome::DryRun,
             channels_scanned,
             watermark_planned,
             idle_close_planned,
             idle_closed: 0,
             finalized,
+            retained_finished,
             transactions: 0,
             skipped,
             failures,
@@ -1551,12 +1554,13 @@ async fn run_session(runtime: &SettlementRuntime) -> Result<SettleSessionsMetric
 
     let metrics = SettleSessionsMetrics {
         scheme: "mpp/session",
-        outcome: if failures == 0 { "succeeded" } else { "failed" },
+        outcome: RunOutcome::from_failures(failures),
         channels_scanned,
         watermark_planned,
         idle_close_planned,
         idle_closed,
         finalized,
+        retained_finished,
         transactions,
         skipped,
         failures,
@@ -1603,7 +1607,7 @@ async fn run_batch(runtime: &SettlementRuntime) -> Result<SettleSessionsMetrics,
         );
         return Ok(SettleSessionsMetrics {
             scheme: "x402/batch",
-            outcome: "lease_contended",
+            outcome: RunOutcome::LeaseContended,
             lease_contended: 1,
             duration_seconds: started_at.elapsed().as_secs_f64(),
             ..SettleSessionsMetrics::default()
@@ -1633,9 +1637,9 @@ async fn run_batch(runtime: &SettlementRuntime) -> Result<SettleSessionsMetrics,
         let metrics = SettleSessionsMetrics {
             scheme: "x402/batch",
             outcome: if runtime.dry_run {
-                "dry_run"
+                RunOutcome::DryRun
             } else {
-                "succeeded"
+                RunOutcome::Succeeded
             },
             duration_seconds: started_at.elapsed().as_secs_f64(),
             ..SettleSessionsMetrics::default()
@@ -1894,7 +1898,7 @@ async fn run_batch(runtime: &SettlementRuntime) -> Result<SettleSessionsMetrics,
         .count();
 
     if runtime.dry_run {
-        metrics.outcome = "dry_run";
+        metrics.outcome = RunOutcome::DryRun;
         metrics.duration_seconds = started_at.elapsed().as_secs_f64();
         lock.release().await;
         return Ok(metrics);
@@ -2080,11 +2084,7 @@ async fn run_batch(runtime: &SettlementRuntime) -> Result<SettleSessionsMetrics,
     metrics.stablecoin_distributed_base_units = inventory.stablecoin_distributed_base_units;
     metrics.stablecoin_unsettled_base_units = inventory.stablecoin_unsettled_base_units;
     metrics.redis_chain_mismatches = inventory.redis_chain_mismatches;
-    metrics.outcome = if metrics.failures == 0 {
-        "succeeded"
-    } else {
-        "failed"
-    };
+    metrics.outcome = RunOutcome::from_failures(metrics.failures);
     metrics.duration_seconds = started_at.elapsed().as_secs_f64();
     lock.release().await;
     Ok(metrics)
@@ -2173,7 +2173,8 @@ fn log_summary(metrics: &SettleSessionsMetrics) {
     info!(
         event = "settle_sessions_summary",
         scheme = metrics.scheme,
-        outcome = metrics.outcome,
+        outcome = metrics.outcome.as_str(),
+        retained_finished = metrics.retained_finished,
         channels_scanned = metrics.channels_scanned,
         planned = metrics
             .watermark_planned
