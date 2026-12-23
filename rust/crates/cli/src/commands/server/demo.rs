@@ -74,6 +74,7 @@ impl DemoCommand {
         };
 
         let cmd = StartCommand {
+            tailnet: false,
             paywall: paywall_path.to_string_lossy().into_owned(),
             bind: self.bind,
             tls_cert: None,

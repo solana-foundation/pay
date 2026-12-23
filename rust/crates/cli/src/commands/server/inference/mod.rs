@@ -76,6 +76,12 @@ pub struct InferenceCommand {
     #[arg(long)]
     pub public_url: Option<String>,
 
+    /// Share the gate on your tailnet over HTTPS until pay exits, through the
+    /// Tailscale installed on this machine. Never on the public internet. In
+    /// sandbox mode a local Solana RPC is shared with it.
+    #[arg(long, conflicts_with = "public_url")]
+    pub tailnet: bool,
+
     /// Skip decentralized provider registration even when `--public-url` is
     /// supplied.
     #[arg(long)]
@@ -397,7 +403,7 @@ fn usage_to_info(usage: &pay_core::InferenceUsage) -> InferenceInfo {
 
 impl InferenceCommand {
     pub fn run(
-        self,
+        mut self,
         legacy_signer_source: Option<&str>,
         account_override: Option<&str>,
         global_sandbox: bool,
@@ -409,6 +415,10 @@ impl InferenceCommand {
             self.price.as_deref(),
         )?;
         enforce_pricing_sandbox(pricing_config.as_ref(), sandbox)?;
+
+        if self.tailnet {
+            self.bind = super::tailnet::tailnet_bind(&self.bind)?;
+        }
 
         // Probe the public bind up front: Pingora only discovers a taken port
         // deep inside its service thread, where the bind failure is a panic.
@@ -431,6 +441,12 @@ impl InferenceCommand {
                 )));
             }
         }
+
+        let sandbox_rpc = sandbox.then(super::tailnet::sandbox_rpc_url);
+        let share = self
+            .tailnet
+            .then(|| super::tailnet::GateShare::start(&self.bind, sandbox_rpc.as_deref()))
+            .transpose()?;
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -494,6 +510,9 @@ impl InferenceCommand {
         // running for the life of the gateway.
 
         let use_tui = !self.no_tui && std::io::IsTerminal::is_terminal(&std::io::stderr());
+        if let Some(share) = &share {
+            share.announce();
+        }
         if !use_tui {
             // Headless: Pingora owns the main thread (it must run without an
             // ambient tokio runtime, which is true here after block_on).
@@ -541,7 +560,10 @@ impl InferenceCommand {
         };
 
         let display_addr = self.bind.replace("0.0.0.0", "127.0.0.1");
-        let public_url = resolve_public_address(self.public_url.as_deref(), &self.bind);
+        let public_url = share.as_ref().map_or_else(
+            || resolve_public_address(self.public_url.as_deref(), &self.bind),
+            |share| share.url.clone(),
+        );
         let tui_result = crate::tui::run_inference_tui(crate::tui::InferenceTuiArgs {
             gateway_url: format!("http://{display_addr}"),
             web_url: (!self.no_web).then(|| format!("http://{display_addr}{UI_PATH}/")),

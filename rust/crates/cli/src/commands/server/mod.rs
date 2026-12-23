@@ -8,6 +8,7 @@ pub mod plans;
 pub(crate) mod provider_registration;
 pub mod scaffold;
 pub mod start;
+pub(crate) mod tailnet;
 
 use clap::Subcommand;
 use std::io::Write;

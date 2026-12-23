@@ -1000,6 +1000,12 @@ pub struct StartCommand {
     #[arg(long, value_name = "PATH", requires = "tls_cert")]
     pub tls_key: Option<String>,
 
+    /// Share the gate on your tailnet over HTTPS until pay exits, through the
+    /// Tailscale installed on this machine. Never on the public internet. In
+    /// sandbox mode a local Solana RPC is shared with it.
+    #[arg(long, conflicts_with_all = ["tls_cert", "tls_key", "public_url"])]
+    pub tailnet: bool,
+
     /// Recipient wallet address for payments.
     #[arg(long)]
     pub recipient: Option<String>,
@@ -1523,11 +1529,16 @@ fn x402_upto_beneficiary_pubkey(
 
 impl StartCommand {
     pub fn run(
-        self,
+        mut self,
         legacy_signer_source: Option<&str>,
         account_override: Option<&str>,
         sandbox: bool,
     ) -> pay_core::Result<()> {
+        let tailnet = self.tailnet;
+        let sandbox_rpc_flag = self.rpc_url.clone();
+        if tailnet {
+            self.bind = super::tailnet::tailnet_bind(&self.bind)?;
+        }
         let tls_paths = match (self.tls_cert.as_deref(), self.tls_key.as_deref()) {
             (Some(cert), Some(key)) => {
                 let cert = shellexpand::tilde(cert).into_owned();
@@ -2992,6 +3003,13 @@ impl StartCommand {
         // runtimes, so it must run on a thread with no ambient tokio runtime —
         // the main thread, now that `block_on` has returned.
         let (internal_addr, gate_state) = gateway;
+        let sandbox_rpc =
+            sandbox.then(|| sandbox_rpc_flag.unwrap_or_else(super::tailnet::sandbox_rpc_url));
+        // Held until the gate stops: dropping it ends the share.
+        let _share = tailnet
+            .then(|| super::tailnet::GateShare::start(&self.bind, sandbox_rpc.as_deref()))
+            .transpose()?
+            .inspect(|share| share.announce());
         let cores = std::thread::available_parallelism().map(|n| n.get()).ok();
         match tls_paths {
             Some((cert, key)) => pay_proxy::run_tls(

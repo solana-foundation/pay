@@ -28,6 +28,7 @@ use pay_kit::x402::server::stream::{
 use pay_kit::{PayKit, PayKitConfig, StreamRequest, paid_batch_stream};
 
 use super::payments;
+use super::tailnet::{GateShare, tailnet_bind};
 
 /// Default bind: loopback, the port the docs and examples use.
 const DEFAULT_BIND: &str = "127.0.0.1:4570";
@@ -91,6 +92,12 @@ pub struct MediaCommand {
     #[arg(long, default_value = DEFAULT_BIND)]
     pub bind: String,
 
+    /// Share the gate on your tailnet over HTTPS until pay exits, through the
+    /// Tailscale installed on this machine. Never on the public internet. In
+    /// sandbox mode a local Solana RPC is shared with it.
+    #[arg(long)]
+    pub tailnet: bool,
+
     /// Charge on localnet only (required for now; also set by `pay --sandbox`).
     #[arg(short = 's', long)]
     pub sandbox: bool,
@@ -134,7 +141,7 @@ impl SourceFormat {
 
 impl MediaCommand {
     pub fn run(
-        self,
+        mut self,
         _legacy_signer_source: Option<&str>,
         _account_override: Option<&str>,
         global_sandbox: bool,
@@ -149,6 +156,9 @@ impl MediaCommand {
         // Refuse bad pricing before the transcode; each track's own config
         // adds its length.
         self.stream_config(None)?;
+        if self.tailnet {
+            self.bind = tailnet_bind(&self.bind)?;
+        }
         probe_bind(&self.bind)?;
         let files = collect_files(&self.paths)?;
         let scratch = tempfile::tempdir()
@@ -159,7 +169,13 @@ impl MediaCommand {
             .enable_all()
             .build()
             .map_err(|e| pay_core::Error::Config(format!("tokio runtime: {e}")))?;
-        rt.block_on(self.serve(tracks))
+        // Before the gate is up, so a Tailscale problem costs nothing else.
+        let sandbox_rpc = super::tailnet::sandbox_rpc_url();
+        let share = self
+            .tailnet
+            .then(|| GateShare::start(&self.bind, Some(&sandbox_rpc)))
+            .transpose()?;
+        rt.block_on(self.serve(tracks, share))
     }
 
     /// The metering of a track of `seconds`, whose `maxChunks` tells a buyer
@@ -189,7 +205,11 @@ impl MediaCommand {
         })
     }
 
-    async fn serve(self, tracks: Vec<Arc<Track>>) -> pay_core::Result<()> {
+    async fn serve(
+        self,
+        tracks: Vec<Arc<Track>>,
+        share: Option<GateShare>,
+    ) -> pay_core::Result<()> {
         let operator = payments::prepare_sandbox_operator().await?;
         // The mint pay funded, named explicitly: the kit's own `USDC` on
         // localnet is the devnet mint, the sandbox's is mainnet's.
@@ -225,6 +245,15 @@ impl MediaCommand {
             .await
             .map_err(|e| pay_core::Error::Config(format!("cannot bind {}: {e}", self.bind)))?;
         print_banner(&self, &tracks, &price, &operator.recipient);
+        if let (Some(share), Some(first)) = (&share, tracks.first()) {
+            share.announce();
+            eprintln!(
+                "⏺ play from another machine: {}pay --sandbox mpv {}/{}",
+                share.buyer_env(),
+                share.url,
+                first.slug
+            );
+        }
         axum::serve(listener, app)
             .await
             .map_err(|e| pay_core::Error::Config(format!("media gate: {e}")))

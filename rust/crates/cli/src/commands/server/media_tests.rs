@@ -37,7 +37,7 @@ fn arguments_have_metered_defaults() {
     assert_eq!(command.per, 2);
     assert_eq!(command.refill_at, 1);
     assert_eq!(command.bind, DEFAULT_BIND);
-    assert!(!command.sandbox);
+    assert!(!command.sandbox && !command.tailnet);
     assert!(command.stream_config(None).is_ok());
 }
 
