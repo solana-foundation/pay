@@ -22,7 +22,7 @@ use base64::Engine as _;
 use pay_kit::x402::PAYMENT_REQUIRED_HEADER;
 use pay_kit::x402::batch_settlement::{BATCH_SETTLEMENT_SCHEME, BatchRequirements};
 use pay_kit::x402::client::stream::{
-    BatchStreamPayer, DataEncoding, StreamClient, StreamLimits, StreamPayer,
+    AbortReason, BatchStreamPayer, DataEncoding, StreamClient, StreamLimits, StreamPayer,
 };
 use pay_kit::x402::protocol::stream::{
     OfferedRequirements, PaymentRequiredFrame, PaymentResponseFrame, PinnedTerms, StreamOffer,
@@ -53,6 +53,11 @@ pub const REFILL_SIGN_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Longest the unpaid probe of a stream's open offer may take.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Longest the paid open may wait for response headers, and a refill for its
+/// answer. Verifying an open reads the chain several times, and a slow RPC
+/// (the hosted sandbox at its worst) takes tens of seconds over that.
+pub const STREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Largest `PAYMENT-REQUIRED` header the probe decodes, base64 included.
 const PAYMENT_REQUIRED_HEADER_BYTES_MAX: usize = 64 * 1024;
@@ -105,6 +110,13 @@ impl StreamOpenOffer {
     /// The entry chunk 1 will be paid against.
     pub fn requirements(&self) -> &BatchRequirements {
         &self.requirements
+    }
+
+    /// What the whole stream costs at most, in base units, when the server
+    /// says how many chunks it sells (`maxChunks`). `None` for a stream of
+    /// unknown length.
+    pub fn full_price(&self) -> Result<Option<u64>> {
+        full_price(&self.requirements)
     }
 }
 
@@ -199,15 +211,17 @@ pub struct ApprovedStream {
 }
 
 impl ApprovedStream {
-    /// Ask the wallet, once, to escrow `budget` for `offer`. Runs the same
-    /// network-intent check as every other channel payment.
+    /// Ask the wallet, once, to escrow `limit` for `offer`, or the whole
+    /// stream's price when that is less. Runs the same network-intent check
+    /// as every other channel payment.
     pub fn approve(
         offer: StreamOpenOffer,
-        budget: StreamBudget,
+        limit: StreamBudget,
         store: &dyn AccountsStore,
         network_override: Option<&str>,
         account_override: Option<&str>,
     ) -> Result<Self> {
+        let budget = escrow_for(&offer.requirements, limit)?;
         let max_chunks = chunks_affordable(&offer.requirements, budget)?;
         let pinned = PinnedTerms::of(&offered(&offer.requirements)?)
             .map_err(|e| Error::InvalidChallenge(format!("stream terms: {e}")))?;
@@ -298,7 +312,8 @@ where
         "pay never runs an uncapped stream"
     );
     let client = StreamClient::new(limits, DataEncoding::Base64)
-        .map_err(|e| Error::Config(format!("stream client: {e}")))?;
+        .map_err(|e| Error::Config(format!("stream client: {e}")))?
+        .with_request_timeout(STREAM_REQUEST_TIMEOUT);
     client
         .run(url, payer, sink)
         .await
@@ -306,8 +321,51 @@ where
             // The sink's reader went away (a player quit, a pipe closed): the
             // caller tells that apart from a failed payment.
             StreamError::Sink(io) => Error::Io(io),
+            StreamError::Aborted {
+                reason: AbortReason::MaxChunks | AbortReason::MaxTotal,
+                ..
+            } => Error::PaymentRejected(
+                "the stream reached its budget before its end; a larger --budget plays the rest"
+                    .into(),
+            ),
             other => Error::Mpp(format!("metered stream: {other}")),
         })
+}
+
+fn full_price(requirements: &BatchRequirements) -> Result<Option<u64>> {
+    let price = requirements
+        .amount()
+        .map_err(|e| Error::InvalidChallenge(format!("stream price: {e}")))?;
+    let max_chunks = match &requirements.extra.stream {
+        Some(StreamOffer::Open(open)) => open.max_chunks(),
+        _ => None,
+    };
+    // A product past u64 is no usable price: treat it as unknown.
+    Ok(max_chunks.and_then(|chunks| chunks.checked_mul(price)))
+}
+
+/// The escrow for `offer` under `limit`: no more than the whole stream costs,
+/// so a listener with a generous limit does not lock money the stream cannot
+/// use, and no less than the server's minimum deposit.
+fn escrow_for(requirements: &BatchRequirements, limit: StreamBudget) -> Result<StreamBudget> {
+    let Some(full) = full_price(requirements)? else {
+        return Ok(limit);
+    };
+    let needed = full.max(minimum_deposit(requirements)?.unwrap_or(0));
+    if needed >= limit.base_units() {
+        return Ok(limit);
+    }
+    StreamBudget::new(needed)
+}
+
+fn minimum_deposit(requirements: &BatchRequirements) -> Result<Option<u64>> {
+    requirements
+        .extra
+        .min_deposit
+        .as_deref()
+        .map(str::parse::<u64>)
+        .transpose()
+        .map_err(|e| Error::InvalidChallenge(format!("minDeposit: {e}")))
 }
 
 /// Chunks `budget` buys at the offer's price, capped by the offer's own
@@ -340,13 +398,7 @@ fn chunks_affordable(requirements: &BatchRequirements, budget: StreamBudget) -> 
             budget.base_units()
         )));
     }
-    let minimum_deposit = requirements
-        .extra
-        .min_deposit
-        .as_deref()
-        .map(str::parse::<u64>)
-        .transpose()
-        .map_err(|e| Error::InvalidChallenge(format!("minDeposit: {e}")))?;
+    let minimum_deposit = minimum_deposit(requirements)?;
     if minimum_deposit.is_some_and(|minimum| minimum > budget.base_units()) {
         return Err(Error::PaymentRejected(format!(
             "the server's minimum deposit is above the stream budget of {}",
@@ -506,6 +558,35 @@ mod tests {
         let encoded = base64::engine::general_purpose::STANDARD.encode(json);
         let decoded = decode_payment_required(encoded.as_bytes()).unwrap();
         assert_eq!(decoded.accepts.len(), 1);
+    }
+
+    fn offer(stream: serde_json::Value) -> BatchRequirements {
+        open_stream_entry(&frame(vec![entry("batch-settlement", "1000", stream)])).unwrap()
+    }
+
+    #[test]
+    fn a_stream_of_known_length_has_a_full_price() {
+        let song = json!({"chunk": 1, "unitsPerChunk": 2, "maxChunks": 105});
+        assert_eq!(full_price(&offer(song)).unwrap(), Some(105_000));
+        assert_eq!(full_price(&offer(open())).unwrap(), None);
+        // A total past u64 is no price at all.
+        let mut absurd = offer(json!({"chunk": 1, "unitsPerChunk": 2, "maxChunks": 3}));
+        absurd.amount = (u64::MAX / 2).to_string();
+        assert_eq!(full_price(&absurd).unwrap(), None);
+    }
+
+    #[test]
+    fn the_escrow_is_the_full_price_within_the_limit() {
+        let limit = StreamBudget::new(200_000).unwrap();
+        let song = offer(json!({"chunk": 1, "unitsPerChunk": 2, "maxChunks": 105}));
+        assert_eq!(escrow_for(&song, limit).unwrap().base_units(), 105_000);
+        let tight = StreamBudget::new(100_000).unwrap();
+        assert_eq!(escrow_for(&song, tight).unwrap(), tight);
+        assert_eq!(escrow_for(&offer(open()), limit).unwrap(), limit);
+        // The server's minimum deposit is a floor.
+        let mut floored = offer(json!({"chunk": 1, "unitsPerChunk": 2, "maxChunks": 2}));
+        floored.extra.min_deposit = Some("5000".into());
+        assert_eq!(escrow_for(&floored, limit).unwrap().base_units(), 5_000);
     }
 
     #[test]

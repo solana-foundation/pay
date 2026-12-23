@@ -146,7 +146,9 @@ impl MediaCommand {
                     .into(),
             ));
         }
-        let config = self.stream_config()?;
+        // Refuse bad pricing before the transcode; each track's own config
+        // adds its length.
+        self.stream_config(None)?;
         probe_bind(&self.bind)?;
         let files = collect_files(&self.paths)?;
         let scratch = tempfile::tempdir()
@@ -157,10 +159,12 @@ impl MediaCommand {
             .enable_all()
             .build()
             .map_err(|e| pay_core::Error::Config(format!("tokio runtime: {e}")))?;
-        rt.block_on(self.serve(tracks, config))
+        rt.block_on(self.serve(tracks))
     }
 
-    fn stream_config(&self) -> pay_core::Result<StreamConfig> {
+    /// The metering of a track of `seconds`, whose `maxChunks` tells a buyer
+    /// what the whole track costs.
+    fn stream_config(&self, seconds: Option<u64>) -> pay_core::Result<StreamConfig> {
         if self.price > PRICE_PER_CHUNK_MAX {
             return Err(pay_core::Error::Config(format!(
                 "--price is above the limit of {} USDC per chunk",
@@ -172,16 +176,20 @@ impl MediaCommand {
                 "--per is above the limit of {SECONDS_PER_CHUNK_MAX} seconds"
             )));
         }
-        StreamConfig::new(Some("second".into()), self.per, None, Some(self.refill_at)).map_err(
-            |e| {
-                pay_core::Error::Config(format!(
-                    "--refill-at must be between half of --per and --per: {e}"
-                ))
-            },
+        StreamConfig::new(
+            Some("second".into()),
+            self.per,
+            seconds.map(|seconds| seconds.div_ceil(self.per)),
+            Some(self.refill_at),
         )
+        .map_err(|e| {
+            pay_core::Error::Config(format!(
+                "--refill-at must be between half of --per and --per: {e}"
+            ))
+        })
     }
 
-    async fn serve(self, tracks: Vec<Arc<Track>>, config: StreamConfig) -> pay_core::Result<()> {
+    async fn serve(self, tracks: Vec<Arc<Track>>) -> pay_core::Result<()> {
         let operator = payments::prepare_sandbox_operator().await?;
         // The mint pay funded, named explicitly: the kit's own `USDC` on
         // localnet is the devnet mint, the sandbox's is mainnet's.
@@ -203,11 +211,12 @@ impl MediaCommand {
         .map_err(|e| pay_core::Error::Config(format!("payment kit: {e}")))?;
         let price = crate::commands::format_stablecoin_amount(self.price);
         let app = media_router(&tracks, |track| {
+            let config = self.stream_config(Some(track.seconds() as u64))?;
             let producer =
                 move |_request: StreamRequest, stream: MeteredStream<BatchChunkScheme>| {
                     play(track.clone(), stream)
                 };
-            paid_batch_stream(producer, &price, config.clone(), &pay)
+            paid_batch_stream(producer, &price, config, &pay)
                 .map_err(|e| pay_core::Error::Config(format!("stream route: {e}")))
         })?;
         spawn_claimer(&pay);
@@ -215,7 +224,7 @@ impl MediaCommand {
         let listener = tokio::net::TcpListener::bind(&self.bind)
             .await
             .map_err(|e| pay_core::Error::Config(format!("cannot bind {}: {e}", self.bind)))?;
-        print_banner(&self.bind, &tracks, &price, self.per, &operator.recipient);
+        print_banner(&self, &tracks, &price, &operator.recipient);
         axum::serve(listener, app)
             .await
             .map_err(|e| pay_core::Error::Config(format!("media gate: {e}")))
@@ -342,6 +351,9 @@ fn transcode(input: &Path, output: &Path) -> pay_core::Result<PathBuf> {
         .args(["-nostdin", "-v", "error", "-y", "-i"])
         .arg(input)
         .args(["-vn", "-map_metadata", "-1", "-ac", "2", "-ar", "44100"])
+        // No Xing header: it states a file length, which a player reading a
+        // live stream reports as a broken file.
+        .args(["-write_xing", "0"])
         .args(["-b:a", &format!("{TRANSCODE_BITRATE_KBPS}k"), "-f", "mp3"])
         .arg(output)
         .spawn();
@@ -505,18 +517,21 @@ fn spawn_claimer(pay: &PayKit) {
     });
 }
 
-fn print_banner(bind: &str, tracks: &[Arc<Track>], price: &str, per: u64, recipient: &str) {
-    let host = bind.replace("0.0.0.0", "127.0.0.1");
+fn print_banner(gate: &MediaCommand, tracks: &[Arc<Track>], price: &str, recipient: &str) {
+    let per = gate.per;
+    let host = gate.bind.replace("0.0.0.0", "127.0.0.1");
     eprintln!("⏺ sandbox — localnet only; mainnet stablecoins cannot move");
     eprintln!(
         "⏺ selling {} track(s) at {price} USDC per {per} s, paid to {recipient}",
         tracks.len()
     );
     for track in tracks {
+        let chunks = (track.seconds() as u64).div_ceil(per);
         eprintln!(
-            "  http://{host}/{}  ({} s, {})",
+            "  http://{host}/{}  ({} s, {} USDC, {})",
             track.slug,
             track.seconds(),
+            crate::commands::format_stablecoin_amount(chunks.saturating_mul(gate.price)),
             track.title
         );
     }

@@ -38,7 +38,7 @@ fn arguments_have_metered_defaults() {
     assert_eq!(command.refill_at, 1);
     assert_eq!(command.bind, DEFAULT_BIND);
     assert!(!command.sandbox);
-    assert!(command.stream_config().is_ok());
+    assert!(command.stream_config(None).is_ok());
 }
 
 #[test]
@@ -71,13 +71,16 @@ fn arguments_override_price_chunking_and_bind() {
 #[test]
 fn chunking_and_price_are_validated() {
     let too_early = parse(&["media", "a.mp3", "--per", "4s", "--refill-at", "1s"]).unwrap();
-    assert!(too_early.stream_config().is_err(), "below half of --per");
+    assert!(
+        too_early.stream_config(None).is_err(),
+        "below half of --per"
+    );
     let too_late = parse(&["media", "a.mp3", "--per", "2s", "--refill-at", "3s"]).unwrap();
-    assert!(too_late.stream_config().is_err(), "past the chunk");
+    assert!(too_late.stream_config(None).is_err(), "past the chunk");
     let pricey = parse(&["media", "a.mp3", "--price", "2"]).unwrap();
-    assert!(pricey.stream_config().is_err());
+    assert!(pricey.stream_config(None).is_err());
     let long = parse(&["media", "a.mp3", "--per", "7200s", "--refill-at", "7200"]).unwrap();
-    assert!(long.stream_config().is_err());
+    assert!(long.stream_config(None).is_err());
 }
 
 #[test]
@@ -188,7 +191,7 @@ async fn the_media_route_streams_a_track_by_the_second() {
         bytes_per_second: BYTES_PER_SECOND,
     });
     let command = parse(&["media", "tone.mp3"]).unwrap();
-    let config = command.stream_config().unwrap();
+    let config = command.stream_config(Some(track.seconds() as u64)).unwrap();
     let app = media_router(&[track], |track| {
         let producer = Arc::new(move |stream| play(track.clone(), stream).boxed());
         Ok(fake_stream_route(config.clone(), producer))

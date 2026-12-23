@@ -22,13 +22,17 @@ What happens:
 
 1. pay fetches the URL unpaid and reads the `batch-settlement` offer that
    carries `extra.stream`.
-2. pay asks the wallet once to escrow the stream's budget (`--budget`,
-   default 0.10 USDC, never above `--yolo-upto` when that is set).
+2. When the server says how long the stream is, pay prints what all of it
+   costs. If that is more than the default budget of 0.10 USDC, pay asks
+   before playing; without a terminal to ask on, or with `--budget` set, it
+   plays up to the budget and says so. `--yolo-upto` is never exceeded. The
+   wallet then approves one escrow: the full price, or the budget if lower.
 3. A loopback proxy (the payer proxy's stream mode) serves the decoded bytes
    on `http://127.0.0.1:<port>/<token>`, where the token is 256 random bits.
-   The first `GET` opens the paid stream; a second one gets `409`, since a
-   replay would pay again.
-4. pay runs the player on that URL. Every refill is a voucher on the same
+   It serves one `GET`; a second one gets `409`, since a replay would pay
+   again.
+4. Once the payment channel is confirmed on chain and the first bytes are in,
+   pay runs the player on that URL. Every refill is a voucher on the same
    channel. When the player exits, pay stops the stream and prints what it
    cost.
 
@@ -42,13 +46,14 @@ the stream URL in curl's arguments for the local one.
 | Budget per stream | 10 USDC at most (`STREAM_BUDGET_MAX_BASE_UNITS`) |
 | Chunks per stream | the budget's worth, the offer's `maxChunks`, and 100,000 |
 | Signing one refill | 15 s |
-| First bytes after the player connects | 90 s |
+| Opening the channel, up to the first bytes | 5 min |
 | Bytes per proxied stream | 4 GiB |
 | Request bodies to the proxy | none accepted |
 
 ## Costs to know
 
-Each stream opens a new channel and escrows its whole budget up front. What
+Each stream opens a new channel and escrows its full price up front, or its
+budget when the price is higher or unknown. What
 the stream does not use stays in that channel. pay does not yet reuse an
 earlier stream's channel: the server may hold vouchers newer than the chain,
 and pay-kit's stream client does not yet resync a reused channel on open.
@@ -96,6 +101,6 @@ surfpool start --no-tui
 export PAY_RPC_URL=http://127.0.0.1:8899   # in both terminals
 ```
 
-On the hosted sandbox, expect a slow start: the channel open and the first
-voucher after it can take well over a minute, during which the player
-waits. On a local Surfpool, playback starts within seconds.
+On the hosted sandbox, expect a slow start: opening the channel can take a
+minute or two, and the player starts only after it. On a local Surfpool,
+playback starts within seconds.

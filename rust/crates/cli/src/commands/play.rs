@@ -13,7 +13,9 @@ use pay_core::client::stream::{
     ApprovedStream, STREAM_BUDGET_DEFAULT_BASE_UNITS, StreamBudget, StreamSummary,
 };
 
-use super::payer_proxy::stream::{StreamJob, StreamOutcome, StreamProxy, stream_to};
+use super::payer_proxy::stream::{
+    StreamJob, StreamOutcome, StreamProxy, open_before_playing, stream_to,
+};
 
 /// Stands for the loopback stream URL in `pay play`'s player command line.
 pub(crate) const URL_PLACEHOLDER: &str = "{url}";
@@ -23,12 +25,13 @@ const PLAYER_ARGS_MAX: usize = 256;
 
 /// Play a paid x402 metered stream in a known player.
 ///
-/// The budget is approved once and escrowed up front; what the stream does
-/// not use stays in the payment channel. pay's own flags go before the URL;
+/// The budget is approved once. The stream's full price, up to the budget, is
+/// escrowed up front; what it does not use stays in the payment channel. pay's own flags go before the URL;
 /// everything after it goes to the player.
 #[derive(Args)]
 pub struct PlayerCommand {
-    /// Most to spend on this stream, in USDC (default 0.10).
+    /// Most to spend on this stream, in USDC (default 0.10; pay asks before
+    /// going over it for a stream that costs more).
     #[arg(long, value_name = "AMOUNT", value_parser = crate::parse_stablecoin_cap)]
     pub budget: Option<u64>,
 
@@ -47,7 +50,8 @@ pub struct PlayerCommand {
 /// Example: `pay play https://host/song -- ffplay -nodisp -autoexit {url}`.
 #[derive(Args)]
 pub struct PlayCommand {
-    /// Most to spend on this stream, in USDC (default 0.10).
+    /// Most to spend on this stream, in USDC (default 0.10; pay asks before
+    /// going over it for a stream that costs more).
     #[arg(long, value_name = "AMOUNT", value_parser = crate::parse_stablecoin_cap)]
     pub budget: Option<u64>,
 
@@ -143,6 +147,7 @@ pub(crate) fn fetch_stream(
         .enable_all()
         .build()
         .map_err(|e| pay_core::Error::Config(format!("stream runtime: {e}")))?;
+    announce_opening(&stream);
     let result = rt.block_on(stream_to(paid_job(stream), tokio::io::stdout()));
     match result {
         Ok(summary) => {
@@ -180,21 +185,45 @@ pub(crate) fn reroute_curl(
 /// Probe `url`, then ask the wallet once for the stream's budget.
 fn open_paid_stream(
     url: &str,
-    budget: Option<u64>,
+    requested: Option<u64>,
     context: PaymentContext<'_>,
 ) -> pay_core::Result<ApprovedStream> {
-    let budget = StreamBudget::new(resolve_budget(budget, context.payment_cap)?)?;
+    let limit = resolve_budget(requested, context.payment_cap)?;
+    // Refuse an out-of-range budget before touching the network.
+    StreamBudget::new(limit)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| pay_core::Error::Config(format!("stream probe runtime: {e}")))?;
     let offer = rt.block_on(pay_core::client::stream::probe_stream(url))?;
-    let requirements = offer.requirements();
-    eprintln!(
-        "Metered stream: {} per chunk; budget {}.",
-        super::display_token_amount(&requirements.amount, &requirements.asset),
-        super::display_token_amount(&budget.base_units().to_string(), &requirements.asset),
-    );
+    let asset = offer.requirements().asset.clone();
+    let usd = |amount: u64| super::display_token_amount(&amount.to_string(), &asset);
+    let full_price = offer.full_price()?;
+    let choice = choose_budget(limit, full_price, |full| {
+        requested.is_none() && within_caps(full, context.payment_cap) && confirm_budget(&usd(full))
+    });
+    let per_chunk = super::display_token_amount(&offer.requirements().amount, &asset);
+    match (full_price, choice) {
+        (None, BudgetChoice::Covers(budget)) => {
+            eprintln!(
+                "Metered stream: {per_chunk} per chunk; budget {}.",
+                usd(budget)
+            );
+        }
+        (Some(full), BudgetChoice::Covers(_)) => {
+            eprintln!(
+                "Metered stream: {} for all of it ({per_chunk} per chunk).",
+                usd(full)
+            );
+        }
+        (full, BudgetChoice::StopsEarly(budget)) => eprintln!(
+            "Metered stream: {} for all of it, but the budget is {}: it will stop early. \
+             Pass --budget to hear the rest.",
+            usd(full.unwrap_or(budget)),
+            usd(budget),
+        ),
+    }
+    let budget = StreamBudget::new(choice.budget())?;
     ApprovedStream::approve(
         offer,
         budget,
@@ -216,8 +245,72 @@ fn resolve_budget(requested: Option<u64>, payment_cap: Option<u64>) -> pay_core:
     }
 }
 
+/// The budget a stream runs with, against what all of it costs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BudgetChoice {
+    /// Enough for the whole stream, or for one of unknown length.
+    Covers(u64),
+    /// The stream costs more: playback ends when this is spent.
+    StopsEarly(u64),
+}
+
+impl BudgetChoice {
+    fn budget(self) -> u64 {
+        match self {
+            Self::Covers(budget) | Self::StopsEarly(budget) => budget,
+        }
+    }
+}
+
+/// Settle the budget before paying: `limit`, or the full price when it is
+/// higher and `raise_to` agrees.
+fn choose_budget(
+    limit: u64,
+    full_price: Option<u64>,
+    raise_to: impl FnOnce(u64) -> bool,
+) -> BudgetChoice {
+    match full_price {
+        Some(full) if full > limit => {
+            if raise_to(full) {
+                BudgetChoice::Covers(full)
+            } else {
+                BudgetChoice::StopsEarly(limit)
+            }
+        }
+        _ => BudgetChoice::Covers(limit),
+    }
+}
+
+/// Whether pay may offer to raise the budget to `full` at all.
+fn within_caps(full: u64, payment_cap: Option<u64>) -> bool {
+    StreamBudget::new(full).is_ok() && payment_cap.is_none_or(|cap| full <= cap)
+}
+
+/// Ask a person whether to pay for the whole stream. No one to ask (a script,
+/// an agent) means no.
+fn confirm_budget(full: &str) -> bool {
+    let is_interactive = !crate::no_dna::is_agent()
+        && std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && std::io::IsTerminal::is_terminal(&std::io::stderr());
+    is_interactive
+        && dialoguer::Confirm::with_theme(&dialoguer::theme::ColorfulTheme::default())
+            .with_prompt(format!(
+                "All of it costs {full}, more than the default budget. Pay for all of it?"
+            ))
+            .default(true)
+            .interact()
+            .unwrap_or(false)
+}
+
 fn paid_job(stream: ApprovedStream) -> StreamJob {
     Box::new(move |mut pipe| async move { stream.run(&mut pipe).await }.boxed())
+}
+
+/// Tell the user why nothing plays yet.
+fn announce_opening(stream: &ApprovedStream) {
+    let escrow =
+        super::display_token_amount(&stream.budget().base_units().to_string(), stream.asset());
+    eprintln!("Opening the payment channel ({escrow} set aside); this can take a while…");
 }
 
 /// Serve the stream, run the player on it, stop the stream when it exits.
@@ -226,7 +319,16 @@ fn play(
     launch: impl FnOnce(&str) -> pay_core::Result<Launch>,
 ) -> pay_core::Result<i32> {
     let asset = stream.asset().to_string();
-    let proxy = StreamProxy::start(paid_job(stream))?;
+    // A player gives up on a source that stays silent, so it starts only once
+    // the channel is open and the first bytes are here.
+    announce_opening(&stream);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| pay_core::Error::Config(format!("stream runtime: {e}")))?;
+    let job = runtime.block_on(open_before_playing(paid_job(stream)))?;
+    eprintln!("Channel open; playing.");
+    let proxy = StreamProxy::start(job)?;
     let launch = match launch(&proxy.url) {
         Ok(launch) => launch,
         Err(error) => {
@@ -316,7 +418,7 @@ fn replace_url_arg(args: &[String], url: &str, local_url: &str) -> pay_core::Res
 
 fn describe_outcome(outcome: Option<&StreamOutcome>, asset: &str) -> String {
     match outcome {
-        None => "The player never opened the stream; nothing was paid.".to_string(),
+        None => "The player never opened the stream; at most its first chunk was paid.".to_string(),
         Some(StreamOutcome::Ended(summary)) => describe_summary(summary, asset),
         Some(StreamOutcome::Failed(error)) => format!("The stream failed: {error}"),
         Some(StreamOutcome::Closed) => "The stream stopped when the player closed it.".to_string(),
@@ -421,6 +523,32 @@ mod tests {
             parse(&["play", "https://host/song"]).is_err(),
             "a player is required"
         );
+    }
+
+    #[test]
+    fn a_stream_over_budget_is_raised_only_with_consent() {
+        let never = |_| panic!("nothing to ask");
+        assert_eq!(choose_budget(100, None, never), BudgetChoice::Covers(100));
+        assert_eq!(
+            choose_budget(100, Some(100), never),
+            BudgetChoice::Covers(100)
+        );
+        assert_eq!(
+            choose_budget(100, Some(105), |full| full == 105),
+            BudgetChoice::Covers(105)
+        );
+        assert_eq!(
+            choose_budget(100, Some(105), |_| false),
+            BudgetChoice::StopsEarly(100)
+        );
+    }
+
+    #[test]
+    fn the_budget_is_never_offered_above_a_cap() {
+        assert!(within_caps(105_000, None));
+        assert!(within_caps(105_000, Some(105_000)));
+        assert!(!within_caps(105_000, Some(100_000)));
+        assert!(!within_caps(u64::MAX, None), "above pay's own ceiling");
     }
 
     #[test]

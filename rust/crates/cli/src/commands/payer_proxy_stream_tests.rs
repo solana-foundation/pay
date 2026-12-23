@@ -101,7 +101,7 @@ async fn the_budget_stops_the_stream_before_the_next_chunk() {
     let error = result
         .expect_err("the third chunk is over budget")
         .to_string();
-    assert!(error.contains("MaxTotal"), "{error}");
+    assert!(error.contains("reached its budget"), "{error}");
     assert!(output.len() <= 2 * UNITS_PER_CHUNK as usize * UNIT_BYTES);
     assert_eq!(output, song[..output.len()], "a prefix, never other bytes");
 }
@@ -302,4 +302,49 @@ async fn a_closed_output_is_an_io_error_not_a_payment_failure() {
         matches!(&result, Err(pay_core::Error::Io(error)) if error.kind() == std::io::ErrorKind::BrokenPipe),
         "{result:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_opened_before_playing_loses_no_bytes() {
+    let (url, song) = song_server(7).await;
+    let job = tokio::time::timeout(TIMEOUT, open_before_playing(fake_job(url, generous())))
+        .await
+        .expect("the stream opens")
+        .expect("the stream is paid");
+    let mut output = Vec::new();
+    let summary = tokio::time::timeout(TIMEOUT, stream_to(job, &mut output))
+        .await
+        .expect("the stream finishes")
+        .expect("the stream succeeds");
+    assert_eq!(output, song);
+    assert_eq!(summary.end.unwrap().reason, EndReason::Complete);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_cannot_open_reports_its_own_error() {
+    let job: StreamJob = Box::new(|_writer| {
+        async { Err(pay_core::Error::Mpp("the open was refused".into())) }.boxed()
+    });
+    let Err(error) = open_before_playing(job).await else {
+        panic!("nothing to play");
+    };
+    assert!(
+        error.to_string().contains("the open was refused"),
+        "{error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_that_leaves_an_opened_stream_ends_it() {
+    let (url, _) = song_server(400).await;
+    let job = open_before_playing(fake_job(url, generous()))
+        .await
+        .unwrap();
+    let (writer, reader) = tokio::io::duplex(1024);
+    drop(reader);
+    let ended = tokio::time::timeout(TIMEOUT, job(writer)).await;
+    assert!(matches!(
+        ended.expect("ends promptly"),
+        Err(pay_core::Error::Io(_))
+    ));
 }

@@ -39,9 +39,14 @@ const PIPE_BYTES: usize = 256 * 1024;
 /// Largest read handed to the reader in one piece.
 const READ_CHUNK_BYTES: usize = 16 * 1024;
 
-/// Longest the proxy waits for the first decoded bytes: the probe, the paid
-/// open and a channel open on chain.
+/// Longest the proxy waits for the first decoded bytes. Short of the opening
+/// itself, which [`open_before_playing`] has already waited out.
 const FIRST_BYTES_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Longest [`open_before_playing`] waits for the paid open, its deposit to
+/// confirm on chain, and the first bytes. The hosted sandbox has taken two
+/// minutes; past this the server is not coming.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Most bytes one proxied stream may deliver. The budget bounds the spend;
 /// this bounds a server that streams far more than it charges for.
@@ -360,6 +365,54 @@ fn body_stream(
             }
         },
     )
+}
+
+/// Start `job` now and wait for its first bytes. Returns a job that delivers
+/// those bytes and the rest, for a player that is only launched afterwards.
+///
+/// The stream runs on the current runtime, which must outlive the returned
+/// job. Dropping that job closes the pipe, which ends the stream.
+pub(crate) async fn open_before_playing(job: StreamJob) -> pay_core::Result<StreamJob> {
+    let (writer, mut reader) = tokio::io::duplex(PIPE_BYTES);
+    let running = tokio::spawn(job(writer));
+    let mut first = vec![0u8; READ_CHUNK_BYTES];
+    let length = match tokio::time::timeout(OPEN_TIMEOUT, reader.read(&mut first)).await {
+        Ok(read) => read?,
+        Err(_) => {
+            running.abort();
+            return Err(pay_core::Error::Mpp(format!(
+                "the stream did not start within {} s; its payment channel may still open",
+                OPEN_TIMEOUT.as_secs()
+            )));
+        }
+    };
+    if length == 0 {
+        // The job is over: its own error says why.
+        let summary = joined(running.await)?;
+        let reason = summary.end.map(|end| format!(" ({:?})", end.reason));
+        return Err(pay_core::Error::Mpp(format!(
+            "the stream ended before any bytes{}",
+            reason.unwrap_or_default()
+        )));
+    }
+    first.truncate(length);
+    Ok(Box::new(move |mut pipe| {
+        let delivered = async move {
+            pipe.write_all(&first).await?;
+            pump(reader, pipe).await
+        };
+        Box::pin(async move {
+            // The reader going away ends the stream too; report that first.
+            delivered.await.map_err(pay_core::Error::Io)?;
+            joined(running.await)
+        })
+    }))
+}
+
+fn joined(
+    result: std::result::Result<pay_core::Result<StreamSummary>, tokio::task::JoinError>,
+) -> pay_core::Result<StreamSummary> {
+    result.map_err(|e| pay_core::Error::Mpp(format!("stream task: {e}")))?
 }
 
 /// Run `job` and copy its bytes to `output`, flushing every piece so a pipe
