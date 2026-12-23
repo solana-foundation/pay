@@ -1587,18 +1587,19 @@ fn buffered_response_limit(
     upto: Option<&UptoSettlementPlan>,
     session: Option<&UptoSettlementPlan>,
 ) -> usize {
-    if let Some(plan) = upto {
+    // A plan that prices from the response body is bounded by its parser; a
+    // session or upto charged per request only waits for the body to
+    // complete, so a multi-megabyte image is not refused as too large.
+    if let Some(plan) = upto.or(session) {
         return metering::upto_buffered_response_limit(
             &plan.metering,
             plan.variant_hint.as_deref(),
         );
     }
-    session
-        .map(|plan| metering::upto_response_body_limit(&plan.metering))
-        // Fixed-price upto and body-signing endpoints are buffered for
-        // completion or request preparation, not response metering. Allow
-        // their normal API responses up to the same bounded size as requests.
-        .unwrap_or(BUFFERED_REQUEST_BODY_LIMIT)
+    // Fixed-price upto and body-signing endpoints are buffered for
+    // completion or request preparation, not response metering. Allow
+    // their normal API responses up to the same bounded size as requests.
+    BUFFERED_REQUEST_BODY_LIMIT
 }
 
 fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
@@ -3133,6 +3134,24 @@ mod tests {
         assert_eq!(
             super::buffered_response_limit(None, None),
             super::BUFFERED_REQUEST_BODY_LIMIT
+        );
+        // A session follows the same rule: per-request prices only wait for
+        // the body, body-metered ones keep the parse bound.
+        let per_request = pay_core::server::metering::UptoSettlementPlan {
+            metering: serde_json::from_value(serde_json::json!({
+                "dimensions": [{
+                    "direction": "usage", "unit": "requests", "scale": 1,
+                    "tiers": [{"price_usd": 0.134}],
+                }],
+            }))
+            .unwrap(),
+            ..plan(serde_json::json!({"source": "response_header", "header": "x-usage"}))
+        };
+        let image_bytes = 6 * 1024 * 1024;
+        assert!(super::buffered_response_limit(None, Some(&per_request)) > image_bytes);
+        assert_eq!(
+            super::buffered_response_limit(None, Some(&body)),
+            1024 * 1024
         );
     }
 
