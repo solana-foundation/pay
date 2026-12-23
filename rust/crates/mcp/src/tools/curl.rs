@@ -718,6 +718,26 @@ fn text_body_to_content(text: String, files: Option<&LocalFiles>) -> Vec<Content
 /// handful; the cap bounds the work an adversarial body can cause.
 const MAX_EVENT_STREAM_EVENTS: usize = 10_000;
 
+/// Events carrying `data`, counted up to one past the cap.
+fn event_stream_events(text: &str) -> usize {
+    let mut events = 0_usize;
+    let mut in_event = false;
+    for line in text.lines().chain(std::iter::once("")) {
+        if line.is_empty() {
+            if in_event {
+                events += 1;
+                if events > MAX_EVENT_STREAM_EVENTS {
+                    return events;
+                }
+            }
+            in_event = false;
+        } else if line.starts_with("data:") {
+            in_event = true;
+        }
+    }
+    events
+}
+
 /// A body is an event stream when its first meaningful line is an SSE field.
 fn looks_like_event_stream(text: &str) -> bool {
     text.lines()
@@ -740,6 +760,11 @@ fn extract_media_from_event_stream(
     out: &mut Vec<ExtractedMedia>,
     files: Option<&LocalFiles>,
 ) -> Option<String> {
+    // Count first: extraction writes files, and a stream abandoned halfway
+    // would leave them behind with no path returned to the caller.
+    if event_stream_events(text) > MAX_EVENT_STREAM_EVENTS {
+        return None;
+    }
     let mut slimmed = String::with_capacity(text.len().min(MAX_TEXT_INLINE_BYTES));
     let mut data = String::new();
     let mut events = 0_usize;
@@ -750,9 +775,10 @@ fn extract_media_from_event_stream(
                 continue;
             }
             events += 1;
-            if events > MAX_EVENT_STREAM_EVENTS {
-                return None;
-            }
+            assert!(
+                events <= MAX_EVENT_STREAM_EVENTS,
+                "events were counted first"
+            );
             let payload = match serde_json::from_str::<Value>(&data) {
                 Ok(mut value) => {
                     extract_media_from_json(&mut value, out, files);
@@ -2786,8 +2812,12 @@ mod tests {
         let (_, b64) = media_b64(PNG_SIG, 9000);
         let mut body = "data: {}\n\n".repeat(MAX_EVENT_STREAM_EVENTS);
         body.push_str(&gemini_event_stream(&b64));
+        // The cap is checked before extraction, so no media (and therefore no
+        // file) is produced for a stream that is then returned as text.
+        let mut extracted = Vec::new();
+        assert!(extract_media_from_event_stream(&body, &mut extracted, local()).is_none());
+        assert!(extracted.is_empty());
         let content = text_body_to_content(body, local());
-        // Over the cap nothing is extracted; the body is capped as text instead.
         assert!(content.iter().all(|block| block.as_image().is_none()));
     }
 
