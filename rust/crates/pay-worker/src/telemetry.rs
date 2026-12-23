@@ -211,8 +211,10 @@ pub fn record_settle_sessions(metrics: &SettleSessionsMetrics) {
 pub struct CloseChannelsMetrics {
     pub outcome: RunOutcome,
     /// This fee payer's closed channels still holding rent when the run
-    /// started. Rising across runs means reclaim is stalled.
-    pub awaiting_reclaim: usize,
+    /// started, from automatic discovery only. Rising across runs means
+    /// reclaim is stalled.
+    pub awaiting_reclaim: Option<usize>,
+    /// Reclaims confirmed on-chain, not other close steps.
     pub reclaimed: usize,
     pub skipped: usize,
     pub failures: usize,
@@ -229,8 +231,14 @@ pub fn record_close_channels(metrics: &CloseChannelsMetrics) {
     if !metrics.outcome.ran() {
         return;
     }
+    if let Some(awaiting) = metrics.awaiting_reclaim {
+        tracing::info!(
+            gauge.pay_jobs_close_channels_awaiting_reclaim = awaiting as u64,
+            metric_group = "pay_jobs_close_channels",
+            "close-channels backlog",
+        );
+    }
     tracing::info!(
-        gauge.pay_jobs_close_channels_awaiting_reclaim = metrics.awaiting_reclaim as u64,
         gauge.pay_jobs_close_channels_reclaimed = metrics.reclaimed as u64,
         gauge.pay_jobs_close_channels_skipped = metrics.skipped as u64,
         gauge.pay_jobs_close_channels_failures = metrics.failures as u64,

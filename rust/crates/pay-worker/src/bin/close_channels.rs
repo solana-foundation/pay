@@ -327,15 +327,27 @@ async fn run() -> Result<CloseChannelsMetrics, JobError> {
             match store.get_channel(&address.to_string()).await {
                 Ok(state) => match channel::is_recorded_legacy(state.as_ref()) {
                     Ok(true) => {}
-                    Ok(false) | Err(_) => {
-                        // Settlement needs ownership; reclaiming rent does not,
-                        // but only this operator's rent is ours to reclaim.
-                        if v1_reclaimable.contains(address) {
-                            reclaim_only.push(*address);
-                        } else {
-                            skipped += 1;
-                            info!(channel = %address, "unowned channel whose rent is another operator's; skipping");
+                    Ok(false) => {
+                        // Settlement needs ownership; reclaiming rent does not.
+                        match reclaim_only_eligibility(
+                            v1_reclaimable.contains(address),
+                            state.as_ref().map(|state| state.sealed),
+                        ) {
+                            ReclaimOnly::Reclaim => reclaim_only.push(*address),
+                            ReclaimOnly::AnotherOperatorsRent => {
+                                skipped += 1;
+                                info!(channel = %address, "unowned channel whose rent is another operator's; skipping");
+                            }
+                            ReclaimOnly::AwaitingSealedRecord => {
+                                skipped += 1;
+                                info!(channel = %address, "distributed before its session record is sealed; reclaiming after settle-sessions records the close");
+                            }
                         }
+                        continue;
+                    }
+                    Err(error) => {
+                        skipped += 1;
+                        warn!(channel = %address, %error, "malformed session ownership; no reclamation plan");
                         continue;
                     }
                 },
@@ -347,8 +359,14 @@ async fn run() -> Result<CloseChannelsMetrics, JobError> {
             }
         }
         if session_store.is_none() {
-            skipped += 1;
-            warn!(channel = %address, "ownership eligibility unverified without Redis; no reclamation plan");
+            // Live runs refuse to start without Redis, so this is a dry run:
+            // preview the reclaim-only plans, which need no session record.
+            if v1_reclaimable.contains(address) {
+                reclaim_only.push(*address);
+            } else {
+                skipped += 1;
+                warn!(channel = %address, "ownership eligibility unverified without Redis; no reclamation plan");
+            }
             continue;
         }
         let lease = if let Some(redis_url) = redis_url.as_deref().filter(|_| !dry_run) {
@@ -476,6 +494,7 @@ async fn run() -> Result<CloseChannelsMetrics, JobError> {
         confirm_timeout,
     )
     .await;
+    let reclaimed = reclaim_outcome.acted;
     acted += reclaim_outcome.acted;
     hard_failures += reclaim_outcome.failures;
     for lease in reclaim_leases {
@@ -497,12 +516,38 @@ async fn run() -> Result<CloseChannelsMetrics, JobError> {
         } else {
             RunOutcome::from_failures(hard_failures)
         },
-        awaiting_reclaim,
-        reclaimed: acted,
+        // An operator's explicit list is maintenance, not a picture of the
+        // fee payer's backlog.
+        awaiting_reclaim: automatic_discovery.then_some(awaiting_reclaim),
+        reclaimed,
         skipped,
         failures: hard_failures,
         duration_seconds: 0.0,
     })
+}
+
+/// Whether a closed channel the legacy path may not settle can have its
+/// rent reclaimed without a session snapshot.
+#[derive(Debug, PartialEq, Eq)]
+enum ReclaimOnly {
+    Reclaim,
+    AnotherOperatorsRent,
+    /// The session record is not yet sealed: reclaiming now would remove the
+    /// account before settle-sessions records the close, leaving its row
+    /// unsealed for good.
+    AwaitingSealedRecord,
+}
+
+/// `record_sealed` is `None` when the channel has no session record, as for
+/// x402 `upto`, whose rent can be reclaimed as soon as it is distributed.
+fn reclaim_only_eligibility(rent_is_ours: bool, record_sealed: Option<bool>) -> ReclaimOnly {
+    if !rent_is_ours {
+        return ReclaimOnly::AnotherOperatorsRent;
+    }
+    match record_sealed {
+        None | Some(true) => ReclaimOnly::Reclaim,
+        Some(false) => ReclaimOnly::AwaitingSealedRecord,
+    }
 }
 
 enum ChannelOutcome {
@@ -1060,6 +1105,30 @@ fn redact(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reclaim_waits_for_a_bound_session_to_record_its_close() {
+        // x402 `upto` keeps no session record: reclaim once distributed.
+        assert_eq!(reclaim_only_eligibility(true, None), ReclaimOnly::Reclaim);
+        // A bound session already recorded as sealed is done.
+        assert_eq!(
+            reclaim_only_eligibility(true, Some(true)),
+            ReclaimOnly::Reclaim
+        );
+        // Distributed on-chain but not yet sealed in Redis: settle-sessions
+        // must record the close first, or the row stays unsealed for good.
+        assert_eq!(
+            reclaim_only_eligibility(true, Some(false)),
+            ReclaimOnly::AwaitingSealedRecord
+        );
+        // Another operator's rent is never ours, whatever the record says.
+        for record in [None, Some(true), Some(false)] {
+            assert_eq!(
+                reclaim_only_eligibility(false, record),
+                ReclaimOnly::AnotherOperatorsRent
+            );
+        }
+    }
 
     /// A sealed v1 channel with an empty distribution plan: `deposit` held,
     /// `settled` settled.
