@@ -1281,6 +1281,58 @@ mod tests {
         assert!(err.to_string().contains("amount"), "{err}");
     }
 
+    fn validate_with_replaced_transfer_account(account: usize) -> TransferBatchError {
+        let request = valid_request(&Pubkey::new_unique(), 1);
+        let chunk = validate_request(&request, &[coin()]).unwrap();
+        let (sponsor, fee_payer) = sponsor();
+        let settings = settings();
+        let networks = std::collections::HashMap::from([(
+            TransferNetwork::Localnet,
+            "http://localhost:1".to_string(),
+        )]);
+        let rpc = RpcClient::new(Duration::from_secs(1)).unwrap();
+        let runtime =
+            TransferBatchRuntime::resolve(&chunk, &rpc, &networks, &sponsor, &settings).unwrap();
+
+        let tx = unsigned_chunk_transaction(&chunk, &fee_payer, &settings);
+        assert!(validate_prepared_transaction(&chunk, &runtime, &tx).is_ok());
+
+        let mut tampered = tx.clone();
+        let solana_message::VersionedMessage::V0(message) = &mut tampered.message else {
+            panic!("expected a v0 transaction");
+        };
+        let transfer = message
+            .instructions
+            .iter()
+            .find(|ix| {
+                message.account_keys[ix.program_id_index as usize] == chunk.coin.token_program
+                    && ix.data.first() == Some(&TRANSFER_CHECKED_DISCRIMINATOR)
+            })
+            .expect("expected a TransferChecked instruction");
+        let key_index = transfer.accounts[account] as usize;
+        message.account_keys[key_index] = Pubkey::new_unique();
+
+        validate_prepared_transaction(&chunk, &runtime, &tampered).unwrap_err()
+    }
+
+    #[test]
+    fn validate_prepared_transaction_rejects_wrong_destination() {
+        let err = validate_with_replaced_transfer_account(2);
+        assert!(
+            matches!(&err, TransferBatchError::TransactionMismatch(reason) if reason.contains("destination")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn validate_prepared_transaction_rejects_wrong_mint() {
+        let err = validate_with_replaced_transfer_account(1);
+        assert!(
+            matches!(&err, TransferBatchError::TransactionMismatch(reason) if reason.contains("mint")),
+            "{err}"
+        );
+    }
+
     #[test]
     fn fee_reimbursement_base_units_rejects_non_positive_price() {
         assert!(fee_reimbursement_base_units(10_000, 0.0, 6).is_err());
