@@ -54,6 +54,9 @@ use pay_kit::x402::PAYMENT_RESPONSE_HEADER;
 use super::agent::translate;
 use crate::commands::server::inference::providers::Dialect;
 
+#[path = "payer_proxy_stream.rs"]
+pub(crate) mod stream;
+
 /// Request bodies are buffered so the paid retry can replay them; cap the
 /// buffer so a runaway client cannot exhaust memory.
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;

@@ -326,6 +326,10 @@ fn main() {
                 | Command::Wget(_)
                 | Command::Http(_)
                 | Command::Fetch(_)
+                | Command::Mpv(_)
+                | Command::Ffplay(_)
+                | Command::Vlc(_)
+                | Command::Play(_)
                 | Command::Acp(_)
                 | Command::Mcp(_)
         ) {

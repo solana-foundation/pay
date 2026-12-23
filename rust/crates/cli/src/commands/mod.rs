@@ -17,6 +17,7 @@ pub mod help;
 pub mod http;
 pub mod mcp;
 pub(crate) mod payer_proxy;
+pub mod play;
 pub mod qodercli;
 pub mod sell;
 pub mod send;
@@ -54,6 +55,14 @@ pub enum Command {
     Http(http::HttpCommand),
     /// Fetch a URL using the built-in HTTP client (no external tool required).
     Fetch(fetch::FetchCommand),
+    /// Play a paid x402 metered stream in mpv.
+    Mpv(play::PlayerCommand),
+    /// Play a paid x402 metered stream in ffplay.
+    Ffplay(play::PlayerCommand),
+    /// Play a paid x402 metered stream in VLC.
+    Vlc(play::PlayerCommand),
+    /// Play a paid x402 metered stream in any player: `pay play URL -- PLAYER {url}`.
+    Play(play::PlayCommand),
     /// Run an ACP agent harness with 402 payment support.
     Acp(acp::AcpCommand),
     /// Run Claude Code with 402 payment support.
@@ -171,6 +180,10 @@ impl Command {
             | Command::Wget(_)
             | Command::Http(_)
             | Command::Fetch(_)
+            | Command::Mpv(_)
+            | Command::Ffplay(_)
+            | Command::Vlc(_)
+            | Command::Play(_)
             | Command::Acp(_)
             | Command::Claude(_)
             | Command::Codex(_)
@@ -202,7 +215,11 @@ impl Command {
             Command::Curl(_) => ToolKind::Curl,
             Command::Wget(_) => ToolKind::Wget,
             Command::Http(_) => ToolKind::Http,
-            Command::Fetch(_) => ToolKind::Fetch,
+            Command::Fetch(_)
+            | Command::Mpv(_)
+            | Command::Ffplay(_)
+            | Command::Vlc(_)
+            | Command::Play(_) => ToolKind::Fetch,
             Command::Acp(_) => ToolKind::Acp,
             Command::Claude(_) => ToolKind::Claude,
             Command::Codex(_) => ToolKind::Codex,
@@ -257,6 +274,11 @@ impl Command {
         sandbox: bool,
         alternate_provider: bool,
     ) -> pay_core::Result<()> {
+        let payment_context = play::PaymentContext {
+            payment_cap,
+            network_override,
+            account_override,
+        };
         let pay_bin = std::env::current_exe()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| "pay".to_string());
@@ -324,6 +346,12 @@ impl Command {
                 alternate_provider,
             )?),
             Command::Acp(cmd) => std::process::exit(cmd.run(account_override, network_override)?),
+            Command::Mpv(cmd) => std::process::exit(cmd.run(play::Player::Mpv, payment_context)?),
+            Command::Ffplay(cmd) => {
+                std::process::exit(cmd.run(play::Player::Ffplay, payment_context)?)
+            }
+            Command::Vlc(cmd) => std::process::exit(cmd.run(play::Player::Vlc, payment_context)?),
+            Command::Play(cmd) => std::process::exit(cmd.run(payment_context)?),
             Command::Docs { command } => return command.run(),
             Command::Sell { command } => return command.run(),
             _ => {}
