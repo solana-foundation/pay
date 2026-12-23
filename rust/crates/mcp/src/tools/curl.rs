@@ -686,21 +686,93 @@ struct ExtractedMedia {
 /// remains is size-capped by [`text_content_capped`].
 fn text_body_to_content(text: String, files: Option<&LocalFiles>) -> Vec<Content> {
     let scan = files.is_some() || text.len() <= MAX_HOSTED_INLINE_BYTES;
-    if scan && let Ok(mut value) = serde_json::from_str::<Value>(&text) {
-        let mut extracted = Vec::new();
+    if !scan {
+        return vec![text_content_capped(text, files)];
+    }
+    let mut extracted = Vec::new();
+    let slimmed = if let Ok(mut value) = serde_json::from_str::<Value>(&text) {
         extract_media_from_json(&mut value, &mut extracted, files);
-        if !extracted.is_empty() {
-            let slimmed = serde_json::to_string(&value).unwrap_or(text);
+        serde_json::to_string(&value).ok()
+    } else if looks_like_event_stream(&text) {
+        // Streaming APIs (Gemini `?alt=sse`, OpenAI `stream: true`) send media
+        // inside one `data:` event; the body as a whole is not JSON.
+        extract_media_from_event_stream(&text, &mut extracted, files)
+    } else {
+        None
+    };
+    match slimmed {
+        Some(slimmed) if !extracted.is_empty() => {
             let mut content = vec![text_content_capped(slimmed, files)];
             for media in &extracted {
                 if let Some(block) = media_as_content_block(media) {
                     content.push(block);
                 }
             }
-            return content;
+            content
+        }
+        _ => vec![text_content_capped(text, files)],
+    }
+}
+
+/// Events parsed from one Server-Sent Events body. Image streams send a
+/// handful; the cap bounds the work an adversarial body can cause.
+const MAX_EVENT_STREAM_EVENTS: usize = 10_000;
+
+/// A body is an event stream when its first meaningful line is an SSE field.
+fn looks_like_event_stream(text: &str) -> bool {
+    text.lines()
+        .map(str::trim_start)
+        .find(|line| !line.is_empty())
+        .is_some_and(|line| {
+            line.starts_with("data:")
+                || line.starts_with("event:")
+                || line.starts_with("id:")
+                || line.starts_with("retry:")
+                || line.starts_with(':')
+        })
+}
+
+/// Extract media from each event's JSON `data` and return the stream with
+/// the media replaced by placeholders, or `None` when no event carried media
+/// or the stream is longer than [`MAX_EVENT_STREAM_EVENTS`].
+fn extract_media_from_event_stream(
+    text: &str,
+    out: &mut Vec<ExtractedMedia>,
+    files: Option<&LocalFiles>,
+) -> Option<String> {
+    let mut slimmed = String::with_capacity(text.len().min(MAX_TEXT_INLINE_BYTES));
+    let mut data = String::new();
+    let mut events = 0_usize;
+    // A trailing empty line ends the last event even without one in the body.
+    for line in text.lines().chain(std::iter::once("")) {
+        if line.is_empty() {
+            if data.is_empty() {
+                continue;
+            }
+            events += 1;
+            if events > MAX_EVENT_STREAM_EVENTS {
+                return None;
+            }
+            let payload = match serde_json::from_str::<Value>(&data) {
+                Ok(mut value) => {
+                    extract_media_from_json(&mut value, out, files);
+                    serde_json::to_string(&value).unwrap_or_else(|_| data.clone())
+                }
+                Err(_) => data.clone(),
+            };
+            slimmed.push_str("data: ");
+            slimmed.push_str(&payload);
+            slimmed.push_str("\n\n");
+            data.clear();
+        } else if let Some(value) = line.strip_prefix("data:") {
+            // The spec joins multi-line data with newlines and strips one space.
+            if !data.is_empty() {
+                data.push('\n');
+            }
+            data.push_str(value.strip_prefix(' ').unwrap_or(value));
         }
     }
-    vec![text_content_capped(text, files)]
+    Some(slimmed)
 }
 
 /// Surface extracted media as a native MCP content block.
@@ -2628,6 +2700,95 @@ mod tests {
         let path = path_from_placeholder(&text);
         assert_eq!(std::fs::read(&path).expect("file on disk"), raw);
         let _ = std::fs::remove_file(path);
+    }
+
+    /// A Gemini `?alt=sse` body: text, then the image, then usage.
+    fn gemini_event_stream(b64: &str) -> String {
+        let events = [
+            serde_json::json!({ "candidates": [{ "content": { "parts": [{ "text": "Here is the comic." }] } }] }),
+            serde_json::json!({ "candidates": [{ "content": { "parts": [
+                { "inlineData": { "mimeType": "image/png", "data": b64 } }
+            ] } }] }),
+            serde_json::json!({ "usageMetadata": { "candidatesTokenCount": 1120 } }),
+        ];
+        events
+            .iter()
+            .map(|event| format!("data: {event}\r\n\r\n"))
+            .collect()
+    }
+
+    #[test]
+    fn event_stream_image_is_extracted_locally() {
+        let (raw, b64) = media_b64(PNG_SIG, 9000);
+        let content = text_body_to_content(gemini_event_stream(&b64), local());
+
+        assert_eq!(content.len(), 2);
+        let text = content[0].as_text().expect("text").text.clone();
+        assert!(!text.contains(&b64), "raw base64 removed from the stream");
+        // The other events survive, so the text and usage stay readable.
+        assert!(text.contains("Here is the comic.") && text.contains("candidatesTokenCount"));
+        assert_eq!(text.matches("data: ").count(), 3);
+
+        let image = content[1].as_image().expect("image block");
+        assert_eq!(image.mime_type, "image/png");
+        assert_eq!(general_purpose::STANDARD.decode(&image.data).unwrap(), raw);
+        let path = path_from_placeholder(&text);
+        assert_eq!(std::fs::read(&path).expect("file on disk"), raw);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn event_stream_image_is_inlined_when_hosted() {
+        let (raw, b64) = media_b64(PNG_SIG, 9000);
+        let content = text_body_to_content(gemini_event_stream(&b64), None);
+
+        // Hosted writes no file but still hands the model the image.
+        assert_eq!(content.len(), 2);
+        let image = content[1].as_image().expect("image block");
+        assert_eq!(general_purpose::STANDARD.decode(&image.data).unwrap(), raw);
+        assert!(!content[0].as_text().expect("text").text.contains(&b64));
+    }
+
+    #[test]
+    fn event_stream_joins_multi_line_data() {
+        let (raw, b64) = media_b64(PNG_SIG, 9000);
+        let event = serde_json::json!({ "inlineData": { "mimeType": "image/png", "data": b64 } });
+        let pretty = serde_json::to_string_pretty(&event).unwrap();
+        // One event whose JSON spans several `data:` lines, as the spec allows.
+        let body: String = pretty
+            .lines()
+            .map(|line| format!("data:{line}\n"))
+            .collect();
+        let content = text_body_to_content(format!(": keep-alive\n{body}\n"), None);
+        let image = content[1].as_image().expect("image block");
+        assert_eq!(general_purpose::STANDARD.decode(&image.data).unwrap(), raw);
+    }
+
+    #[test]
+    fn event_stream_without_media_is_returned_unchanged() {
+        let body = "data: {\"text\": \"hello\"}\n\ndata: [DONE]\n\n".to_string();
+        let content = text_body_to_content(body.clone(), local());
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0].as_text().expect("text").text, body);
+    }
+
+    #[test]
+    fn plain_text_mentioning_data_is_not_an_event_stream() {
+        assert!(!looks_like_event_stream(
+            "The data: field below matters\ndata: no"
+        ));
+        assert!(looks_like_event_stream("\n\nevent: message\ndata: {}\n\n"));
+        assert!(looks_like_event_stream(": comment\n"));
+    }
+
+    #[test]
+    fn event_stream_over_the_event_cap_is_left_as_text() {
+        let (_, b64) = media_b64(PNG_SIG, 9000);
+        let mut body = "data: {}\n\n".repeat(MAX_EVENT_STREAM_EVENTS);
+        body.push_str(&gemini_event_stream(&b64));
+        let content = text_body_to_content(body, local());
+        // Over the cap nothing is extracted; the body is capped as text instead.
+        assert!(content.iter().all(|block| block.as_image().is_none()));
     }
 
     #[test]
