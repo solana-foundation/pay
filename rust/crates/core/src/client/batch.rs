@@ -785,6 +785,7 @@ mod tests {
             pay_to: pay_to.to_string(),
             max_timeout_seconds: 300,
             extra: BatchExtra {
+                stream: None,
                 payment_flow: None,
                 fee_payer: fee_payer.to_string(),
                 receiver_authorizer: Some(pay_to.to_string()),
