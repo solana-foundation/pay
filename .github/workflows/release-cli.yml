@@ -65,7 +65,7 @@ jobs:
           version: 10
       - uses: actions/setup-node@v4
         with:
-          node-version: lts/*
+          node-version: 26.15.1
       - name: Build PDB frontend
         run: cd ../web-ui && pnpm install --frozen-lockfile && pnpm build
       - name: Package PDB frontend
@@ -133,7 +133,7 @@ jobs:
           version: 10
       - uses: actions/setup-node@v4
         with:
-          node-version: lts/*
+          node-version: 26.15.1
       - name: Build PDB frontend
         run: cd ../web-ui && pnpm install --frozen-lockfile && pnpm build
 
