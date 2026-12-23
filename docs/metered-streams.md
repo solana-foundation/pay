@@ -55,43 +55,47 @@ and pay-kit's stream client does not yet resync a reused channel on open.
 
 ## Serving a stream
 
-`pay gate` cannot host a metered stream yet: its routes answer one request
-with one response, and a stream needs a long-lived SSE response plus refill
-requests on the same path. Run pay-kit's example server instead (pay-kit
-branch `feat/x402-metered-streaming`):
+`pay gate media` sells local audio by the second:
 
 ```sh
-ffmpeg -f lavfi -i "sine=frequency=440:duration=12" -ac 2 -ar 44100 -b:a 128k /tmp/tone.mp3
-export MPP_OPERATOR_KEY="$(cat operator.json)"   # 64-byte keypair JSON
-export MPP_SECRET_KEY="$(openssl rand -hex 32)"
-export STREAM_PAY_TO=<receiver address> STREAM_NETWORK=devnet
-export STREAM_RPC_URL=http://127.0.0.1:18899 STREAM_BIND=127.0.0.1:4570
-cargo run -p solana-pay-kit --example axum_stream_song --features axum -- /tmp/tone.mp3
+pay --sandbox gate media ~/Music/song.m4a       # in one terminal
+pay --sandbox mpv http://127.0.0.1:4570/song    # in another
 ```
 
-It sells the MP3 at 0.001 USDC per 2-second chunk and paces delivery at
-1.25 times real time.
+Pass files or directories (one level). Each track gets a path from its file
+name, printed at startup; `GET /` lists them for free. Options:
 
-## Local demo on Surfpool
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--price` | `0.001` | USDC per chunk, at most 1 |
+| `--per` | `2s` | seconds of audio per chunk, at most one hour |
+| `--refill-at` | `1s` | when the next chunk is offered; at least half of `--per` |
+| `--bind` | `127.0.0.1:4570` | address to serve on |
+
+Tracks are served as constant-bitrate MP3, so a second is a fixed number of
+bytes. An `.mp3` is served as is, minus its ID3 tag. Any other audio file
+(`.m4a`, `.aac`, `.flac`, `.wav`, `.ogg`, ...) is transcoded once at startup
+to a 128 kbps MP3 with `ffmpeg`, which must be on `PATH`; without it, convert
+the file yourself with `ffmpeg -i song.m4a -b:a 128k song.mp3`.
+
+Delivery is paced at 1.25 times real time, and a background task claims and
+settles vouchers every 30 seconds. Like `pay gate inference`'s pricing, the
+gate charges on localnet only for now and refuses to start without
+`--sandbox`. Its operator is the sandbox gateway wallet, funded on Surfpool
+and paid into directly.
+
+## Sandbox setup
+
+`--sandbox` points both commands at the hosted Surfpool sandbox
+(`https://402.surfnet.dev:8899`) and funds both wallets there. To run
+everything locally instead, start a Surfpool (it forks mainnet) and point
+both terminals at it:
 
 ```sh
-surfpool start --network devnet --no-tui --port 18899
+surfpool start --no-tui
+export PAY_RPC_URL=http://127.0.0.1:8899   # in both terminals
 ```
 
-Give the operator and receiver SOL and an empty devnet USDC account with
-`surfnet_setAccount` and `surfnet_setTokenAccount`
-(mint `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU`). Then:
-
-```sh
-export PAY_RPC_URL=http://127.0.0.1:18899
-pay --sandbox fetch --stream http://127.0.0.1:4570/song > /dev/null
-pay --sandbox whoami                 # the localnet wallet the first run created
-# fund that wallet with SOL and devnet USDC with the same cheatcodes
-pay --sandbox mpv http://127.0.0.1:4570/song
-pay --sandbox fetch --stream http://127.0.0.1:4570/song | ffplay -nodisp -autoexit -
-```
-
-The offer's Surfpool blockhash routes the payment to `localnet`, where
-`--sandbox` creates a wallet on first use. It funds that wallet with mainnet
-USDC only, so on a devnet fork the first stream fails at the channel open
-until the wallet holds devnet USDC.
+On the hosted sandbox, expect a slow start: the channel open and the first
+voucher after it can take well over a minute, during which the player
+waits. On a local Surfpool, playback starts within seconds.
