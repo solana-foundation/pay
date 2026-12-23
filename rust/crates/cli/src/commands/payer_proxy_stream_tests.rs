@@ -1,37 +1,21 @@
 //! Stream proxy tests, end to end against an in-process pay-kit metered
-//! stream server: pay-kit's real [`MeteredStream`] controller and refill
-//! handler, with a fake chunk scheme and payer so no chain is needed.
+//! stream server (see [`crate::commands::stream_test_support`]).
 
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use async_trait::async_trait;
-use axum::body::Body;
-use axum::extract::{Request, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
-use axum::response::{IntoResponse, Response};
-use base64::Engine as _;
+use axum::http::{StatusCode, header};
 use futures_util::FutureExt as _;
-use pay_kit::x402::client::stream::{StreamLimits, StreamPayer};
-use pay_kit::x402::protocol::stream::{
-    EndReason, OfferedRequirements, PAYMENT_STREAM_HEADER, PaymentFlow, PaymentRequiredFrame,
-    PaymentResponseFrame, StreamOffer,
-};
-use pay_kit::x402::server::stream::{
-    ChunkRejection, ChunkScheme, ChunkSettlement, InMemoryStreamRegistry, MeteredStream,
-    PaymentInspection, RefillRequest, SendStatus, StreamConfig, StreamOpen, StreamRegistry,
-    VerifiedChunk, handle_refill,
-};
-use pay_kit::x402::{Error, PAYMENT_REQUIRED_HEADER, PAYMENT_SIGNATURE_HEADER};
-use serde_json::json;
+use pay_kit::x402::client::stream::StreamLimits;
+use pay_kit::x402::protocol::stream::EndReason;
+use pay_kit::x402::server::stream::{MeteredStream, SendStatus, StreamConfig};
 use tokio::io::AsyncWrite;
 
 use super::*;
+use crate::commands::stream_test_support::{FakePayer, FakeScheme, fake_stream_route, serve_app};
 
-const PRICE: &str = "1000";
-const PAYER: &str = "payer";
 /// Bytes per metered unit (one "second") the test server sends.
 const UNIT_BYTES: usize = 3_000;
 const UNITS_PER_CHUNK: u64 = 2;
@@ -44,163 +28,6 @@ fn song(units: usize) -> Vec<u8> {
     bytes
 }
 
-fn requirements() -> OfferedRequirements {
-    serde_json::from_value(json!({
-        "scheme": "batch-settlement", "network": "solana:devnet", "amount": PRICE,
-        "asset": "mint", "payTo": "receiver", "maxTimeoutSeconds": 300, "extra": {},
-    }))
-    .unwrap()
-}
-
-/// Accepts every payment; each grant is its chunk number.
-struct FakeScheme;
-
-#[async_trait]
-impl ChunkScheme for FakeScheme {
-    type Grant = u64;
-
-    fn payment_flow(&self) -> PaymentFlow {
-        PaymentFlow::Authorization
-    }
-
-    fn inspect(&self, header: &str) -> Result<PaymentInspection, Error> {
-        let value: serde_json::Value =
-            serde_json::from_str(header).map_err(|e| Error::Other(e.to_string()))?;
-        Ok(PaymentInspection {
-            accepted: serde_json::from_value(value["accepted"].clone())
-                .map_err(|e| Error::Other(e.to_string()))?,
-            claimed_payer: None,
-        })
-    }
-
-    async fn offer(
-        &self,
-        stream: &StreamOffer,
-        _resource: Option<&str>,
-        failure: Option<(&str, &Error)>,
-    ) -> Result<PaymentRequiredFrame, Error> {
-        let mut accepted = requirements();
-        stream.write_to_extra(&mut accepted.extra)?;
-        Ok(PaymentRequiredFrame {
-            x402_version: 2,
-            resource: None,
-            accepts: vec![accepted],
-            error: failure.map(|(_, error)| error.to_string()),
-        })
-    }
-
-    async fn verify(&self, header: &str) -> Result<VerifiedChunk<u64>, ChunkRejection> {
-        let inspection = self.inspect(header).map_err(ChunkRejection::Final)?;
-        let chunk = StreamOffer::from_extra(&inspection.accepted.extra)
-            .ok()
-            .flatten()
-            .map_or(1, |offer| offer.chunk());
-        Ok(VerifiedChunk {
-            grant: chunk,
-            payer: PAYER.into(),
-        })
-    }
-
-    async fn settle(&self, grant: u64) -> ChunkSettlement {
-        ChunkSettlement::Settled {
-            response: json!({"success": true, "chunk": grant}),
-            charged: PRICE.parse().unwrap(),
-        }
-    }
-
-    async fn cancel(&self, _grant: u64) {}
-}
-
-/// Pays with a header naming the first offered entry.
-struct FakePayer;
-
-#[async_trait]
-impl StreamPayer for FakePayer {
-    async fn pay_open(
-        &mut self,
-        offer: &PaymentRequiredFrame,
-    ) -> Result<(String, OfferedRequirements), Error> {
-        let accepted = offer.accepts[0].clone();
-        Ok((json!({"accepted": accepted}).to_string(), accepted))
-    }
-
-    async fn pay_refill(
-        &mut self,
-        _chunk: u64,
-        offer: &PaymentRequiredFrame,
-    ) -> Result<String, Error> {
-        Ok(json!({"accepted": offer.accepts[0]}).to_string())
-    }
-
-    fn apply_receipt(&mut self, _receipt: &PaymentResponseFrame) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn abandon(&mut self, _chunk: u64) {}
-}
-
-/// The server half: the same open/refill dispatch as pay-kit's
-/// `paid_batch_stream`, over [`FakeScheme`].
-struct SongServer {
-    scheme: Arc<FakeScheme>,
-    registry: Arc<dyn StreamRegistry<u64>>,
-    config: StreamConfig,
-    song: Arc<Vec<u8>>,
-}
-
-async fn serve_song(State(server): State<Arc<SongServer>>, request: Request) -> Response {
-    let payment = request
-        .headers()
-        .get(PAYMENT_SIGNATURE_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let Some(payment) = payment else {
-        let open = server.config.open_offer().unwrap();
-        let frame = server.scheme.offer(&open, None, None).await.unwrap();
-        let encoded =
-            base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&frame).unwrap());
-        let mut response = StatusCode::PAYMENT_REQUIRED.into_response();
-        response.headers_mut().insert(
-            PAYMENT_REQUIRED_HEADER,
-            HeaderValue::from_str(&encoded).unwrap(),
-        );
-        return response;
-    };
-    if request.method() == Method::POST {
-        let refill = RefillRequest {
-            registry: server.registry.clone(),
-            scheme: server.scheme.clone(),
-            payment_header: payment,
-        };
-        let outcome = handle_refill(refill)
-            .await
-            .expect("refills name an open stream");
-        return StatusCode::from_u16(outcome.http_status())
-            .unwrap()
-            .into_response();
-    }
-    assert!(request.headers().contains_key(PAYMENT_STREAM_HEADER));
-    let first_chunk = server.scheme.verify(&payment).await.unwrap();
-    let accepted = server.scheme.inspect(&payment).unwrap().accepted;
-    let (stream, frames) = MeteredStream::open(StreamOpen {
-        scheme: server.scheme.clone(),
-        registry: server.registry.clone(),
-        config: server.config.clone(),
-        first_chunk,
-        accepted,
-        resource: None,
-    })
-    .await
-    .unwrap();
-    tokio::spawn(produce(server.song.clone(), stream));
-    let mut response = Response::new(Body::from_stream(Frames(frames)));
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/event-stream"),
-    );
-    response
-}
-
 async fn produce(song: Arc<Vec<u8>>, mut stream: MeteredStream<FakeScheme>) {
     for second in song.chunks(UNIT_BYTES) {
         match stream.send_bytes(second, 1).await {
@@ -211,32 +38,17 @@ async fn produce(song: Arc<Vec<u8>>, mut stream: MeteredStream<FakeScheme>) {
     stream.end().await;
 }
 
-struct Frames(tokio::sync::mpsc::Receiver<String>);
-
-impl futures_util::Stream for Frames {
-    type Item = Result<String, std::convert::Infallible>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.0.poll_recv(cx).map(|frame| frame.map(Ok))
-    }
-}
-
 /// Serve a `units`-second song; returns its URL and bytes.
 async fn song_server(units: usize) -> (String, Vec<u8>) {
-    let song = song(units);
-    let server = Arc::new(SongServer {
-        scheme: Arc::new(FakeScheme),
-        registry: Arc::new(InMemoryStreamRegistry::new()),
-        config: StreamConfig::new(Some("second".into()), UNITS_PER_CHUNK, None, Some(1)).unwrap(),
-        song: Arc::new(song.clone()),
-    });
-    let app = axum::Router::new()
-        .route("/song", axum::routing::any(serve_song))
-        .with_state(server);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await });
-    (format!("http://{addr}/song"), song)
+    let song = Arc::new(song(units));
+    let config = StreamConfig::new(Some("second".into()), UNITS_PER_CHUNK, None, Some(1)).unwrap();
+    let producer = {
+        let song = song.clone();
+        Arc::new(move |stream| produce(song.clone(), stream).boxed())
+    };
+    let app = axum::Router::new().route("/song", fake_stream_route(config, producer));
+    let base = serve_app(app).await;
+    (format!("{base}/song"), song.as_ref().clone())
 }
 
 fn fake_job(url: String, limits: StreamLimits) -> StreamJob {

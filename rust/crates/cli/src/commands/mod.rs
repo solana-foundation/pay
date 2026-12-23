@@ -24,6 +24,8 @@ pub mod send;
 pub mod server;
 pub mod setup;
 pub mod skills;
+#[cfg(test)]
+pub(crate) mod stream_test_support;
 pub mod subscriptions;
 pub mod topup;
 pub mod wget;
