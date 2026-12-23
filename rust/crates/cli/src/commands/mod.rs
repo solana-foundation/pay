@@ -370,6 +370,9 @@ impl Command {
                 pay_core::run_httpie(&cmd.args, network_override, account_override)?,
                 Tool::Http(&cmd.args),
             ),
+            Command::Fetch(cmd) if cmd.stream => {
+                return play::fetch_stream(&cmd.url, cmd.budget, payment_context);
+            }
             Command::Fetch(cmd) => {
                 let prepared = cmd.prepare()?;
                 if prepared.body.is_some() && prepared.validation_body.is_none() {

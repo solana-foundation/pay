@@ -25,7 +25,7 @@ use axum::routing::any;
 use futures_util::future::BoxFuture;
 use pay_core::client::stream::StreamSummary;
 use rand::RngCore as _;
-use tokio::io::{AsyncReadExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 
 use super::serve_loopback;
 
@@ -360,6 +360,53 @@ fn body_stream(
             }
         },
     )
+}
+
+/// Run `job` and copy its bytes to `output`, flushing every piece so a pipe
+/// reader (`pay fetch --stream URL | ffplay -`) plays as bytes arrive.
+pub(crate) async fn stream_to<W>(job: StreamJob, output: W) -> pay_core::Result<StreamSummary>
+where
+    W: AsyncWrite + Unpin,
+{
+    let (writer, reader) = tokio::io::duplex(PIPE_BYTES);
+    let (streamed, pumped) = tokio::join!(job(writer), pump(reader, output));
+    match (streamed, pumped) {
+        (Ok(summary), Ok(_)) => Ok(summary),
+        (Ok(_), Err(error)) => Err(pay_core::Error::Io(error)),
+        // A closed output makes the stream fail on its next write; report
+        // the output's error, which says why.
+        (Err(_), Err(error)) => Err(pay_core::Error::Io(error)),
+        (Err(error), Ok(_)) => Err(error),
+    }
+}
+
+/// Copy `reader` to `writer` until end of stream, flushing after each piece.
+/// Returns the bytes copied.
+pub(crate) async fn pump<R, W>(mut reader: R, mut writer: W) -> std::io::Result<u64>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buffer = vec![0u8; READ_CHUNK_BYTES];
+    let mut copied: u64 = 0;
+    loop {
+        let remaining = STREAM_BYTES_MAX.saturating_sub(copied);
+        if remaining == 0 {
+            return Err(std::io::Error::other(format!(
+                "the stream reached {STREAM_BYTES_MAX} bytes"
+            )));
+        }
+        let piece = piece_bytes(remaining);
+        let length = reader.read(&mut buffer[..piece]).await?;
+        if length == 0 {
+            writer.flush().await?;
+            return Ok(copied);
+        }
+        writer.write_all(&buffer[..length]).await?;
+        writer.flush().await?;
+        copied += length as u64;
+        assert!(copied <= STREAM_BYTES_MAX);
+    }
 }
 
 /// The next read's size: a full piece, or what is left under the cap.

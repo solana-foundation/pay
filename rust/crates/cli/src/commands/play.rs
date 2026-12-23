@@ -4,7 +4,7 @@
 //! `pay play <url> -- <player> {url} [args]` approve the stream's budget once,
 //! serve the stream's decoded bytes on a loopback URL (the payer proxy's
 //! stream mode), run the player on that URL, and stop the stream when the
-//! player exits.
+//! player exits. `pay fetch --stream` reuses the same pieces.
 
 use clap::Args;
 use futures_util::FutureExt as _;
@@ -12,7 +12,7 @@ use pay_core::client::stream::{
     ApprovedStream, STREAM_BUDGET_DEFAULT_BASE_UNITS, StreamBudget, StreamSummary,
 };
 
-use super::payer_proxy::stream::{StreamJob, StreamOutcome, StreamProxy};
+use super::payer_proxy::stream::{StreamJob, StreamOutcome, StreamProxy, stream_to};
 
 /// Stands for the loopback stream URL in `pay play`'s player command line.
 pub(crate) const URL_PLACEHOLDER: &str = "{url}";
@@ -127,6 +127,33 @@ impl PlayCommand {
         command_launch(&self.command, URL_PLACEHOLDER)?;
         let stream = open_paid_stream(&self.url, self.budget, context)?;
         play(stream, |local| command_launch(&self.command, local))
+    }
+}
+
+/// `pay fetch --stream`: write the decoded stream to stdout as it arrives.
+pub(crate) fn fetch_stream(
+    url: &str,
+    budget: Option<u64>,
+    context: PaymentContext<'_>,
+) -> pay_core::Result<()> {
+    let stream = open_paid_stream(url, budget, context)?;
+    let asset = stream.asset().to_string();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| pay_core::Error::Config(format!("stream runtime: {e}")))?;
+    let result = rt.block_on(stream_to(paid_job(stream), tokio::io::stdout()));
+    match result {
+        Ok(summary) => {
+            eprintln!("{}", describe_summary(&summary, &asset));
+            Ok(())
+        }
+        // The reader of a pipe quit (`| ffplay -` closed): a normal stop.
+        Err(pay_core::Error::Io(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+            eprintln!("The stream stopped when its output closed.");
+            Ok(())
+        }
+        Err(error) => Err(error),
     }
 }
 

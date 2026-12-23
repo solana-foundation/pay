@@ -26,6 +26,7 @@ use pay_kit::x402::server::stream::{
 };
 use pay_kit::x402::{Error, PAYMENT_REQUIRED_HEADER, PAYMENT_SIGNATURE_HEADER};
 use serde_json::json;
+use tokio::io::AsyncWrite;
 
 use super::*;
 
@@ -255,6 +256,91 @@ fn generous() -> StreamLimits {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn fetch_stream_writes_every_paid_byte_in_order() {
+    let (url, song) = song_server(7).await;
+    let mut output = Vec::new();
+    let summary = tokio::time::timeout(TIMEOUT, stream_to(fake_job(url, generous()), &mut output))
+        .await
+        .expect("the stream finishes")
+        .expect("the stream succeeds");
+    assert_eq!(output, song);
+    let end = summary.end.clone().expect("the server ended the stream");
+    assert_eq!(end.reason, EndReason::Complete);
+    // Seven seconds at two per chunk: four chunks, one paid on open.
+    assert_eq!(end.chunks_purchased, 4);
+    assert_eq!(end.total_charged, "4000");
+    // A chunk prefetched at refillAt in the last chunk is paid, then
+    // cancelled at zero charge when the song ends first.
+    assert!((4..=5).contains(&summary.payments_sent), "{summary:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_budget_stops_the_stream_before_the_next_chunk() {
+    let (url, song) = song_server(7).await;
+    let limits = StreamLimits {
+        max_chunks: Some(100),
+        max_total: Some(2_000),
+    };
+    let mut output = Vec::new();
+    let result = tokio::time::timeout(TIMEOUT, stream_to(fake_job(url, limits), &mut output))
+        .await
+        .expect("the stream stops");
+    let error = result
+        .expect_err("the third chunk is over budget")
+        .to_string();
+    assert!(error.contains("MaxTotal"), "{error}");
+    assert!(output.len() <= 2 * UNITS_PER_CHUNK as usize * UNIT_BYTES);
+    assert_eq!(output, song[..output.len()], "a prefix, never other bytes");
+}
+
+/// Counts flushes, to show every piece reaches the pipe immediately.
+#[derive(Default)]
+struct FlushCounter {
+    written: Vec<u8>,
+    flushes: usize,
+}
+
+impl AsyncWrite for FlushCounter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.written.extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.flushes += 1;
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn pump_flushes_every_piece() {
+    let (mut writer, reader) = tokio::io::duplex(64);
+    let mut output = FlushCounter::default();
+    let pumping = pump(reader, &mut output);
+    let writing = async move {
+        for piece in [b"abc".as_slice(), b"def", b"ghi"] {
+            writer.write_all(piece).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+    };
+    let (copied, ()) = tokio::join!(pumping, writing);
+    assert_eq!(copied.unwrap(), 9);
+    assert_eq!(output.written, b"abcdefghi");
+    assert!(
+        output.flushes >= 2,
+        "flushed per piece, not once at the end"
+    );
+}
+
 #[test]
 fn tokens_are_random_and_compared_exactly() {
     let token = ProxyToken::generate();
@@ -389,5 +475,19 @@ async fn stopping_an_unrequested_proxy_returns_at_once_and_retires_the_stream() 
         late.status(),
         StatusCode::CONFLICT,
         "a stopped proxy never pays"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_output_is_an_io_error_not_a_payment_failure() {
+    let (url, _song) = song_server(400).await;
+    let (output, reader) = tokio::io::duplex(1024);
+    drop(reader);
+    let result = tokio::time::timeout(TIMEOUT, stream_to(fake_job(url, generous()), output))
+        .await
+        .expect("the stream stops");
+    assert!(
+        matches!(&result, Err(pay_core::Error::Io(error)) if error.kind() == std::io::ErrorKind::BrokenPipe),
+        "{result:?}"
     );
 }
