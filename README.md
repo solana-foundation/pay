@@ -220,7 +220,7 @@ just test    # all tests
 just lint    # clippy (warnings = errors)
 ```
 
-We welcome contributions — check [open issues](https://github.com/solana-foundation/pay/issues) to get started.
+We welcome contributions. Read the [contributing guide](./CONTRIBUTING.md) before you open a pull request, and check [open issues](https://github.com/solana-foundation/pay/issues) to get started.
 
 ## Troubleshooting
 
