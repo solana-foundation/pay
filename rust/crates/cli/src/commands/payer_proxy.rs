@@ -274,9 +274,19 @@ pub fn start_background(
         account_override.map(str::to_string),
     )?);
     let payer_pubkey = resolve_payer_pubkey(&state);
+    let addr = serve_loopback(router(state))?;
+    Ok(PayerProxy {
+        base_url: format!("http://{addr}"),
+        payer_pubkey,
+    })
+}
 
+/// Serve `app` on an ephemeral [`PAYER_PROXY_BIND_IP`] port, on a dedicated
+/// runtime in a background thread, so the caller's main thread can stay sync
+/// and block on a child process. Returns once the listener is bound; the
+/// server lives until the process exits.
+pub(crate) fn serve_loopback(app: Router) -> pay_core::Result<SocketAddr> {
     let (tx, rx) = std::sync::mpsc::channel::<std::result::Result<SocketAddr, String>>();
-    let serve_state = state.clone();
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -304,24 +314,23 @@ pub fn start_background(
                 }
             };
             let _ = tx.send(Ok(addr));
-            axum::serve(listener, router(serve_state)).await.ok();
+            axum::serve(listener, app).await.ok();
         });
     });
 
-    let addr = match rx.recv() {
-        Ok(Ok(addr)) => addr,
-        Ok(Err(e)) => return Err(pay_core::Error::Config(e)),
-        Err(_) => {
-            return Err(pay_core::Error::Config(
-                "payer proxy thread exited before binding".to_string(),
-            ));
+    match rx.recv() {
+        Ok(Ok(addr)) => {
+            assert!(
+                addr.ip().is_loopback(),
+                "the payer proxy binds loopback only"
+            );
+            Ok(addr)
         }
-    };
-
-    Ok(PayerProxy {
-        base_url: format!("http://{addr}"),
-        payer_pubkey,
-    })
+        Ok(Err(e)) => Err(pay_core::Error::Config(e)),
+        Err(_) => Err(pay_core::Error::Config(
+            "payer proxy thread exited before binding".to_string(),
+        )),
+    }
 }
 
 /// Resolve the pubkey that will fund payments, mirroring the wallet
