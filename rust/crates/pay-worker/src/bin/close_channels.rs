@@ -17,7 +17,7 @@
 
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pay_api_core::rpc::RpcClient;
 use pay_kit::core::payment_channels;
@@ -32,6 +32,7 @@ use pay_worker::config::Config;
 use pay_worker::error::JobError;
 use pay_worker::rent_recovery;
 use pay_worker::signer::build_fee_payer_signer;
+use pay_worker::telemetry::{self, CloseChannelsMetrics, RunOutcome};
 use solana_instruction::Instruction;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
@@ -187,31 +188,41 @@ impl StepKind {
 
 #[tokio::main]
 async fn main() {
-    init_tracing();
+    let telemetry = telemetry::init("pay-jobs-close-channels");
+    let started_at = Instant::now();
 
-    match run().await {
-        Ok(hard_failures) if hard_failures > 0 => {
-            error!(hard_failures, "close-channels finished with failures");
-            std::process::exit(1);
+    let (code, metrics) = match run().await {
+        Ok(metrics) if metrics.failures > 0 => {
+            error!(
+                hard_failures = metrics.failures,
+                "close-channels finished with failures"
+            );
+            (1, metrics)
         }
-        Ok(_) => {
+        Ok(metrics) => {
             info!("close-channels finished");
+            (0, metrics)
         }
         Err(err) => {
             error!(error = %err, "close-channels aborted");
-            std::process::exit(1);
+            let aborted = CloseChannelsMetrics {
+                outcome: RunOutcome::Aborted,
+                failures: 1,
+                ..CloseChannelsMetrics::default()
+            };
+            (1, aborted)
         }
-    }
+    };
+    telemetry::record_close_channels(&CloseChannelsMetrics {
+        duration_seconds: started_at.elapsed().as_secs_f64(),
+        ..metrics
+    });
+    // `process::exit` skips destructors; flush the metrics first.
+    drop(telemetry);
+    std::process::exit(code);
 }
 
-fn init_tracing() {
-    use tracing_subscriber::EnvFilter;
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,pay_worker=info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
-}
-
-async fn run() -> Result<usize, JobError> {
+async fn run() -> Result<CloseChannelsMetrics, JobError> {
     let dry_run = parse_dry_run();
     let redis_url = std::env::var("PAY_MPP_REDIS_URL")
         .or_else(|_| std::env::var("PAY_SESSION_REDIS_URL"))
@@ -310,6 +321,7 @@ async fn run() -> Result<usize, JobError> {
         // An operator who names channels asks for exactly those.
         addresses.iter().copied().collect()
     };
+    let awaiting_reclaim = v1_reclaimable.len() + v2_addresses.len();
     for address in &addresses {
         if let Some(store) = &session_store {
             match store.get_channel(&address.to_string()).await {
@@ -479,7 +491,18 @@ async fn run() -> Result<usize, JobError> {
         dry_run,
         "close-channels summary"
     );
-    Ok(hard_failures)
+    Ok(CloseChannelsMetrics {
+        outcome: if dry_run {
+            RunOutcome::DryRun
+        } else {
+            RunOutcome::from_failures(hard_failures)
+        },
+        awaiting_reclaim,
+        reclaimed: acted,
+        skipped,
+        failures: hard_failures,
+        duration_seconds: 0.0,
+    })
 }
 
 enum ChannelOutcome {
