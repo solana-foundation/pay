@@ -296,58 +296,34 @@ async fn run() -> Result<usize, JobError> {
         None
     };
 
-    // Atomic charges have no SessionConfig. This terminal-state path recovers
-    // only rent; payment settlement still requires its persisted binding.
-    for address in &v2_addresses {
-        let lease = if let Some(url) = redis_url.as_deref().filter(|_| !dry_run) {
-            match ReclaimLease::acquire(url, address).await {
-                Ok(Some(lease)) => Some(lease),
-                Ok(None) => {
-                    skipped += 1;
-                    continue;
-                }
-                Err(error) => {
-                    warn!(channel = %address, %error, "V2 reclaim lease failed");
-                    hard_failures += 1;
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
-        match rent_recovery::fetch_plan(&rpc, &rpc_url, address, &me, current_slot).await {
-            Ok(Some(instruction)) => {
-                reclaim_candidates.push(ChannelInstructionGroup {
-                    channel_id: address.to_string(),
-                    instructions: vec![instruction],
-                });
-                if let Some(lease) = lease {
-                    reclaim_leases.push(lease);
-                }
-            }
-            outcome => {
-                if let Some(lease) = lease {
-                    lease.release().await;
-                }
-                skipped += 1;
-                if let Err(error) = outcome {
-                    warn!(channel = %address, %error, "V2 rent recovery rejected");
-                    if !dry_run {
-                        hard_failures += 1;
-                    }
-                }
-            }
-        }
-    }
-
+    // Channels no session snapshot covers can still return their rent: atomic
+    // V2 charges, and V1 channels whose record is missing or bound (x402
+    // `upto` settles one channel per request). Reclaim is permissionless and
+    // pays only the on-chain rent payer, so it needs no ownership proof.
+    let mut reclaim_only = v2_addresses.clone();
+    let v1_reclaimable: std::collections::HashSet<Pubkey> = if automatic_discovery {
+        rent_recovery::discover_v1(&rpc, &rpc_url, &me)
+            .await?
+            .into_iter()
+            .collect()
+    } else {
+        // An operator who names channels asks for exactly those.
+        addresses.iter().copied().collect()
+    };
     for address in &addresses {
         if let Some(store) = &session_store {
             match store.get_channel(&address.to_string()).await {
                 Ok(state) => match channel::is_recorded_legacy(state.as_ref()) {
                     Ok(true) => {}
                     Ok(false) | Err(_) => {
-                        skipped += 1;
-                        warn!(channel = %address, "missing, bound, or malformed session ownership: fleet reclamation forbidden; restore a validated ownership snapshot and use settle-sessions");
+                        // Settlement needs ownership; reclaiming rent does not,
+                        // but only this operator's rent is ours to reclaim.
+                        if v1_reclaimable.contains(address) {
+                            reclaim_only.push(*address);
+                        } else {
+                            skipped += 1;
+                            info!(channel = %address, "unowned channel whose rent is another operator's; skipping");
+                        }
                         continue;
                     }
                 },
@@ -434,6 +410,48 @@ async fn run() -> Result<usize, JobError> {
         }
     }
 
+    for address in &reclaim_only {
+        let lease = if let Some(url) = redis_url.as_deref().filter(|_| !dry_run) {
+            match ReclaimLease::acquire(url, address).await {
+                Ok(Some(lease)) => Some(lease),
+                Ok(None) => {
+                    skipped += 1;
+                    continue;
+                }
+                Err(error) => {
+                    warn!(channel = %address, %error, "reclaim lease failed");
+                    hard_failures += 1;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        match rent_recovery::fetch_plan(&rpc, &rpc_url, address, &me, current_slot).await {
+            Ok(Some(instruction)) => {
+                reclaim_candidates.push(ChannelInstructionGroup {
+                    channel_id: address.to_string(),
+                    instructions: vec![instruction],
+                });
+                if let Some(lease) = lease {
+                    reclaim_leases.push(lease);
+                }
+            }
+            outcome => {
+                if let Some(lease) = lease {
+                    lease.release().await;
+                }
+                skipped += 1;
+                if let Err(error) = outcome {
+                    warn!(channel = %address, %error, "rent recovery rejected");
+                    if !dry_run {
+                        hard_failures += 1;
+                    }
+                }
+            }
+        }
+    }
+
     let reclaim_outcome = process_reclaim_batches(
         &rpc,
         &rpc_url,
@@ -441,6 +459,7 @@ async fn run() -> Result<usize, JobError> {
         me,
         tx_version,
         reclaim_candidates,
+        &reclaim_only.iter().map(Pubkey::to_string).collect(),
         dry_run,
         confirm_timeout,
     )
@@ -456,6 +475,7 @@ async fn run() -> Result<usize, JobError> {
         skipped,
         hard_failures,
         total = addresses.len() + v2_addresses.len(),
+        reclaim_only = reclaim_only.len(),
         dry_run,
         "close-channels summary"
     );
@@ -780,6 +800,7 @@ async fn process_reclaim_batches(
     fee_payer: Pubkey,
     tx_version: TxVersion,
     candidates: Vec<ChannelInstructionGroup>,
+    reclaim_only: &std::collections::HashSet<String>,
     dry_run: bool,
     confirm_timeout: Duration,
 ) -> ReclaimBatchOutcome {
@@ -788,10 +809,13 @@ async fn process_reclaim_batches(
     for group in pack_reclaim_candidates(tx_version, candidates, &fee_payer) {
         let mut verified = Vec::new();
         for candidate in group {
-            if candidate
-                .instructions
-                .iter()
-                .any(|ix| ix.program_id.to_bytes() == rent_recovery::PROGRAM_ID.to_bytes())
+            // Every reclaim-only plan is rebuilt from a fresh fetch right
+            // before it is sent, whatever program it targets.
+            if reclaim_only.contains(&candidate.channel_id)
+                || candidate
+                    .instructions
+                    .iter()
+                    .any(|ix| ix.program_id.to_bytes() == rent_recovery::PROGRAM_ID.to_bytes())
             {
                 let fresh = async {
                     let address = candidate
@@ -810,7 +834,7 @@ async fn process_reclaim_batches(
                     Ok(None) => {}
                     Err(error) => {
                         outcome.failures += 1;
-                        warn!(channel = %candidate.channel_id, %error, "V2 reclaim preflight rejected");
+                        warn!(channel = %candidate.channel_id, %error, "reclaim preflight rejected");
                     }
                 }
             } else {
