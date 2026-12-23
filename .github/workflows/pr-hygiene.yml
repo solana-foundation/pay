@@ -1,0 +1,33 @@
+name: PR hygiene
+
+# The rules these checks enforce are explained to contributors in CONTRIBUTING.md.
+#
+# pull_request_target gives the job a write token on fork pull requests, which
+# it needs to label, comment on and close them. Never check out or run pull
+# request code from this workflow.
+#
+# GitHub blocks pull_request_target in public repositories unless an Actions
+# policy (Settings > Actions > Policies) allows it. The policies match this
+# file by path, so renaming it stops the checks with a startup_failure.
+on:
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: pr-hygiene-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-hygiene:
+    uses: solana-foundation/github-workflows/.github/workflows/pr-hygiene.yml@92e94b40774031d2d3d988edec8ba1f64a9b7628 # v0.8.0
+    with:
+      # Pull requests numbered 602 and below were opened before an
+      # accepted issue was required, so they don't need to link one.
+      linked-issue: ${{ github.event.pull_request.number > 602 }}
+      attribution: false
+      max-added-lines: 1000
