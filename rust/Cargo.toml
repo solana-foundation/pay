@@ -7,7 +7,7 @@ resolver = "2"
 edition = "2024"
 # `str::floor_char_boundary` (UTF-8-safe truncation) is stable since 1.91.
 rust-version = "1.91"
-version = "0.30.0"
+version = "0.31.0"
 license = "MIT"
 
 [workspace.dependencies]
