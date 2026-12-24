@@ -36,7 +36,7 @@ static PER_CHANNEL_METRICS_ENABLED: OnceLock<bool> = OnceLock::new();
 /// accepts traffic. The CLI force-flushes these zero values so Prometheus has
 /// a real baseline even when the first request opens a channel immediately.
 pub fn record_metric_baselines() {
-    for protocol in ["mpp/session", "x402/batch"] {
+    for protocol in ["mpp/session", "x402/batch", "x402/upto"] {
         tracing::info!(
             monotonic_counter.pay_payment_channels_opened_total = 0_u64,
             protocol,
@@ -416,6 +416,30 @@ pub fn record_upstream_error(subdomain: &str, path: &str, upstream: &str, error:
         upstream = %upstream,
         error = %error,
         "upstream request error details",
+    );
+}
+
+/// Count a channel open for a protocol that opens one channel per request
+/// (x402 `upto`). Per-channel gauges would add a series per request, so only
+/// the bounded counter is recorded.
+pub fn record_payment_channel_opened_count(protocol: &str) {
+    tracing::info!(
+        monotonic_counter.pay_payment_channels_opened_total = 1_u64,
+        protocol,
+        channel_kind = "payment_channel",
+        verification = "account_confirmed",
+        metric = METRIC_PAYMENT_CHANNELS_OPENED,
+        "payment-channel open confirmed",
+    );
+}
+
+/// Count a confirmed per-request channel settlement (x402 `upto`).
+pub fn record_payment_channel_closed_count(protocol: &str) {
+    tracing::info!(
+        monotonic_counter.pay_payment_channels_closed_total = 1_u64,
+        protocol,
+        metric = METRIC_PAYMENT_CHANNELS_CLOSED,
+        "payment-channel settlement confirmed",
     );
 }
 

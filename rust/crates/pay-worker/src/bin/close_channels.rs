@@ -17,7 +17,7 @@
 
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pay_api_core::rpc::RpcClient;
 use pay_kit::core::payment_channels;
@@ -32,6 +32,7 @@ use pay_worker::config::Config;
 use pay_worker::error::JobError;
 use pay_worker::rent_recovery;
 use pay_worker::signer::build_fee_payer_signer;
+use pay_worker::telemetry::{self, CloseChannelsMetrics, RunOutcome};
 use solana_instruction::Instruction;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
@@ -187,31 +188,41 @@ impl StepKind {
 
 #[tokio::main]
 async fn main() {
-    init_tracing();
+    let telemetry = telemetry::init("pay-jobs-close-channels");
+    let started_at = Instant::now();
 
-    match run().await {
-        Ok(hard_failures) if hard_failures > 0 => {
-            error!(hard_failures, "close-channels finished with failures");
-            std::process::exit(1);
+    let (code, metrics) = match run().await {
+        Ok(metrics) if metrics.failures > 0 => {
+            error!(
+                hard_failures = metrics.failures,
+                "close-channels finished with failures"
+            );
+            (1, metrics)
         }
-        Ok(_) => {
+        Ok(metrics) => {
             info!("close-channels finished");
+            (0, metrics)
         }
         Err(err) => {
             error!(error = %err, "close-channels aborted");
-            std::process::exit(1);
+            let aborted = CloseChannelsMetrics {
+                outcome: RunOutcome::Aborted,
+                failures: 1,
+                ..CloseChannelsMetrics::default()
+            };
+            (1, aborted)
         }
-    }
+    };
+    telemetry::record_close_channels(&CloseChannelsMetrics {
+        duration_seconds: started_at.elapsed().as_secs_f64(),
+        ..metrics
+    });
+    // `process::exit` skips destructors; flush the metrics first.
+    drop(telemetry);
+    std::process::exit(code);
 }
 
-fn init_tracing() {
-    use tracing_subscriber::EnvFilter;
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,pay_worker=info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
-}
-
-async fn run() -> Result<usize, JobError> {
+async fn run() -> Result<CloseChannelsMetrics, JobError> {
     let dry_run = parse_dry_run();
     let redis_url = std::env::var("PAY_MPP_REDIS_URL")
         .or_else(|_| std::env::var("PAY_SESSION_REDIS_URL"))
@@ -296,58 +307,47 @@ async fn run() -> Result<usize, JobError> {
         None
     };
 
-    // Atomic charges have no SessionConfig. This terminal-state path recovers
-    // only rent; payment settlement still requires its persisted binding.
-    for address in &v2_addresses {
-        let lease = if let Some(url) = redis_url.as_deref().filter(|_| !dry_run) {
-            match ReclaimLease::acquire(url, address).await {
-                Ok(Some(lease)) => Some(lease),
-                Ok(None) => {
-                    skipped += 1;
-                    continue;
-                }
-                Err(error) => {
-                    warn!(channel = %address, %error, "V2 reclaim lease failed");
-                    hard_failures += 1;
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
-        match rent_recovery::fetch_plan(&rpc, &rpc_url, address, &me, current_slot).await {
-            Ok(Some(instruction)) => {
-                reclaim_candidates.push(ChannelInstructionGroup {
-                    channel_id: address.to_string(),
-                    instructions: vec![instruction],
-                });
-                if let Some(lease) = lease {
-                    reclaim_leases.push(lease);
-                }
-            }
-            outcome => {
-                if let Some(lease) = lease {
-                    lease.release().await;
-                }
-                skipped += 1;
-                if let Err(error) = outcome {
-                    warn!(channel = %address, %error, "V2 rent recovery rejected");
-                    if !dry_run {
-                        hard_failures += 1;
-                    }
-                }
-            }
-        }
-    }
-
+    // Channels no session snapshot covers can still return their rent: atomic
+    // V2 charges, and V1 channels whose record is missing or bound (x402
+    // `upto` settles one channel per request). Reclaim is permissionless and
+    // pays only the on-chain rent payer, so it needs no ownership proof.
+    let mut reclaim_only = v2_addresses.clone();
+    let v1_reclaimable: std::collections::HashSet<Pubkey> = if automatic_discovery {
+        rent_recovery::discover_v1(&rpc, &rpc_url, &me)
+            .await?
+            .into_iter()
+            .collect()
+    } else {
+        // An operator who names channels asks for exactly those.
+        addresses.iter().copied().collect()
+    };
+    let awaiting_reclaim = v1_reclaimable.len() + v2_addresses.len();
     for address in &addresses {
         if let Some(store) = &session_store {
             match store.get_channel(&address.to_string()).await {
                 Ok(state) => match channel::is_recorded_legacy(state.as_ref()) {
                     Ok(true) => {}
-                    Ok(false) | Err(_) => {
+                    Ok(false) => {
+                        // Settlement needs ownership; reclaiming rent does not.
+                        match reclaim_only_eligibility(
+                            v1_reclaimable.contains(address),
+                            state.as_ref().map(|state| state.sealed),
+                        ) {
+                            ReclaimOnly::Reclaim => reclaim_only.push(*address),
+                            ReclaimOnly::AnotherOperatorsRent => {
+                                skipped += 1;
+                                info!(channel = %address, "unowned channel whose rent is another operator's; skipping");
+                            }
+                            ReclaimOnly::AwaitingSealedRecord => {
+                                skipped += 1;
+                                info!(channel = %address, "distributed before its session record is sealed; reclaiming after settle-sessions records the close");
+                            }
+                        }
+                        continue;
+                    }
+                    Err(error) => {
                         skipped += 1;
-                        warn!(channel = %address, "missing, bound, or malformed session ownership: fleet reclamation forbidden; restore a validated ownership snapshot and use settle-sessions");
+                        warn!(channel = %address, %error, "malformed session ownership; no reclamation plan");
                         continue;
                     }
                 },
@@ -359,8 +359,14 @@ async fn run() -> Result<usize, JobError> {
             }
         }
         if session_store.is_none() {
-            skipped += 1;
-            warn!(channel = %address, "ownership eligibility unverified without Redis; no reclamation plan");
+            // Live runs refuse to start without Redis, so this is a dry run:
+            // preview the reclaim-only plans, which need no session record.
+            if v1_reclaimable.contains(address) {
+                reclaim_only.push(*address);
+            } else {
+                skipped += 1;
+                warn!(channel = %address, "ownership eligibility unverified without Redis; no reclamation plan");
+            }
             continue;
         }
         let lease = if let Some(redis_url) = redis_url.as_deref().filter(|_| !dry_run) {
@@ -434,6 +440,48 @@ async fn run() -> Result<usize, JobError> {
         }
     }
 
+    for address in &reclaim_only {
+        let lease = if let Some(url) = redis_url.as_deref().filter(|_| !dry_run) {
+            match ReclaimLease::acquire(url, address).await {
+                Ok(Some(lease)) => Some(lease),
+                Ok(None) => {
+                    skipped += 1;
+                    continue;
+                }
+                Err(error) => {
+                    warn!(channel = %address, %error, "reclaim lease failed");
+                    hard_failures += 1;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        match rent_recovery::fetch_plan(&rpc, &rpc_url, address, &me, current_slot).await {
+            Ok(Some(instruction)) => {
+                reclaim_candidates.push(ChannelInstructionGroup {
+                    channel_id: address.to_string(),
+                    instructions: vec![instruction],
+                });
+                if let Some(lease) = lease {
+                    reclaim_leases.push(lease);
+                }
+            }
+            outcome => {
+                if let Some(lease) = lease {
+                    lease.release().await;
+                }
+                skipped += 1;
+                if let Err(error) = outcome {
+                    warn!(channel = %address, %error, "rent recovery rejected");
+                    if !dry_run {
+                        hard_failures += 1;
+                    }
+                }
+            }
+        }
+    }
+
     let reclaim_outcome = process_reclaim_batches(
         &rpc,
         &rpc_url,
@@ -441,10 +489,12 @@ async fn run() -> Result<usize, JobError> {
         me,
         tx_version,
         reclaim_candidates,
+        &reclaim_only.iter().map(Pubkey::to_string).collect(),
         dry_run,
         confirm_timeout,
     )
     .await;
+    let reclaimed = reclaim_outcome.acted;
     acted += reclaim_outcome.acted;
     hard_failures += reclaim_outcome.failures;
     for lease in reclaim_leases {
@@ -456,10 +506,48 @@ async fn run() -> Result<usize, JobError> {
         skipped,
         hard_failures,
         total = addresses.len() + v2_addresses.len(),
+        reclaim_only = reclaim_only.len(),
         dry_run,
         "close-channels summary"
     );
-    Ok(hard_failures)
+    Ok(CloseChannelsMetrics {
+        outcome: if dry_run {
+            RunOutcome::DryRun
+        } else {
+            RunOutcome::from_failures(hard_failures)
+        },
+        // An operator's explicit list is maintenance, not a picture of the
+        // fee payer's backlog.
+        awaiting_reclaim: automatic_discovery.then_some(awaiting_reclaim),
+        reclaimed,
+        skipped,
+        failures: hard_failures,
+        duration_seconds: 0.0,
+    })
+}
+
+/// Whether a closed channel the legacy path may not settle can have its
+/// rent reclaimed without a session snapshot.
+#[derive(Debug, PartialEq, Eq)]
+enum ReclaimOnly {
+    Reclaim,
+    AnotherOperatorsRent,
+    /// The session record is not yet sealed: reclaiming now would remove the
+    /// account before settle-sessions records the close, leaving its row
+    /// unsealed for good.
+    AwaitingSealedRecord,
+}
+
+/// `record_sealed` is `None` when the channel has no session record, as for
+/// x402 `upto`, whose rent can be reclaimed as soon as it is distributed.
+fn reclaim_only_eligibility(rent_is_ours: bool, record_sealed: Option<bool>) -> ReclaimOnly {
+    if !rent_is_ours {
+        return ReclaimOnly::AnotherOperatorsRent;
+    }
+    match record_sealed {
+        None | Some(true) => ReclaimOnly::Reclaim,
+        Some(false) => ReclaimOnly::AwaitingSealedRecord,
+    }
 }
 
 enum ChannelOutcome {
@@ -780,6 +868,7 @@ async fn process_reclaim_batches(
     fee_payer: Pubkey,
     tx_version: TxVersion,
     candidates: Vec<ChannelInstructionGroup>,
+    reclaim_only: &std::collections::HashSet<String>,
     dry_run: bool,
     confirm_timeout: Duration,
 ) -> ReclaimBatchOutcome {
@@ -788,10 +877,13 @@ async fn process_reclaim_batches(
     for group in pack_reclaim_candidates(tx_version, candidates, &fee_payer) {
         let mut verified = Vec::new();
         for candidate in group {
-            if candidate
-                .instructions
-                .iter()
-                .any(|ix| ix.program_id.to_bytes() == rent_recovery::PROGRAM_ID.to_bytes())
+            // Every reclaim-only plan is rebuilt from a fresh fetch right
+            // before it is sent, whatever program it targets.
+            if reclaim_only.contains(&candidate.channel_id)
+                || candidate
+                    .instructions
+                    .iter()
+                    .any(|ix| ix.program_id.to_bytes() == rent_recovery::PROGRAM_ID.to_bytes())
             {
                 let fresh = async {
                     let address = candidate
@@ -810,7 +902,7 @@ async fn process_reclaim_batches(
                     Ok(None) => {}
                     Err(error) => {
                         outcome.failures += 1;
-                        warn!(channel = %candidate.channel_id, %error, "V2 reclaim preflight rejected");
+                        warn!(channel = %candidate.channel_id, %error, "reclaim preflight rejected");
                     }
                 }
             } else {
@@ -1013,6 +1105,30 @@ fn redact(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reclaim_waits_for_a_bound_session_to_record_its_close() {
+        // x402 `upto` keeps no session record: reclaim once distributed.
+        assert_eq!(reclaim_only_eligibility(true, None), ReclaimOnly::Reclaim);
+        // A bound session already recorded as sealed is done.
+        assert_eq!(
+            reclaim_only_eligibility(true, Some(true)),
+            ReclaimOnly::Reclaim
+        );
+        // Distributed on-chain but not yet sealed in Redis: settle-sessions
+        // must record the close first, or the row stays unsealed for good.
+        assert_eq!(
+            reclaim_only_eligibility(true, Some(false)),
+            ReclaimOnly::AwaitingSealedRecord
+        );
+        // Another operator's rent is never ours, whatever the record says.
+        for record in [None, Some(true), Some(false)] {
+            assert_eq!(
+                reclaim_only_eligibility(false, record),
+                ReclaimOnly::AnotherOperatorsRent
+            );
+        }
+    }
 
     /// A sealed v1 channel with an empty distribution plan: `deposit` held,
     /// `settled` settled.

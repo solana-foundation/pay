@@ -52,7 +52,7 @@ jobs:
       matrix:
         node:
           - "current"
-          - "lts/*"
+          - "26.15.1"
 
     name: Run unit tests on Node ${{ matrix.node }}
 

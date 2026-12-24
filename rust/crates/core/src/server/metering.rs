@@ -578,8 +578,20 @@ fn response_usage_documents(
                 .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
         });
     if !is_sse {
+        // A streaming API that is not SSE (Gemini `streamGenerateContent`
+        // without `alt=sse`) answers one JSON array of chunks; each chunk is
+        // a usage observation, like an SSE event. The whole array stays an
+        // observation too, so explicit paths such as `/0/usage` still match.
         return serde_json::from_slice(body)
-            .map(|json| vec![json])
+            .map(|json| match json {
+                serde_json::Value::Array(ref chunks) => {
+                    let mut documents = Vec::with_capacity(chunks.len() + 1);
+                    documents.extend(chunks.iter().cloned());
+                    documents.push(json);
+                    documents
+                }
+                document => vec![document],
+            })
             .map_err(|error| UptoUsageError::InvalidJson(error.to_string()));
     }
     crate::server::session_stream::sse_json_documents(body)
@@ -2119,6 +2131,99 @@ mod tests {
 
         assert_eq!(actual.usd, 0.05);
         assert_eq!(actual.base_units, 50_000);
+    }
+
+    /// Nano Banana Pro streamed as a JSON array (no `alt=sse`) and as SSE:
+    /// both bill the image's real output tokens, so a 2K image costs the 2K
+    /// price instead of a fixed worst case.
+    #[test]
+    fn upto_prices_gemini_streams_from_their_final_usage() {
+        let metering = upto_metering(
+            vec![
+                usage_dim(
+                    MeterDirection::Input,
+                    BillingUnit::Tokens,
+                    1_000_000,
+                    2.0,
+                    None,
+                ),
+                usage_dim(
+                    MeterDirection::Output,
+                    BillingUnit::Tokens,
+                    1_000_000,
+                    120.0,
+                    None,
+                ),
+            ],
+            Some(pay_types::metering::UptoMetering {
+                max_usd: Some(0.25),
+                usage_preset: Some("google-generativelanguage".to_string()),
+                ..Default::default()
+            }),
+        );
+        let chunks = [
+            r#"{"candidates":[{"content":{"parts":[{"text":"Here it is."}]}}],"usageMetadata":{"promptTokenCount":100}}"#,
+            r#"{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"image/png","data":"iVBO"}}]}}]}"#,
+            r#"{"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":1120,"totalTokenCount":1220}}"#,
+        ];
+        let array = format!("[{}]", chunks.join(","));
+        let sse: String = chunks
+            .iter()
+            .map(|chunk| format!("data: {chunk}\r\n\r\n"))
+            .collect();
+        let mut sse_headers = HeaderMap::new();
+        sse_headers.insert(
+            http::header::CONTENT_TYPE,
+            "text/event-stream".parse().unwrap(),
+        );
+
+        let price = |headers: &HeaderMap, body: &[u8]| {
+            upto_actual_amount_from_response(
+                &settlement_plan(metering.clone(), 0.25),
+                250_000,
+                headers,
+                Some(body),
+            )
+            .unwrap()
+        };
+        let from_array = price(&HeaderMap::new(), array.as_bytes());
+        let from_sse = price(&sse_headers, sse.as_bytes());
+        // 100 input tokens at $2/M plus 1,120 output tokens at $120/M.
+        assert_eq!(from_array.base_units, 134_600);
+        assert_eq!(from_sse.base_units, from_array.base_units);
+        // Positive control: a 4K image's 2,000 output tokens cost more.
+        let four_k = array.replace("1120", "2000");
+        assert_eq!(
+            price(&HeaderMap::new(), four_k.as_bytes()).base_units,
+            240_200
+        );
+    }
+
+    #[test]
+    fn explicit_paths_into_a_json_array_still_match() {
+        let metering = upto_metering(
+            vec![usage_dim(
+                MeterDirection::Usage,
+                BillingUnit::Tokens,
+                1_000,
+                0.02,
+                Some(response_json("/0/usage/tokens")),
+            )],
+            Some(pay_types::metering::UptoMetering {
+                max_usd: Some(1.0),
+                ..Default::default()
+            }),
+        );
+        let body = br#"[{"usage":{"tokens":1000}},{"note":"tail"}]"#;
+        let actual = upto_actual_amount_from_response(
+            &settlement_plan(metering, 1.0),
+            1_000_000,
+            &HeaderMap::new(),
+            Some(body),
+        )
+        .unwrap();
+        // 1,000 tokens at $0.02 per 1,000, read through the whole-array path.
+        assert_eq!(actual.base_units, 20_000);
     }
 
     #[test]
