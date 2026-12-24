@@ -64,8 +64,8 @@ pub async fn setup_sandbox_keypair(rpc_url: &str) -> Result<SandboxKeypair> {
 /// whether to ignore that or surface it.
 pub async fn fund_via_surfpool(rpc_url: &str, pubkey: &str) -> Result<()> {
     check_surfpool(rpc_url).await?;
-    fund_sol(rpc_url, pubkey).await?;
-    fund_usdc(rpc_url, pubkey).await?;
+    // Two unrelated accounts, so a slow sandbox is waited for once.
+    tokio::try_join!(fund_sol(rpc_url, pubkey), fund_usdc(rpc_url, pubkey))?;
     info!(pubkey = %pubkey, "Sandbox wallet funded (100 SOL + 1000 USDC)");
     Ok(())
 }
