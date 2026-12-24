@@ -21,8 +21,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method};
+use axum::middleware::{Next, from_fn_with_state};
+use axum::response::Response;
 use axum::routing::{MethodRouter, get};
 use clap::Args;
+use futures_util::StreamExt as _;
 use pay_kit::x402::server::X402BatchSettlement;
 use pay_kit::x402::server::stream::{
     BatchChunkScheme, ChunkScheme, MeteredStream, SendStatus, StreamConfig,
@@ -30,7 +36,7 @@ use pay_kit::x402::server::stream::{
 use pay_kit::{PayKit, PayKitConfig, StreamRequest, paid_batch_stream};
 
 use super::media_screen::{
-    MediaScreen, Offer, print_banner, print_listen, print_offer, startup_spinner,
+    MediaScreen, Offer, StartupStep, print_banner, print_listen, print_offer,
 };
 use super::payments;
 use crate::components::solana_explorer_cluster_query;
@@ -66,6 +72,9 @@ const PACE_DENOMINATOR: u32 = 4;
 
 /// How often vouchers are claimed and settled on chain.
 const CLAIM_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Carries an opening's id from `watch_opening` to the producer.
+const OPENING_HEADER: &str = "x-pay-gate-opening";
 
 /// Longest a track's path segment may be.
 const SLUG_LENGTH_MAX: usize = 64;
@@ -200,10 +209,15 @@ impl MediaCommand {
     }
 
     async fn serve(self, tracks: Vec<Arc<Track>>) -> pay_core::Result<()> {
-        let spinner = startup_spinner("getting your sandbox wallet ready".into());
-        let operator = payments::prepare_sandbox_operator(payments::SetupNotices::Hidden).await;
-        spinner.finish_and_clear();
-        let operator = operator?;
+        let is_hosted =
+            payments::resolve_sandbox_rpc_url(None) == pay_core::config::SANDBOX_RPC_URL;
+        let step = StartupStep::begin(if is_hosted {
+            "funding your wallet on the hosted sandbox, which can take a minute"
+        } else {
+            "funding your sandbox wallet"
+        });
+        let operator = payments::prepare_sandbox_operator(payments::SetupNotices::Hidden).await?;
+        step.done("sandbox wallet funded");
         // The mint pay funded, named explicitly: the kit's own `USDC` on
         // localnet is the devnet mint, the sandbox's is mainnet's.
         let [(_, mint, decimals)] = operator.currency_configs.as_slice() else {
@@ -219,6 +233,10 @@ impl MediaCommand {
             rpc_url: Some(operator.rpc_url.clone()),
             fee_payer_signer: Some(operator.signer.clone()),
             challenge_binding_secret: Some(payments::init_challenge_binding_secret()),
+            // Version 0 transactions work on every chain. Detecting version 1
+            // costs one blocking RPC call per payment scheme, four in all,
+            // which a slow sandbox turns into a minute of startup.
+            tx_v1: pay_kit::core::tx::TxV1Mode::Off,
             ..Default::default()
         };
         // The kit warns that one wallet both pays fees and gets paid. That
@@ -236,12 +254,17 @@ impl MediaCommand {
         };
         let app = media_router(&tracks, |track| {
             let config = self.stream_config(Some(track.seconds() as u64))?;
+            let watched = (screen.clone(), track.clone());
             let screen = screen.clone();
             let producer =
-                move |_request: StreamRequest, stream: MeteredStream<BatchChunkScheme>| {
+                move |request: StreamRequest, stream: MeteredStream<BatchChunkScheme>| {
+                    if let Some(id) = opening_id(&request.headers) {
+                        screen.opened(id);
+                    }
                     play(track.clone(), stream, screen.clone(), pricing)
                 };
             paid_batch_stream(producer, &price, config, &pay)
+                .map(|route| route.layer(from_fn_with_state(watched, watch_opening)))
                 .map_err(|e| pay_core::Error::Config(format!("stream route: {e}")))
         })?;
 
@@ -346,10 +369,11 @@ fn load_tracks(files: &[PathBuf], scratch: &Path) -> pay_core::Result<Vec<Arc<Tr
         let mp3 = match SourceFormat::of(file) {
             Some(SourceFormat::Mp3) => file.clone(),
             Some(SourceFormat::Transcode) => {
-                let spinner = startup_spinner(format!("converting {} to MP3", title(file)));
-                let mp3 = transcode(file, &scratch.join(format!("track-{index}.mp3")));
-                spinner.finish_and_clear();
-                mp3?
+                let title = title(file);
+                let step = StartupStep::begin(&format!("converting {title} to MP3"));
+                let mp3 = transcode(file, &scratch.join(format!("track-{index}.mp3")))?;
+                step.done(&format!("converted {title} to MP3"));
+                mp3
             }
             None => unreachable!("collect_files keeps audio files only"),
         };
@@ -540,6 +564,48 @@ pub(crate) async fn play<S: ChunkScheme>(
         }
     }
     shown.ended(&stream.end().await);
+}
+
+/// Show a listener's first payment while it confirms. That happens inside the
+/// route, before its producer hears of the listener, and can take a minute on
+/// a slow chain.
+pub(crate) async fn watch_opening(
+    State((screen, track)): State<(Arc<MediaScreen>, Arc<Track>)>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    // Only this function may set it: a client's own must not close the line
+    // of someone else.
+    request.headers_mut().remove(OPENING_HEADER);
+    // Players open with GET; a paid POST is almost always a refill, for a
+    // stream that already has its line.
+    let is_opening = request.method() == Method::GET
+        && request
+            .headers()
+            .contains_key(pay_kit::x402::PAYMENT_SIGNATURE_HEADER);
+    if !is_opening {
+        return next.run(request).await;
+    }
+    let mut opening = screen.opening(&track);
+    request
+        .headers_mut()
+        .insert(OPENING_HEADER, HeaderValue::from(opening.id()));
+    let response = next.run(request).await;
+    if !response.status().is_success() {
+        return response;
+    }
+    opening.accepted();
+    // The payment confirms while the response is already open, so the body
+    // carries the line: it goes away with a listener who does.
+    response.map(|body| {
+        Body::from_stream(body.into_data_stream().inspect(move |_| {
+            let _held = &opening;
+        }))
+    })
+}
+
+fn opening_id(headers: &HeaderMap) -> Option<u64> {
+    headers.get(OPENING_HEADER)?.to_str().ok()?.parse().ok()
 }
 
 /// Claim and settle vouchers out of band: `claim` advances each channel's

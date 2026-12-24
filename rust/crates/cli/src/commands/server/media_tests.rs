@@ -144,6 +144,46 @@ fn receipts_open_where_the_settlement_can_be_found() {
     assert!(local.contains("127.0.0.1"));
 }
 
+/// The watcher's line lasts from the paid GET until the body ends, and a
+/// client cannot name someone else's.
+#[tokio::test]
+async fn only_a_paid_open_is_watched() {
+    let screen = Arc::new(MediaScreen::with_live(false));
+    let song = Arc::new(Track {
+        slug: "song".into(),
+        title: "Song".into(),
+        audio: Arc::new(vec![0; 4]),
+        bytes_per_second: 1,
+    });
+    let echo = |headers: HeaderMap| async move { format!("{:?}", opening_id(&headers)) };
+    let route = get(echo)
+        .post(echo)
+        .layer(from_fn_with_state((screen.clone(), song), watch_opening));
+    let base = serve_app(Router::new().route("/song", route)).await;
+    for (method, is_paid, seen) in [
+        (Method::GET, false, "None"),
+        (Method::POST, true, "None"),
+        (Method::GET, true, "Some(1)"),
+        (Method::GET, true, "Some(2)"),
+    ] {
+        let mut request = reqwest::Client::new()
+            .request(method, format!("{base}/song"))
+            .header(OPENING_HEADER, "7");
+        if is_paid {
+            request = request.header(pay_kit::x402::PAYMENT_SIGNATURE_HEADER, "x");
+        }
+        let body = request.send().await.unwrap().text().await.unwrap();
+        assert_eq!(body, seen);
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while screen.openings_count() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a line ends with its response body");
+}
+
 #[test]
 fn directories_expand_to_their_audio_files_in_order() {
     let dir = tempfile::tempdir().unwrap();
