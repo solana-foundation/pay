@@ -30,9 +30,12 @@ pub struct SpendRequest {
     /// Asserted by the trusted PayContext, never by tool arguments/clientInfo.
     pub caller_id: String,
     pub request: ImmutableRequest,
+    /// Exact decimal string from the selected offer, in base units.
     pub amount_atomic: String,
     pub asset: String,
+    /// The offer's Solana CAIP-2 identifier.
     pub network: String,
+    /// Pay's account-network slug, such as `mainnet`.
     pub execution_network: String,
     pub recipient: String,
     /// Full canonical accepted offer, including decimals/fee payer/memo/blockhash.
@@ -239,46 +242,67 @@ impl AuthorityAttempt {
         challenge: &pay_core::client::x402::Challenge,
         execution_network: &str,
     ) -> Result<(), pay_core::Error> {
-        let accepted = challenge.requirements.to_accepted_value();
-        // Keep this first seam narrow. Other schemes/authentication flows must not
-        // fall through to a free signer, including those advertised beside exact.
-        if challenge.x402_version != 2
+        use pay_kit::x402::exact::{
+            EXACT_SCHEME, SOLANA_DEVNET, SOLANA_MAINNET, SOLANA_TESTNET, cluster_for_caip2_network,
+        };
+
+        let offer = &challenge.requirements;
+        if challenge.x402_version != pay_kit::x402::X402_VERSION_V2
             || challenge
                 .extensions
                 .as_ref()
-                .and_then(|extensions| extensions.get("sign-in-with-x"))
+                .and_then(|e| e.get("sign-in-with-x"))
                 .is_some()
-            || !accepted
-                .get("network")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| s.starts_with("solana:"))
+            || !matches!(
+                offer.network.as_str(),
+                SOLANA_MAINNET | SOLANA_DEVNET | SOLANA_TESTNET
+            )
         {
-            return Err(rejected("UNSUPPORTED_PAYMENT"));
+            return Err(unsupported());
         }
-        let amount = challenge
-            .requirements
-            .amount
-            .parse::<u64>()
-            .map_err(|_| rejected("INVALID_AMOUNT"))?;
-        let field = |name: &str| {
-            accepted
-                .get(name)
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .ok_or_else(|| rejected("INVALID_OFFER"))
-        };
+        // Only consult a provider about the actual v2 offer, never a v2
+        // object reconstructed from legacy aliases by the SDK.
+        let accepted = offer
+            .accepted
+            .as_ref()
+            .ok_or_else(|| rejected("INVALID_OFFER"))?;
+        if accepted["scheme"] != EXACT_SCHEME {
+            return Err(unsupported());
+        }
+        // Validate the integer range without changing the wire representation.
+        if !offer.amount.bytes().all(|b| b.is_ascii_digit()) || offer.amount.parse::<u64>().is_err()
+        {
+            return Err(rejected("INVALID_AMOUNT"));
+        }
+        for (key, value) in [
+            ("amount", &offer.amount),
+            ("asset", &offer.currency),
+            ("payTo", &offer.recipient),
+            ("network", &offer.network),
+        ] {
+            if value.is_empty() || accepted[key].as_str() != Some(value.as_str()) {
+                return Err(rejected("INVALID_OFFER"));
+            }
+        }
+        // The host may pin an execution network. Compare like identifiers:
+        // cluster to cluster, then Pay slug to Pay slug (including Surfpool).
+        if offer.cluster.as_deref().is_some_and(|cluster| {
+            cluster_for_caip2_network(cluster) != cluster_for_caip2_network(&offer.network)
+        }) || execution_network != pay_core::client::x402::challenge_network(challenge, None)
+        {
+            return Err(rejected("INVALID_OFFER"));
+        }
         let facts = SpendRequest {
             operation_id: self.operation_id.clone(),
             attempt_id: self.attempt_id.clone(),
             caller_id: self.binding.caller_id.clone(),
             request: self.request.clone(),
-            amount_atomic: amount.to_string(),
-            asset: field("asset")?,
-            network: field("network")?,
+            amount_atomic: offer.amount.clone(),
+            asset: offer.currency.clone(),
+            network: offer.network.clone(),
             execution_network: execution_network.to_string(),
-            recipient: field("payTo")?,
-            accepted,
+            recipient: offer.recipient.clone(),
+            accepted: accepted.clone(),
         };
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| rejected("AUTHORITY_RUNTIME_UNAVAILABLE"))?;

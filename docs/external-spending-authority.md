@@ -21,7 +21,7 @@ an enabled host must not return `None` when its policy service is unavailable.
 
 ```rust,ignore
 use std::sync::Arc;
-use pay_mcp::{PayContext, CallScope};
+use pay_mcp::{CallScope, CurlReach, PayContext};
 use pay_mcp::authority::{AuthorityBinding, SpendingAuthority};
 use rmcp::service::{RequestContext, RoleServer};
 
@@ -35,6 +35,9 @@ impl PayContext for ConnectionContext {
     fn scope(&self, call: &RequestContext<RoleServer>)
         -> Result<CallScope, rmcp::ErrorData> {
         self.existing.scope(call)
+    }
+    fn curl_reach(&self, call: &RequestContext<RoleServer>) -> CurlReach {
+        self.existing.curl_reach(call)
     }
     fn spending_authority(&self, _: &RequestContext<RoleServer>)
         -> Result<Option<AuthorityBinding>, rmcp::ErrorData> {
@@ -72,7 +75,17 @@ Deny, provider error, deadline expiry and configuration failure never fall back 
 wallet signing. The future must cooperate with cancellation and must not block
 its executor thread. Cancellation cannot undo external provider side effects.
 
-The request contains:
+An external provider can return this verdict through a trusted adapter.
+Enable the mapping only when the provider explicitly supports the guarantee
+above. For example, an HTTP adapter could require both
+`"decision": "reject_before_execution"` and `"unavailable": false` in an
+authenticated, successful response. A missing or contradictory field, transport
+error or timeout must leave the operation claimed. An ordinary rejection must
+never turn into a safe retry. The Rust trait leaves the transport to the host.
+
+## Mapping the selected offer
+
+The provider receives the following fields.
 
 - operation/attempt IDs and trusted caller ID;
 - frozen method, URL, normalized headers and snapshotted body bytes;
@@ -80,8 +93,32 @@ The request contains:
 - the effective Pay execution-network slug;
 - the SDK's full canonical accepted offer (including relevant extra fields).
 
+Read the requested URL from `request.url`. The SDK carries resource metadata
+separately from `accepted`. For a selected v2 exact offer, the following pairs
+must agree byte for byte.
+
+| SpendRequest field | Selected offer field |
+| --- | --- |
+| `amount_atomic` | `accepted.amount` |
+| `asset` | `accepted.asset` |
+| `recipient` | `accepted.payTo` |
+| `network` | `accepted.network` |
+
+Keep the amount as a decimal string. Pay checks the unsigned 64-bit range
+and preserves the original digits. Do not use floating point, fall back to
+`maxAmountRequired`, or infer the unit from a display label. For split
+payments, `recipient` names the primary payee and `amount_atomic` is the
+total. A provider applying recipient policy must also check every split
+in `accepted.extra.splits` or decline offers it cannot evaluate.
+
+Compare network identifiers within the same representation. For example,
+`network` can be `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp` while
+`execution_network` is `mainnet`. Use Pay's cluster resolution, including
+its local sandbox detection. A conflicting cluster or host override stops
+the request before provider consultation.
+
 This is the same request and SDK-decoded offer subsequently used by the original
-builder; the callback receives an owned snapshot and cannot rewrite them. It is
+builder. The callback receives an owned snapshot and cannot rewrite them. It is
 not the signed transaction, and does not cryptographically attest what the signer
 ultimately signs. Policy implementations must evaluate all relevant facts, not
 merchant-supplied description text. Snapshots can contain sensitive application

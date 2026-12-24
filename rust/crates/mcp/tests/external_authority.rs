@@ -116,6 +116,7 @@ struct Context {
     permissions: Option<Arc<McpPermissions>>,
     timeout: Duration,
     config_error: bool,
+    network_override: Option<String>,
     outbound_policy: pay_core::client::fetch::OutboundPolicy,
 }
 impl Context {
@@ -142,6 +143,7 @@ impl Context {
             permissions: None,
             timeout: Duration::from_secs(2),
             config_error: false,
+            network_override: None,
             outbound_policy: pay_core::client::fetch::OutboundPolicy::Unrestricted,
         }
     }
@@ -153,7 +155,7 @@ impl PayContext for Context {
     fn scope(&self, _: &RequestContext<RoleServer>) -> Result<CallScope, rmcp::ErrorData> {
         Ok(CallScope {
             accounts: self.store.clone(),
-            network_override: None,
+            network_override: self.network_override.clone(),
             account_override: Some("fixture".into()),
             rpc_url_override: None,
             approval: Arc::new(Approval(self.approval.clone())),
@@ -292,6 +294,18 @@ impl Merchant {
                     } else {
                         let version = if mode == "v1" { 1 } else { 2 };
                         let mut challenge = json!({"x402Version":version,"resource":{"url":u,"mimeType":"application/json"},"accepts":[{"scheme":"exact","network":"solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp","asset":MINT,"amount":"10000","maxAmountRequired":"10000","payTo":RECIPIENT,"maxTimeoutSeconds":60,"extra":{"feePayer":"SysvarRent111111111111111111111111111111111","recentBlockhash":"11111111111111111111111111111111","decimals":6,"memo":"offline-authority-test"}}]});
+                        let offer = &mut challenge["accepts"][0];
+                        match mode.as_str() {
+                            // Above JS's exact integer range, with significant wire padding.
+                            "precise" => offer["amount"] = json!("009007199254740993"),
+                            "signed-amount" => offer["amount"] = json!("+10000"),
+                            "overflow" => offer["amount"] = json!("18446744073709551616"),
+                            "legacy-only" => {
+                                offer.as_object_mut().unwrap().remove("amount");
+                            }
+                            "wrong-cluster" => offer["cluster"] = json!("devnet"),
+                            _ => {}
+                        }
                         if mode == "exact-with-siwx" {
                             let origin = u.trim_end_matches("/data");
                             challenge["extensions"] = json!({"sign-in-with-x": {
@@ -384,6 +398,49 @@ async fn deny_after_real_quote_prevents_wallet_approval_and_paid_http() {
     assert!(!f.attempt_id.is_empty());
     assert_eq!(f.accepted["extra"]["memo"], "offline-authority-test");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serialized_facts_match_the_v2_offer_and_keep_the_execution_slug() {
+    let m = Merchant::new("precise").await;
+    let a = Authority::new(Decision::Deny);
+    let c = Arc::new(Context::new(Some(a.clone())));
+    let result = call(c, args(&m.url, Some("precision"))).await;
+    assert!(text(&result).contains("DENIED"));
+    let facts = serde_json::to_value(&a.facts.lock().unwrap()[0]).unwrap();
+    let offer = &facts["accepted"];
+    assert_eq!(facts["request"]["url"], m.url);
+    assert_eq!(facts["amount_atomic"], "009007199254740993");
+    assert_eq!(facts["amount_atomic"], offer["amount"]);
+    assert_eq!(facts["asset"], offer["asset"]);
+    assert_eq!(facts["recipient"], offer["payTo"]);
+    assert_eq!(facts["network"], offer["network"]);
+    assert_eq!(facts["network"], pay_kit::x402::exact::SOLANA_MAINNET);
+    assert_eq!(facts["execution_network"], "mainnet");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inconsistent_offers_stop_before_policy_and_wallet_access() {
+    for (mode, network, error) in [
+        ("legacy-only", None, "INVALID_OFFER"),
+        ("wrong-cluster", None, "INVALID_OFFER"),
+        ("exact", Some("devnet"), "INVALID_OFFER"),
+        ("signed-amount", None, "INVALID_AMOUNT"),
+        ("overflow", None, "INVALID_AMOUNT"),
+    ] {
+        let m = Merchant::new(mode).await;
+        let a = Authority::new(Decision::Deny);
+        let mut c = Context::new(Some(a.clone()));
+        c.network_override = network.map(str::to_string);
+        let c = Arc::new(c);
+        let result = call(c.clone(), args(&m.url, Some(mode))).await;
+        assert!(text(&result).contains(error), "{mode}: {}", text(&result));
+        assert_eq!(a.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(c.store.reads.load(Ordering::SeqCst), 0);
+        assert_eq!(c.approval.load(Ordering::SeqCst), 0);
+        assert_eq!(m.paid.load(Ordering::SeqCst), 0);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn provider_error_and_timeout_fail_closed() {
     for (decision, code) in [
