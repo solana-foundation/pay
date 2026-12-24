@@ -10,7 +10,10 @@
 //!    check and wallet approval once, for the stream's whole budget;
 //! 3. [`ApprovedStream::run`] escrows that budget in one channel and pays
 //!    every chunk from it, refusing an open whose terms changed since the
-//!    approval.
+//!    approval;
+//! 4. what was paid is remembered ([`PaidStreams`]), and a later run resumes the
+//!    stream: the paid part comes again, free, then the rest is paid from the
+//!    same channel.
 //!
 //! [`RefillGuard`]: pay_kit::x402::client::stream::RefillGuard
 
@@ -21,17 +24,20 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use pay_kit::x402::PAYMENT_REQUIRED_HEADER;
 use pay_kit::x402::batch_settlement::{BATCH_SETTLEMENT_SCHEME, BatchRequirements};
+use pay_kit::x402::client::batch_settlement::BatchChannel;
 use pay_kit::x402::client::stream::{
     AbortReason, BatchStreamPayer, DataEncoding, StreamClient, StreamLimits, StreamPayer,
 };
 use pay_kit::x402::protocol::stream::{
-    OfferedRequirements, PaymentRequiredFrame, PaymentResponseFrame, PinnedTerms, StreamOffer,
+    EndReason, OfferedRequirements, OpenStreamOffer, PaymentRequiredFrame, PaymentResponseFrame,
+    PinnedTerms, ReplayGrant, ResumeTarget, StreamEnd, StreamOffer,
 };
 use tokio::io::AsyncWrite;
 use tracing::{debug, warn};
 
 pub use pay_kit::x402::client::stream::{StreamError, StreamSummary};
 
+use super::paid_streams::{PaidChannel, PaidStream, PaidStreams};
 use crate::accounts::AccountsStore;
 use crate::{Error, Result};
 
@@ -65,6 +71,15 @@ pub const STREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Largest `PAYMENT-REQUIRED` header the probe decodes, base64 included.
 const PAYMENT_REQUIRED_HEADER_BYTES_MAX: usize = 64 * 1024;
+
+/// Times one play takes its stream up again after a pause outlasted the
+/// seller's patience. Each pause that long is at least a minute, usually ten.
+const RESUMES_MAX: u32 = 100;
+
+/// Tries to resume a stream whose last connection the seller still counts, and
+/// the wait between them: it notices a closed one within moments.
+const BUSY_ATTEMPTS_MAX: u32 = 10;
+const BUSY_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// Decimals the budget is denominated in: pay's caps are stablecoin
 /// micro-units, so only six-decimal assets are priced.
@@ -124,6 +139,38 @@ impl StreamOpenOffer {
     /// unknown length.
     pub fn full_price(&self) -> Result<Option<u64>> {
         full_price(&self.requirements)
+    }
+
+    /// The name of what the stream counts (`second`), when the server says.
+    pub fn unit(&self) -> Option<&str> {
+        self.open_terms().and_then(|open| open.unit())
+    }
+
+    /// What is left to pay after `paid`, when the full price is known.
+    pub fn price_after(&self, paid: &PaidStream) -> Result<Option<u64>> {
+        let Some(full) = self.full_price()? else {
+            return Ok(None);
+        };
+        let units_per_chunk = self.open_terms().and_then(|open| open.units_per_chunk());
+        let chunks_paid = paid.replay.units / units_per_chunk.unwrap_or(1);
+        let price = self
+            .requirements
+            .amount()
+            .map_err(|e| Error::InvalidChallenge(format!("stream price: {e}")))?;
+        Ok(Some(full.saturating_sub(chunks_paid.saturating_mul(price))))
+    }
+
+    /// Whether the seller replays paid units at all.
+    pub fn is_replayable(&self) -> bool {
+        self.open_terms()
+            .is_some_and(|open| open.replay().is_some())
+    }
+
+    fn open_terms(&self) -> Option<&OpenStreamOffer> {
+        match &self.requirements.extra.stream {
+            Some(StreamOffer::Open(open)) => Some(open),
+            _ => None,
+        }
     }
 }
 
@@ -216,6 +263,9 @@ pub struct ApprovedStream {
     budget: StreamBudget,
     max_chunks: u64,
     approval: crate::client::x402::StreamEscrowApproval,
+    /// What to have again before paying for more.
+    paid: Option<PaidStream>,
+    streams: PaidStreams,
 }
 
 impl ApprovedStream {
@@ -247,7 +297,26 @@ impl ApprovedStream {
             budget,
             max_chunks,
             approval,
+            paid: None,
+            streams: PaidStreams::default_path(),
         })
+    }
+
+    /// Play what `paid` covers first, free. The budget is then for the rest.
+    /// Another wallet than the one that paid cannot have it.
+    pub fn replaying(mut self, paid: PaidStream) -> Result<Self> {
+        if paid.payer != self.payer_pubkey() {
+            return Err(Error::ReplayGone(
+                "Another of your wallets paid for this, and only that one can replay it",
+            ));
+        }
+        self.paid = Some(paid);
+        Ok(self)
+    }
+
+    /// Whether it starts with what an earlier run paid for.
+    pub fn is_replaying(&self) -> bool {
+        self.paid.is_some()
     }
 
     /// The paying wallet's address.
@@ -284,10 +353,91 @@ impl ApprovedStream {
     where
         W: AsyncWrite + Unpin,
     {
+        let mut payer = self.payer()?;
+        let mut summary = match &self.paid {
+            Some(paid) => self.replay(paid, &mut payer, sink).await?,
+            None => self.open(&mut payer, sink).await?,
+        };
+        for _ in 0..RESUMES_MAX {
+            let Some(target) = next_position(&summary, payer.granted.as_ref()) else {
+                return Ok(summary);
+            };
+            // The listener paused for longer than the seller waits, and is back.
+            let offer = probe_stream(&self.offer.url).await?;
+            let limits = self.limits_after(&summary)?;
+            let more = self
+                .resume(&offer, &target, limits, &mut payer, sink)
+                .await
+                .map_err(pay_error)?;
+            summary = joined(summary, more)?;
+        }
+        Ok(summary)
+    }
+
+    /// Have the paid part again, then pay for the rest.
+    async fn replay<W>(
+        &self,
+        paid: &PaidStream,
+        payer: &mut ApprovedPayer,
+        sink: &mut W,
+    ) -> Result<StreamSummary>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        let target = ResumeTarget {
+            id: paid.replay.id.clone(),
+            from: 0,
+        };
+        let limits = self.limits();
+        let result = self.resume(&self.offer, &target, limits, payer, sink).await;
+        if matches!(result, Err(StreamError::ReplayGone)) {
+            self.streams.forget(paid);
+        }
+        result.map_err(pay_error)
+    }
+
+    async fn resume<W>(
+        &self,
+        offer: &StreamOpenOffer,
+        target: &ResumeTarget,
+        limits: StreamLimits,
+        payer: &mut ApprovedPayer,
+        sink: &mut W,
+    ) -> std::result::Result<StreamSummary, StreamError>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        let client = stream_client(limits)?;
+        let url = &self.offer.url;
+        let wallet = self.approval.signer.as_ref();
+        let mut frame = offer.frame.clone();
+        for _ in 1..BUSY_ATTEMPTS_MAX {
+            let result = client
+                .resume(url, &frame, target, wallet, payer, sink)
+                .await;
+            if !matches!(result, Err(StreamError::ReplayBusy)) {
+                return result;
+            }
+            tokio::time::sleep(BUSY_RETRY_DELAY).await;
+            // Each try signs a new challenge: the last one is spent.
+            frame = probe_stream(url)
+                .await
+                .map_err(|e| StreamError::Open(e.to_string()))?
+                .frame;
+        }
+        client
+            .resume(url, &frame, target, wallet, payer, sink)
+            .await
+    }
+
+    async fn open<W>(&self, payer: &mut ApprovedPayer, sink: &mut W) -> Result<StreamSummary>
+    where
+        W: AsyncWrite + Unpin,
+    {
         let first = if self.offer.received_at.elapsed() <= OFFER_AGE_MAX {
-            self.attempt(Some(&self.offer.frame), sink).await
+            self.attempt(Some(&self.offer.frame), payer, sink).await
         } else {
-            self.attempt(None, sink).await
+            self.attempt(None, payer, sink).await
         };
         match first {
             // Only a refused open is tried again: nothing was served or
@@ -297,7 +447,9 @@ impl ApprovedStream {
                 if !is_worth_retrying {
                     return Err(pay_error(StreamError::Open(reason)));
                 }
-                self.attempt(None, sink).await.map_err(pay_error)
+                // A refused open leaves a channel that never was.
+                *payer = self.payer()?;
+                self.attempt(None, payer, sink).await.map_err(pay_error)
             }
             result => result.map_err(pay_error),
         }
@@ -307,30 +459,67 @@ impl ApprovedStream {
     async fn attempt<W>(
         &self,
         offer: Option<&PaymentRequiredFrame>,
+        payer: &mut ApprovedPayer,
         sink: &mut W,
     ) -> std::result::Result<StreamSummary, StreamError>
     where
         W: AsyncWrite + Unpin,
     {
+        let client = stream_client(self.limits())?;
+        let url = &self.offer.url;
+        match offer {
+            Some(offer) => client.run_from_offer(url, offer, payer, sink).await,
+            None => client.run(url, payer, sink).await,
+        }
+    }
+
+    /// A payer for the whole play: from the channel of the paid part, if any,
+    /// else from a new one.
+    fn payer(&self) -> Result<ApprovedPayer> {
         let rpc = Arc::new(pay_types::solana_rpc::confirmed_client(
             self.approval.rpc_url.clone(),
         ));
         let signer: Arc<dyn pay_kit::x402::solana_keychain::TransactionSigner> =
             self.approval.signer.clone();
-        let mut payer = ApprovedPayer {
-            pinned: self.pinned.clone(),
-            inner: BatchStreamPayer::new(signer, rpc, self.budget.base_units()),
+        let budget = self.budget.base_units();
+        let inner = match &self.paid {
+            None => BatchStreamPayer::new(signer, rpc, budget),
+            Some(paid) => {
+                let channel = &paid.channel;
+                let id = pay_kit::core::payment_channels::parse_pubkey(&channel.id)
+                    .map_err(|e| Error::Config(format!("paid stream channel: {e}")))?;
+                let config = channel.config.clone();
+                let tracker = BatchChannel::new(id, config, channel.charged, channel.deposit);
+                BatchStreamPayer::resume(signer, rpc, tracker, budget)
+            }
         };
-        let limits = StreamLimits {
+        Ok(ApprovedPayer {
+            pinned: self.pinned.clone(),
+            inner,
+            granted: None,
+            url: self.offer.url.clone(),
+            payer: self.payer_pubkey(),
+            network: self.offer.requirements.network.clone(),
+            streams: self.streams.clone(),
+        })
+    }
+
+    fn limits(&self) -> StreamLimits {
+        StreamLimits {
             max_chunks: Some(self.max_chunks),
             max_total: Some(self.budget.base_units()),
-        };
-        let client = stream_client(limits)?;
-        let url = &self.offer.url;
-        match offer {
-            Some(offer) => client.run_from_offer(url, offer, &mut payer, sink).await,
-            None => client.run(url, &mut payer, sink).await,
         }
+    }
+
+    /// The limits less what `summary` already spent of them.
+    fn limits_after(&self, summary: &StreamSummary) -> Result<StreamLimits> {
+        let end = summary.end.as_ref();
+        let spent = end.map_or(Ok(0), charged)?;
+        let chunks = end.map_or(0, |end| end.chunks_purchased);
+        Ok(StreamLimits {
+            max_chunks: Some(self.max_chunks.saturating_sub(chunks)),
+            max_total: Some(self.budget.base_units().saturating_sub(spent)),
+        })
     }
 
     /// Fund the sandbox wallet if it cannot cover the budget. Returns whether
@@ -379,6 +568,52 @@ impl ApprovedStream {
     }
 }
 
+/// Where to take the stream up again after `summary`, when it stopped only
+/// because no payment came in time and the seller replays what was paid. The
+/// position is what was delivered: the pipe to the player has all of it.
+fn next_position(summary: &StreamSummary, granted: Option<&ReplayGrant>) -> Option<ResumeTarget> {
+    let end = summary.end.as_ref()?;
+    if end.reason != EndReason::PaymentTimeout {
+        return None;
+    }
+    let start = summary.resumed.as_ref().map_or(0, |resumed| resumed.from);
+    Some(ResumeTarget {
+        id: granted?.id.clone(),
+        from: start + end.units_delivered,
+    })
+}
+
+/// Two connections of one play, as one summary.
+fn joined(first: StreamSummary, second: StreamSummary) -> Result<StreamSummary> {
+    let end = match (first.end, second.end) {
+        (Some(before), Some(after)) => Some(StreamEnd {
+            chunks_purchased: before.chunks_purchased + after.chunks_purchased,
+            units_delivered: before.units_delivered + after.units_delivered,
+            total_charged: charged(&before)?
+                .saturating_add(charged(&after)?)
+                .to_string(),
+            reason: after.reason,
+        }),
+        (before, after) => after.or(before),
+    };
+    let mut refill_outcomes = first.refill_outcomes;
+    refill_outcomes.extend(second.refill_outcomes);
+    Ok(StreamSummary {
+        resumed: first.resumed,
+        end,
+        payments_sent: first.payments_sent + second.payments_sent,
+        receipts_applied: first.receipts_applied + second.receipts_applied,
+        refill_outcomes,
+        bytes_written: first.bytes_written + second.bytes_written,
+    })
+}
+
+fn charged(end: &StreamEnd) -> Result<u64> {
+    end.total_charged
+        .parse()
+        .map_err(|e| Error::X402(format!("stream total {:?}: {e}", end.total_charged)))
+}
+
 /// pay-kit's stream client, with pay's limits and timeouts.
 fn stream_client(limits: StreamLimits) -> std::result::Result<StreamClient, StreamError> {
     assert!(
@@ -403,6 +638,9 @@ fn pay_error(error: StreamError) -> Error {
              nothing was charged, try again (transaction_failed)"
                 .into(),
         ),
+        StreamError::ReplayGone => {
+            Error::ReplayGone("The seller no longer replays what you paid for")
+        }
         // The sink's reader went away (a player quit, a pipe closed): the
         // caller tells that apart from a failed payment.
         StreamError::Sink(io) => Error::Io(io),
@@ -525,6 +763,37 @@ fn offered(requirements: &BatchRequirements) -> Result<OfferedRequirements> {
 struct ApprovedPayer {
     pinned: PinnedTerms,
     inner: BatchStreamPayer,
+    /// What the last receipt lets the wallet have again.
+    granted: Option<ReplayGrant>,
+    url: String,
+    payer: String,
+    network: String,
+    streams: PaidStreams,
+}
+
+impl ApprovedPayer {
+    /// Keep the receipt where a later run finds it. Failing to costs a free
+    /// replay, not the music playing now.
+    fn remember(&self, replay: &ReplayGrant) {
+        let Some(channel) = self.inner.channel() else {
+            unreachable!("a receipt was just applied to the channel");
+        };
+        let paid = PaidStream {
+            url: self.url.clone(),
+            payer: self.payer.clone(),
+            network: self.network.clone(),
+            replay: replay.clone(),
+            channel: PaidChannel {
+                id: channel.channel_id().to_string(),
+                config: channel.config().clone(),
+                charged: channel.charged_cumulative_amount(),
+                deposit: channel.deposit(),
+            },
+        };
+        if let Err(error) = self.streams.remember(&paid) {
+            warn!(%error, "could not save the receipt for a later replay");
+        }
+    }
 }
 
 #[async_trait]
@@ -562,7 +831,12 @@ impl StreamPayer for ApprovedPayer {
         &mut self,
         receipt: &PaymentResponseFrame,
     ) -> std::result::Result<(), pay_kit::x402::Error> {
-        self.inner.apply_receipt(receipt)
+        self.inner.apply_receipt(receipt)?;
+        if let Some(replay) = &receipt.replay {
+            self.remember(replay);
+            self.granted = Some(replay.clone());
+        }
+        Ok(())
     }
 
     fn abandon(&mut self, chunk: u64) {
@@ -662,6 +936,55 @@ mod tests {
 
     fn offer(stream: serde_json::Value) -> BatchRequirements {
         open_stream_entry(&frame(vec![entry("batch-settlement", "1000", stream)])).unwrap()
+    }
+
+    fn summary(from: Option<u64>, delivered: u64, reason: &str) -> StreamSummary {
+        let replay = json!({
+            "id": "ms_9f3c7e2a81b44d0e9c6f1a2b3c4d5e6f", "units": 20, "expiresAt": 1,
+        });
+        let end = json!({
+            "chunksPurchased": 2, "unitsDelivered": delivered, "totalCharged": "2000",
+            "reason": reason,
+        });
+        StreamSummary {
+            resumed: from.map(|from| {
+                let resume = json!({"chunk": 10, "from": from, "replay": replay});
+                serde_json::from_value(resume).unwrap()
+            }),
+            end: Some(serde_json::from_value(end).unwrap()),
+            ..StreamSummary::default()
+        }
+    }
+
+    #[test]
+    fn a_play_that_timed_out_goes_on_where_it_stopped() {
+        let grant: ReplayGrant = serde_json::from_value(json!({
+            "id": "ms_9f3c7e2a81b44d0e9c6f1a2b3c4d5e6f", "units": 20, "expiresAt": 1,
+        }))
+        .unwrap();
+        let first = summary(None, 4, "payment_timeout");
+        let from = |summary: &StreamSummary| next_position(summary, Some(&grant)).map(|t| t.from);
+        assert_eq!(from(&first), Some(4));
+        assert_eq!(
+            next_position(&first, None),
+            None,
+            "the seller replays nothing"
+        );
+        // A second pause counts from the start of the play, not of the connection.
+        let twice = joined(first, summary(Some(4), 6, "payment_timeout")).unwrap();
+        assert_eq!(from(&twice), Some(10));
+        let end = twice.end.as_ref().unwrap();
+        assert_eq!(
+            (end.chunks_purchased, end.total_charged.as_str()),
+            (4, "4000")
+        );
+        let rerun = joined(
+            summary(Some(2), 4, "payment_timeout"),
+            summary(Some(6), 1, "payment_timeout"),
+        );
+        assert_eq!(from(&rerun.unwrap()), Some(7));
+        assert_eq!(from(&summary(None, 4, "complete")), None);
+        assert_eq!(from(&summary(None, 4, "payment_failed")), None);
     }
 
     #[test]

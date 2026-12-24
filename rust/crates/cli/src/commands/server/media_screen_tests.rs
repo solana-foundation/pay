@@ -111,7 +111,7 @@ fn a_long_offer_is_cut_and_says_so() {
 #[test]
 fn only_charged_chunks_count_as_earned_while_playing() {
     let screen = Arc::new(MediaScreen::new(ScreenMode::Lines, Receipts::Shown));
-    let play = screen.play(&track("Golden", 10), "ann", 2);
+    let play = screen.play(&track("Golden", 10), "ann", 2, 0);
     play.delivered(2, 1_000);
     assert_eq!(screen.takings().earned(), 0, "chunk 1 is still playing");
     play.delivered(3, 1_000);
@@ -125,7 +125,7 @@ fn only_charged_chunks_count_as_earned_while_playing() {
 #[test]
 fn a_cancelled_play_leaves_the_screen() {
     let screen = Arc::new(MediaScreen::new(ScreenMode::Lines, Receipts::Shown));
-    let play = screen.play(&track("Golden", 10), "ann", 2);
+    let play = screen.play(&track("Golden", 10), "ann", 2, 0);
     play.delivered(5, 1_000);
     drop(play);
     let takings = screen.takings();
@@ -202,4 +202,15 @@ fn receipts_stay_out_of_the_live_screen_unless_asked_for() {
     assert_eq!(Receipts::choose(Lines, false), Shown);
     assert_eq!(Receipts::choose(Json, false), Shown);
     assert_eq!(ScreenMode::detect(LogFormat::Json), Json);
+}
+
+#[test]
+fn a_listener_who_is_back_is_charged_for_new_seconds_only() {
+    let screen = Arc::new(MediaScreen::new(ScreenMode::Lines, Receipts::Hidden));
+    let play = screen.play(&track("Golden", 10), "ann", 2, 4);
+    let charged = || screen.takings().live[&1].charged;
+    for (second, expected) in [(1, 0), (4, 0), (5, 0), (6, 0), (7, 1_000), (9, 2_000)] {
+        play.delivered(second, 1_000);
+        assert_eq!(charged(), expected, "second {second}");
+    }
 }

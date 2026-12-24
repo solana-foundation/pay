@@ -93,6 +93,38 @@ fn seconds_parse_with_or_without_a_suffix() {
 }
 
 #[test]
+fn replay_windows_parse_and_reach_the_offer() {
+    let window = |seconds| ReplayFor::Window(ReplayWindow::new(seconds).unwrap());
+    for (input, expected) in [
+        ("0", ReplayFor::Never),
+        ("0h", ReplayFor::Never),
+        ("90s", window(90)),
+        ("90", window(90)),
+        ("5m", window(300)),
+        ("24h", window(86_400)),
+    ] {
+        assert_eq!(parse_replay_window(input), Ok(expected), "{input}");
+    }
+    for bad in [
+        "",
+        "m",
+        "-5m",
+        "5d",
+        "1.5h",
+        "9000h",
+        "18446744073709551615h",
+        "5é",
+    ] {
+        assert!(parse_replay_window(bad).is_err(), "{bad}");
+    }
+    let config = |args: &[&str]| parse(args).unwrap().stream_config(None).unwrap();
+    let default = config(&["media", "a.mp3"]);
+    assert_eq!(default.replay().map(|window| window.seconds()), Some(300));
+    let never = config(&["media", "a.mp3", "--replay-for", "0"]);
+    assert_eq!(never.replay(), None);
+}
+
+#[test]
 fn formats_are_read_from_the_extension() {
     assert_eq!(
         SourceFormat::of(Path::new("a.MP3")),

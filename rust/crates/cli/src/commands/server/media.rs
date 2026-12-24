@@ -30,6 +30,7 @@ use axum::routing::{MethodRouter, get};
 use clap::Args;
 use futures_util::StreamExt as _;
 use pay_kit::core::blockhash::BlockhashCache;
+use pay_kit::x402::protocol::stream::ReplayWindow;
 use pay_kit::x402::server::X402BatchSettlement;
 use pay_kit::x402::server::stream::{
     BatchChunkScheme, ChunkScheme, MeteredStream, REFILL_TIMEOUT_MAX, SendStatus, StreamConfig,
@@ -105,6 +106,11 @@ pub struct MediaCommand {
     /// at least half of `--per`.
     #[arg(long, default_value = "1s", value_name = "SECONDS", value_parser = parse_seconds)]
     pub refill_at: u64,
+
+    /// How long a listener can have what they paid for again, free, after they
+    /// stop: `90s`, `5m`, `24h`, or `0` for never.
+    #[arg(long, default_value = "5m", value_name = "TIME", value_parser = parse_replay_window)]
+    pub replay_for: ReplayFor,
 
     /// Address to serve on.
     #[arg(long, default_value = DEFAULT_BIND)]
@@ -210,6 +216,10 @@ impl MediaCommand {
         // A listener who pauses stops paying: wait for them as long as the kit
         // allows, ten minutes, instead of its one-minute default.
         .and_then(|config| config.with_refill_timeout(REFILL_TIMEOUT_MAX))
+        .map(|config| match self.replay_for {
+            ReplayFor::Never => config,
+            ReplayFor::Window(window) => config.with_replay(window),
+        })
         .map_err(|e| {
             pay_core::Error::Config(format!(
                 "--refill-at must be between half of --per and --per: {e}"
@@ -327,6 +337,36 @@ pub(crate) fn parse_seconds(input: &str) -> Result<u64, String> {
         return Err("seconds must be positive".into());
     }
     Ok(seconds)
+}
+
+/// `--replay-for`, parsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayFor {
+    Never,
+    Window(ReplayWindow),
+}
+
+/// Parse `90s`, `5m`, `24h`, a bare number of seconds, or `0`.
+pub(crate) fn parse_replay_window(input: &str) -> Result<ReplayFor, String> {
+    let trimmed = input.trim();
+    let (digits, unit_seconds) = match trimmed.char_indices().last() {
+        Some((at, 's')) => (&trimmed[..at], 1),
+        Some((at, 'm')) => (&trimmed[..at], 60),
+        Some((at, 'h')) => (&trimmed[..at], 60 * 60),
+        _ => (trimmed, 1),
+    };
+    let count: u64 = digits
+        .parse()
+        .map_err(|_| format!("`{input}` is not a time, e.g. `5m` or `24h`"))?;
+    let seconds = count
+        .checked_mul(unit_seconds)
+        .ok_or_else(|| format!("`{input}` is too long"))?;
+    if seconds == 0 {
+        return Ok(ReplayFor::Never);
+    }
+    ReplayWindow::new(seconds)
+        .map(ReplayFor::Window)
+        .map_err(|_| format!("`{input}` is longer than a year"))
 }
 
 /// Fail early, and clearly, when the port is taken.
@@ -563,14 +603,23 @@ pub(crate) async fn play<S: ChunkScheme>(
     screen: Arc<MediaScreen>,
     pricing: Pricing,
 ) {
-    let shown = screen.play(&track, stream.payer(), pricing.seconds_per_chunk);
+    let shown = screen.play(
+        &track,
+        stream.payer(),
+        pricing.seconds_per_chunk,
+        stream.units_paid(),
+    );
+    // A second is the same bytes every time, so a listener who comes back gets
+    // exactly what they paid for.
+    let first = usize::try_from(stream.first_unit()).expect("a track fits in memory");
     let period = Duration::from_secs(1) * PACE_DENOMINATOR / PACE_NUMERATOR;
     let mut pace = tokio::time::interval(period);
     // After a pause for a slow refill, send the seconds already due at once:
     // the player's buffer drained while the stream waited, and each second
     // is still metered and paid for.
     pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
-    for (second, audio) in (1..).zip(track.audio.chunks(track.bytes_per_second)) {
+    let seconds = (1..).zip(track.audio.chunks(track.bytes_per_second));
+    for (second, audio) in seconds.skip(first) {
         pace.tick().await;
         match stream.send_bytes(audio, 1).await {
             Ok(SendStatus::Delivered) => shown.delivered(second, pricing.price_per_chunk),
