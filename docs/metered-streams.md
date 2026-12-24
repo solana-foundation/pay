@@ -53,7 +53,30 @@ system buffers hold more: up to 400 KB on macOS, 25 seconds of 128 kbps
 audio. The player's own buffer comes on top.
 
 `pay gate media` waits ten minutes for a paused listener, then ends the
-stream and settles what was played. An ended stream cannot be resumed.
+stream and settles what was played. When the listener comes back within the
+replay window (below), pay picks the stream up where it stopped.
+
+## Playing again what you paid for
+
+A seller may replay paid units, free, to the wallet that paid for them.
+`pay gate media` does so for five minutes after a listener stops;
+`--replay-for 24h` changes that, and `--replay-for 0` turns it off.
+
+Run the same command again within that time. pay plays the paid part from the
+start, free, then pays for the rest from the same payment channel. The approval
+covers the rest only, and at least one chunk.
+
+- pay keeps each stream's last receipt in `~/.config/pay/streams`, one file per
+  stream, readable by you only, and deletes it once it has expired.
+- To replay, pay signs a one-time sign-in message for the seller's host. It
+  signs nothing else a seller might put in it.
+- If the seller no longer has the stream (`pay gate media` forgets when it
+  restarts) or another of your wallets paid for it, pay says so and starts over
+  at the full price, with a new approval.
+- A connection that drops is not picked up by itself; run the command again.
+
+Replay is a proposal, not yet in the x402 specification. The wire format is in
+pay-kit's RFD 0001, `docs/rfd/0001-replaying-paid-stream-units.md`.
 
 ## Limits
 

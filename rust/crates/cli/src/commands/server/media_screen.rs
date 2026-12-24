@@ -213,6 +213,7 @@ impl MediaScreen {
         track: &Arc<Track>,
         listener: &str,
         seconds_per_chunk: u64,
+        seconds_paid: u64,
     ) -> Play {
         assert!(seconds_per_chunk > 0, "StreamConfig rejects empty chunks");
         let mut takings = self.takings();
@@ -230,12 +231,22 @@ impl MediaScreen {
                 "{} {} {}",
                 "♪".green(),
                 track.title,
-                format!("#{number} started").dimmed()
+                if seconds_paid == 0 {
+                    format!("#{number} started")
+                } else {
+                    format!("#{number} is back, {} already paid", clock(seconds_paid))
+                }
+                .dimmed()
             )),
             ScreenMode::Json => self.log(
                 "INFO",
                 "play started",
-                serde_json::json!({"track": track.slug, "play": number, "listener": listener}),
+                serde_json::json!({
+                    "track": track.slug,
+                    "play": number,
+                    "listener": listener,
+                    "seconds_paid": seconds_paid,
+                }),
             ),
         }
         let play = Play {
@@ -243,6 +254,7 @@ impl MediaScreen {
             track: track.clone(),
             number,
             seconds_per_chunk,
+            seconds_paid,
             line,
             is_counted: false,
         };
@@ -410,6 +422,8 @@ pub(crate) struct Play {
     track: Arc<Track>,
     number: u64,
     seconds_per_chunk: u64,
+    /// Paid on an earlier connection, and free on this one.
+    seconds_paid: u64,
     line: ProgressBar,
     /// Whether the track's tally has this play's outcome.
     is_counted: bool,
@@ -420,7 +434,8 @@ impl Play {
     pub(crate) fn delivered(&self, seconds: u64, price_per_chunk: u64) {
         // A chunk is charged once the next one starts, so the one playing
         // is not money yet.
-        let chunks_charged = seconds.saturating_sub(1) / self.seconds_per_chunk;
+        let seconds_sold = seconds.saturating_sub(self.seconds_paid);
+        let chunks_charged = seconds_sold.saturating_sub(1) / self.seconds_per_chunk;
         let charged = chunks_charged.saturating_mul(price_per_chunk);
         let line = live_line(&self.track, seconds, charged, terminal_columns());
         self.line.set_message(line);

@@ -4,6 +4,7 @@ pub mod balance;
 pub mod batch;
 pub mod fetch;
 pub mod mpp;
+pub mod paid_streams;
 pub(crate) mod prompt;
 pub mod push;
 pub mod receipt;

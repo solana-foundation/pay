@@ -73,6 +73,7 @@ impl ChunkScheme for FakeScheme {
             resource: None,
             accepts: vec![accepted],
             error: failure.map(|(_, error)| error.to_string()),
+            extensions: None,
         })
     }
 
@@ -192,6 +193,7 @@ async fn serve(State(route): State<Arc<FakeRoute>>, request: Request) -> Respons
         first_chunk,
         accepted,
         resource: None,
+        replay: None,
     })
     .await
     .unwrap();
