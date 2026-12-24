@@ -813,7 +813,7 @@ struct SandboxPayments {
 async fn build_sandbox_payments(
     config: pricing::PricingConfig,
 ) -> pay_core::Result<SandboxPayments> {
-    let operator = payments::prepare_sandbox_operator().await?;
+    let operator = payments::prepare_sandbox_operator(payments::SetupNotices::Shown).await?;
 
     // Mirror the charge HMAC secret into the env for any subscription
     // middleware that lazy-builds; the x402-upto backend itself signs vouchers

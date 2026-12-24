@@ -15,6 +15,7 @@
 //! Like `pay gate inference`, this gate charges on localnet only for now:
 //! it requires `--sandbox`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,12 +23,19 @@ use std::time::Duration;
 use axum::Router;
 use axum::routing::{MethodRouter, get};
 use clap::Args;
+use pay_kit::x402::server::X402BatchSettlement;
 use pay_kit::x402::server::stream::{
     BatchChunkScheme, ChunkScheme, MeteredStream, SendStatus, StreamConfig,
 };
 use pay_kit::{PayKit, PayKitConfig, StreamRequest, paid_batch_stream};
 
+use super::media_screen::{
+    MediaScreen, Offer, print_banner, print_listen, print_offer, startup_spinner,
+};
 use super::payments;
+use crate::components::solana_explorer_cluster_query;
+use crate::components::terminal::sanitize_terminal_text;
+use crate::network::SolanaNetwork;
 
 /// Default bind: loopback, the port the docs and examples use.
 const DEFAULT_BIND: &str = "127.0.0.1:4570";
@@ -99,6 +107,7 @@ pub struct MediaCommand {
 /// One track, loaded and ready to meter.
 pub(crate) struct Track {
     pub(crate) slug: String,
+    /// The file's name, made presentable and safe to print.
     pub(crate) title: String,
     /// MP3 frames, without any ID3v2 tag.
     pub(crate) audio: Arc<Vec<u8>>,
@@ -151,6 +160,7 @@ impl MediaCommand {
         self.stream_config(None)?;
         probe_bind(&self.bind)?;
         let files = collect_files(&self.paths)?;
+        print_banner();
         let scratch = tempfile::tempdir()
             .map_err(|e| pay_core::Error::Config(format!("transcode directory: {e}")))?;
         let tracks = load_tracks(&files, scratch.path())?;
@@ -190,13 +200,16 @@ impl MediaCommand {
     }
 
     async fn serve(self, tracks: Vec<Arc<Track>>) -> pay_core::Result<()> {
-        let operator = payments::prepare_sandbox_operator().await?;
+        let spinner = startup_spinner("getting your sandbox wallet ready".into());
+        let operator = payments::prepare_sandbox_operator(payments::SetupNotices::Hidden).await;
+        spinner.finish_and_clear();
+        let operator = operator?;
         // The mint pay funded, named explicitly: the kit's own `USDC` on
         // localnet is the devnet mint, the sandbox's is mainnet's.
         let [(_, mint, decimals)] = operator.currency_configs.as_slice() else {
             unreachable!("the sandbox operator takes USDC only");
         };
-        let pay = PayKit::new(PayKitConfig {
+        let config = PayKitConfig {
             realm: Some("pay-gate-media".into()),
             currency: mint.clone(),
             decimals: *decimals,
@@ -207,27 +220,58 @@ impl MediaCommand {
             fee_payer_signer: Some(operator.signer.clone()),
             challenge_binding_secret: Some(payments::init_challenge_binding_secret()),
             ..Default::default()
-        })
-        .map_err(|e| pay_core::Error::Config(format!("payment kit: {e}")))?;
+        };
+        // The kit warns that one wallet both pays fees and gets paid. That
+        // matters to a seller with real money; this gate is sandbox-only.
+        let pay =
+            tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::new(), || {
+                PayKit::new(config)
+            })
+            .map_err(|e| pay_core::Error::Config(format!("payment kit: {e}")))?;
         let price = crate::commands::format_stablecoin_amount(self.price);
+        let screen = Arc::new(MediaScreen::new());
+        let pricing = Pricing {
+            price_per_chunk: self.price,
+            seconds_per_chunk: self.per,
+        };
         let app = media_router(&tracks, |track| {
             let config = self.stream_config(Some(track.seconds() as u64))?;
+            let screen = screen.clone();
             let producer =
                 move |_request: StreamRequest, stream: MeteredStream<BatchChunkScheme>| {
-                    play(track.clone(), stream)
+                    play(track.clone(), stream, screen.clone(), pricing)
                 };
             paid_batch_stream(producer, &price, config, &pay)
                 .map_err(|e| pay_core::Error::Config(format!("stream route: {e}")))
         })?;
-        spawn_claimer(&pay);
 
         let listener = tokio::net::TcpListener::bind(&self.bind)
             .await
             .map_err(|e| pay_core::Error::Config(format!("cannot bind {}: {e}", self.bind)))?;
-        print_banner(&self, &tracks, &price, &operator.recipient);
+        self.present(&tracks, &operator);
+        screen.open();
+        spawn_claimer(&pay, screen, operator.rpc_url);
         axum::serve(listener, app)
             .await
             .map_err(|e| pay_core::Error::Config(format!("media gate: {e}")))
+    }
+
+    /// Show what is on sale, and how to listen to it.
+    fn present(&self, tracks: &[Arc<Track>], operator: &payments::SandboxOperator) {
+        let url = format!("http://{}", self.bind.replace("0.0.0.0", "127.0.0.1"));
+        print_offer(&Offer {
+            tracks,
+            url: &url,
+            price_per_chunk: self.price,
+            seconds_per_chunk: self.per,
+            recipient: &operator.recipient,
+            recipient_url: &explorer_url("address", &operator.recipient, &operator.rpc_url),
+        });
+        let first = tracks.first().expect("collect_files returns a file");
+        print_listen(
+            "listen from another terminal",
+            &format!("pay --sandbox mpv {url}/{}", first.slug),
+        );
     }
 }
 
@@ -302,8 +346,10 @@ fn load_tracks(files: &[PathBuf], scratch: &Path) -> pay_core::Result<Vec<Arc<Tr
         let mp3 = match SourceFormat::of(file) {
             Some(SourceFormat::Mp3) => file.clone(),
             Some(SourceFormat::Transcode) => {
-                eprintln!("⏺ transcoding {} to MP3 with ffmpeg…", file.display());
-                transcode(file, &scratch.join(format!("track-{index}.mp3")))?
+                let spinner = startup_spinner(format!("converting {} to MP3", title(file)));
+                let mp3 = transcode(file, &scratch.join(format!("track-{index}.mp3")));
+                spinner.finish_and_clear();
+                mp3?
             }
             None => unreachable!("collect_files keeps audio files only"),
         };
@@ -333,13 +379,9 @@ fn load_mp3(source: &Path, mp3: &Path, slug: String) -> pay_core::Result<Track> 
     })?;
     let bytes_per_second = kbps as usize * 1000 / 8;
     assert!(bytes_per_second > 0);
-    let title = source
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| slug.clone());
     Ok(Track {
         slug,
-        title,
+        title: title(source),
         audio: Arc::new(audio),
         bytes_per_second,
     })
@@ -389,6 +431,25 @@ fn transcode(input: &Path, output: &Path) -> pay_core::Result<PathBuf> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// A title from a file name: no extension, and none of the ` [video id]`
+/// that download tools append.
+pub(crate) fn title(path: &Path) -> String {
+    const VIDEO_ID_LENGTH: usize = 11;
+    let stem = path
+        .file_stem()
+        .map(|stem| sanitize_terminal_text(&stem.to_string_lossy()))
+        .unwrap_or_default();
+    let without_id = stem
+        .strip_suffix(']')
+        .and_then(|rest| rest.rsplit_once(" ["))
+        .filter(|(name, id)| {
+            let is_id = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+            !name.trim().is_empty() && id.len() == VIDEO_ID_LENGTH && id.chars().all(is_id)
+        })
+        .map(|(name, _)| name.trim_end().to_string());
+    without_id.unwrap_or(stem)
 }
 
 /// A path segment from a file name: lowercase ASCII letters and digits,
@@ -446,43 +507,44 @@ where
     Ok(router)
 }
 
+/// What a play charges, for the seller's screen.
+#[derive(Clone, Copy)]
+pub(crate) struct Pricing {
+    pub(crate) price_per_chunk: u64,
+    pub(crate) seconds_per_chunk: u64,
+}
+
 /// Send `track` one second per send, paced at 1.25x real time, then end.
-pub(crate) async fn play<S: ChunkScheme>(track: Arc<Track>, mut stream: MeteredStream<S>) {
-    let id = stream.id().clone();
-    eprintln!("⏺ stream {id} opened: {}", track.slug);
+pub(crate) async fn play<S: ChunkScheme>(
+    track: Arc<Track>,
+    mut stream: MeteredStream<S>,
+    screen: Arc<MediaScreen>,
+    pricing: Pricing,
+) {
+    let shown = screen.play(&track, pricing.seconds_per_chunk);
     let period = Duration::from_secs(1) * PACE_DENOMINATOR / PACE_NUMERATOR;
     let mut pace = tokio::time::interval(period);
     // After a pause for a slow refill, send the seconds already due at once:
     // the player's buffer drained while the stream waited, and each second
     // is still metered and paid for.
     pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
-    for second in track.audio.chunks(track.bytes_per_second) {
+    for (second, audio) in (1..).zip(track.audio.chunks(track.bytes_per_second)) {
         pace.tick().await;
-        match stream.send_bytes(second, 1).await {
-            Ok(SendStatus::Delivered) => {}
-            Ok(SendStatus::Ended(end)) => {
-                eprintln!(
-                    "⏺ stream {id} ended early ({:?}): {} chunks, {} charged",
-                    end.reason, end.chunks_purchased, end.total_charged
-                );
-                return;
-            }
+        match stream.send_bytes(audio, 1).await {
+            Ok(SendStatus::Delivered) => shown.delivered(second, pricing.price_per_chunk),
+            Ok(SendStatus::Ended(end)) => return shown.ended(&end),
             Err(error) => {
-                eprintln!("⏺ stream {id} failed: {error}");
+                screen.warn(&format!("{} stopped: {error}", track.title));
                 return;
             }
         }
     }
-    let end = stream.end().await;
-    eprintln!(
-        "⏺ stream {id} ended ({:?}): {} chunks, {} charged",
-        end.reason, end.chunks_purchased, end.total_charged
-    );
+    shown.ended(&stream.end().await);
 }
 
 /// Claim and settle vouchers out of band: `claim` advances each channel's
 /// on-chain watermark, `settle` pays the claimed amount to the recipient.
-fn spawn_claimer(pay: &PayKit) {
+fn spawn_claimer(pay: &PayKit, screen: Arc<MediaScreen>, rpc_url: String) {
     let Some(batch) = pay.x402_batch().cloned() else {
         return;
     };
@@ -491,53 +553,86 @@ fn spawn_claimer(pay: &PayKit) {
         tick.tick().await;
         loop {
             tick.tick().await;
-            let channels: Vec<String> = match batch.store().list_channels().await {
-                Ok(states) => states.into_iter().map(|state| state.channel_id).collect(),
-                Err(error) => {
-                    eprintln!("⏺ claimer: listing channels failed: {error}");
-                    continue;
+            match collect_payments(&batch).await {
+                Ok(Some(payout)) => {
+                    let receipts: Vec<String> = payout
+                        .signatures
+                        .iter()
+                        .map(|signature| receipt_url(signature, &rpc_url))
+                        .collect();
+                    screen.settled(payout.amount, &receipts);
                 }
-            };
-            if channels.is_empty() {
-                continue;
-            }
-            match batch.claim(&channels).await {
-                Ok(signatures) if signatures.is_empty() => continue,
-                Ok(signatures) => eprintln!("⏺ claimer: claimed {}", signatures.len()),
-                Err(error) => {
-                    eprintln!("⏺ claimer: claim failed: {error}");
-                    continue;
-                }
-            }
-            match batch.settle(&channels).await {
-                Ok(signatures) => eprintln!("⏺ claimer: settled {}", signatures.len()),
-                Err(error) => eprintln!("⏺ claimer: settle failed: {error}"),
+                Ok(None) => {}
+                Err(error) => screen.warn(&format!(
+                    "could not collect payments, trying again in {} s: {error}",
+                    CLAIM_INTERVAL.as_secs()
+                )),
             }
         }
     });
 }
 
-fn print_banner(gate: &MediaCommand, tracks: &[Arc<Track>], price: &str, recipient: &str) {
-    let per = gate.per;
-    let host = gate.bind.replace("0.0.0.0", "127.0.0.1");
-    eprintln!("⏺ sandbox — localnet only; mainnet stablecoins cannot move");
-    eprintln!(
-        "⏺ selling {} track(s) at {price} USDC per {per} s, paid to {recipient}",
-        tracks.len()
-    );
-    for track in tracks {
-        let chunks = (track.seconds() as u64).div_ceil(per);
-        eprintln!(
-            "  http://{host}/{}  ({} s, {} USDC, {})",
-            track.slug,
-            track.seconds(),
-            crate::commands::format_stablecoin_amount(chunks.saturating_mul(gate.price)),
-            track.title
-        );
+/// Money that reached the recipient, and the transactions that moved it.
+struct Payout {
+    amount: u64,
+    signatures: Vec<String>,
+}
+
+/// One round of claiming and settling every channel; `None` when nothing
+/// was due.
+async fn collect_payments(
+    batch: &X402BatchSettlement,
+) -> Result<Option<Payout>, Box<dyn std::error::Error + Send + Sync>> {
+    let before = batch.store().list_channels().await?;
+    if before.is_empty() {
+        return Ok(None);
     }
-    if let Some(first) = tracks.first() {
-        eprintln!("⏺ play: pay --sandbox mpv http://{host}/{}", first.slug);
+    let channels: Vec<String> = before
+        .iter()
+        .map(|state| state.channel_id.clone())
+        .collect();
+    batch.claim(&channels).await?;
+    // Also when this round claimed nothing: an earlier round may have
+    // claimed and then failed to settle.
+    let signatures = batch.settle(&channels).await?;
+    if signatures.is_empty() {
+        return Ok(None);
     }
+    let paid_before: HashMap<String, u64> = before
+        .into_iter()
+        .map(|state| (state.channel_id, state.distributed_on_chain))
+        .collect();
+    let amount = batch
+        .store()
+        .list_channels()
+        .await?
+        .iter()
+        .filter_map(|state| {
+            let before = paid_before.get(&state.channel_id)?;
+            Some(state.distributed_on_chain.saturating_sub(*before))
+        })
+        .fold(0, u64::saturating_add);
+    Ok(Some(Payout { amount, signatures }))
+}
+
+/// Where to look a settlement up. pay.sh reads the hosted sandbox only, so a
+/// local chain goes through Solana Explorer, pointed at that chain.
+pub(crate) fn receipt_url(signature: &str, rpc_url: &str) -> String {
+    let network = SolanaNetwork::Localnet;
+    if rpc_url == pay_core::config::SANDBOX_RPC_URL
+        && let Some(url) = pay_core::explorer::tx_url(network.slug(), signature)
+    {
+        return url;
+    }
+    explorer_url("tx", signature, rpc_url)
+}
+
+fn explorer_url(kind: &str, id: &str, rpc_url: &str) -> String {
+    let cluster = SolanaNetwork::Localnet.explorer_cluster(rpc_url);
+    format!(
+        "https://explorer.solana.com/{kind}/{id}{}",
+        solana_explorer_cluster_query(&cluster)
+    )
 }
 
 /// Bitrate of the first MPEG audio Layer III frame.
