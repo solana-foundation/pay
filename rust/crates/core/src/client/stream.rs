@@ -15,7 +15,7 @@
 //! [`RefillGuard`]: pay_kit::x402::client::stream::RefillGuard
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -28,7 +28,7 @@ use pay_kit::x402::protocol::stream::{
     OfferedRequirements, PaymentRequiredFrame, PaymentResponseFrame, PinnedTerms, StreamOffer,
 };
 use tokio::io::AsyncWrite;
-use tracing::warn;
+use tracing::{debug, warn};
 
 pub use pay_kit::x402::client::stream::{StreamError, StreamSummary};
 
@@ -52,6 +52,11 @@ pub const REFILL_SIGN_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Longest the unpaid probe of a stream's open offer may take.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Oldest probed offer that is still paid as it is. Its blockhash lives about
+/// 60 seconds and may already be up to 45 old (pay-kit's `BlockhashCache`);
+/// someone who thought about the price for longer gets a fresh offer.
+const OFFER_AGE_MAX: Duration = Duration::from_secs(15);
 
 /// Longest the paid open may wait for response headers, and a refill for its
 /// answer. Verifying an open reads the chain several times, and a slow RPC
@@ -98,6 +103,9 @@ impl StreamBudget {
 pub struct StreamOpenOffer {
     url: String,
     requirements: BatchRequirements,
+    /// The 402 the entry came from, paid as it is while it is recent.
+    frame: PaymentRequiredFrame,
+    received_at: Instant,
 }
 
 impl StreamOpenOffer {
@@ -146,6 +154,8 @@ pub async fn probe_stream(url: &str) -> Result<StreamOpenOffer> {
     Ok(StreamOpenOffer {
         url: url.to_string(),
         requirements: open_stream_entry(&frame)?,
+        frame,
+        received_at: Instant::now(),
     })
 }
 
@@ -201,8 +211,7 @@ fn opens_stream(extra: &serde_json::Map<String, serde_json::Value>) -> bool {
 
 /// A stream whose budget the wallet approved; [`ApprovedStream::run`] pays it.
 pub struct ApprovedStream {
-    url: String,
-    asset: String,
+    offer: StreamOpenOffer,
     pinned: PinnedTerms,
     budget: StreamBudget,
     max_chunks: u64,
@@ -233,8 +242,7 @@ impl ApprovedStream {
             Some(&offer.url),
         )?;
         Ok(Self {
-            url: offer.url,
-            asset: offer.requirements.asset,
+            offer,
             pinned,
             budget,
             max_chunks,
@@ -255,49 +263,147 @@ impl ApprovedStream {
 
     /// The stream's URL.
     pub fn url(&self) -> &str {
-        &self.url
+        &self.offer.url
     }
 
     /// The mint every chunk is paid in.
     pub fn asset(&self) -> &str {
-        &self.asset
+        &self.offer.requirements.asset
     }
 
     /// Open the stream, write its decoded bytes to `sink`, and pay every
     /// chunk from one channel escrowing the whole budget. Returns when the
     /// server ends the stream; dropping the future closes it.
+    ///
+    /// A sandbox wallet that turns out to be short is funded, and the stream
+    /// opened again, once. Finding out from the refusal keeps every other play
+    /// from waiting for a refill it does not need.
     pub async fn run<W>(self, sink: &mut W) -> Result<StreamSummary>
     where
         W: AsyncWrite + Unpin,
     {
-        if self.approval.auto_fund_surfpool {
-            let pubkey = self.payer_pubkey();
-            let funded =
-                crate::client::sandbox::fund_via_surfpool(&self.approval.rpc_url, &pubkey).await;
-            if let Err(error) = funded {
-                warn!(%error, "could not fund the sandbox wallet; the channel open may fail");
+        let first = if self.offer.received_at.elapsed() <= OFFER_AGE_MAX {
+            self.attempt(Some(&self.offer.frame), sink).await
+        } else {
+            self.attempt(None, sink).await
+        };
+        match first {
+            // Only a refused open is tried again: nothing was served or
+            // charged, and the sink is untouched.
+            Err(StreamError::Open(reason)) if self.approval.auto_fund_surfpool => {
+                if !self.fund_if_short().await {
+                    return Err(pay_error(StreamError::Open(reason)));
+                }
+                self.attempt(None, sink).await.map_err(pay_error)
             }
+            result => result.map_err(pay_error),
         }
+    }
+
+    /// Open and pay the stream against `offer`, or a freshly fetched one.
+    async fn attempt<W>(
+        &self,
+        offer: Option<&PaymentRequiredFrame>,
+        sink: &mut W,
+    ) -> std::result::Result<StreamSummary, StreamError>
+    where
+        W: AsyncWrite + Unpin,
+    {
         let rpc = Arc::new(pay_types::solana_rpc::confirmed_client(
             self.approval.rpc_url.clone(),
         ));
         let signer: Arc<dyn pay_kit::x402::solana_keychain::TransactionSigner> =
             self.approval.signer.clone();
-        let inner = BatchStreamPayer::new(signer, rpc, self.budget.base_units());
         let mut payer = ApprovedPayer {
-            pinned: self.pinned,
-            inner,
+            pinned: self.pinned.clone(),
+            inner: BatchStreamPayer::new(signer, rpc, self.budget.base_units()),
         };
         let limits = StreamLimits {
             max_chunks: Some(self.max_chunks),
             max_total: Some(self.budget.base_units()),
         };
-        run_stream(&self.url, &mut payer, limits, sink).await
+        let client = stream_client(limits)?;
+        let url = &self.offer.url;
+        match offer {
+            Some(offer) => client.run_from_offer(url, offer, &mut payer, sink).await,
+            None => client.run(url, &mut payer, sink).await,
+        }
+    }
+
+    /// Fund the sandbox wallet if it cannot cover the budget. Returns whether
+    /// it did, so the open is worth another try.
+    async fn fund_if_short(&self) -> bool {
+        let pubkey = self.payer_pubkey();
+        let balance = match self.wallet_balance(&pubkey).await {
+            Ok(balance) => balance,
+            Err(error) => {
+                // A wallet that never held the token has no account to read.
+                debug!(%error, "no token balance for the sandbox wallet");
+                0
+            }
+        };
+        if balance >= self.budget.base_units() {
+            return false;
+        }
+        match crate::client::sandbox::fund_via_surfpool(&self.approval.rpc_url, &pubkey).await {
+            Ok(()) => true,
+            Err(error) => {
+                warn!(%error, "could not fund the sandbox wallet");
+                false
+            }
+        }
+    }
+
+    /// What `owner` holds of the stream's asset, in base units.
+    async fn wallet_balance(&self, owner: &str) -> Result<u64> {
+        use pay_kit::core::payment_channels::{find_associated_token_address, parse_pubkey};
+        let requirements = &self.offer.requirements;
+        let key = |text: &str| parse_pubkey(text).map_err(|e| Error::Config(e.to_string()));
+        let (account, _) = find_associated_token_address(
+            &key(owner)?,
+            &key(&requirements.asset)?,
+            &key(&requirements.extra.token_program)?,
+        );
+        let rpc = pay_types::solana_rpc::confirmed_client(self.approval.rpc_url.clone());
+        let balance = tokio::task::spawn_blocking(move || rpc.get_token_account_balance(&account))
+            .await
+            .map_err(|e| Error::Config(format!("balance task: {e}")))?
+            .map_err(|e| Error::Config(format!("wallet balance: {e}")))?;
+        balance
+            .amount
+            .parse()
+            .map_err(|e| Error::Config(format!("wallet balance {:?}: {e}", balance.amount)))
+    }
+}
+
+/// pay-kit's stream client, with pay's limits and timeouts.
+fn stream_client(limits: StreamLimits) -> std::result::Result<StreamClient, StreamError> {
+    assert!(
+        limits.max_chunks.is_some() && limits.max_total.is_some(),
+        "pay never runs an uncapped stream"
+    );
+    Ok(StreamClient::new(limits, DataEncoding::Base64)?
+        .with_request_timeout(STREAM_REQUEST_TIMEOUT))
+}
+
+/// A stream failure as pay reports it.
+fn pay_error(error: StreamError) -> Error {
+    match error {
+        // The sink's reader went away (a player quit, a pipe closed): the
+        // caller tells that apart from a failed payment.
+        StreamError::Sink(io) => Error::Io(io),
+        StreamError::Aborted {
+            reason: AbortReason::MaxChunks | AbortReason::MaxTotal,
+            ..
+        } => Error::PaymentRejected(
+            "the stream reached its budget before its end; a larger --budget plays the rest".into(),
+        ),
+        other => Error::Mpp(format!("metered stream: {other}")),
     }
 }
 
 /// Run one metered stream with any payer. [`ApprovedStream::run`] is the
-/// production caller; tests drive it with a fake payer.
+/// production caller of the same client; tests drive this with a fake payer.
 pub async fn run_stream<P, W>(
     url: &str,
     payer: &mut P,
@@ -308,29 +414,8 @@ where
     P: StreamPayer,
     W: AsyncWrite + Unpin,
 {
-    assert!(
-        limits.max_chunks.is_some() && limits.max_total.is_some(),
-        "pay never runs an uncapped stream"
-    );
-    let client = StreamClient::new(limits, DataEncoding::Base64)
-        .map_err(|e| Error::Config(format!("stream client: {e}")))?
-        .with_request_timeout(STREAM_REQUEST_TIMEOUT);
-    client
-        .run(url, payer, sink)
-        .await
-        .map_err(|error| match error {
-            // The sink's reader went away (a player quit, a pipe closed): the
-            // caller tells that apart from a failed payment.
-            StreamError::Sink(io) => Error::Io(io),
-            StreamError::Aborted {
-                reason: AbortReason::MaxChunks | AbortReason::MaxTotal,
-                ..
-            } => Error::PaymentRejected(
-                "the stream reached its budget before its end; a larger --budget plays the rest"
-                    .into(),
-            ),
-            other => Error::Mpp(format!("metered stream: {other}")),
-        })
+    let client = stream_client(limits).map_err(pay_error)?;
+    client.run(url, payer, sink).await.map_err(pay_error)
 }
 
 fn full_price(requirements: &BatchRequirements) -> Result<Option<u64>> {
@@ -434,8 +519,8 @@ impl StreamPayer for ApprovedPayer {
         &mut self,
         offer: &PaymentRequiredFrame,
     ) -> std::result::Result<(String, OfferedRequirements), pay_kit::x402::Error> {
-        // The client fetches the offer again before paying; the approval
-        // covered the probed terms only.
+        // This may be a later offer than the probed one, whose terms are all
+        // the approval covered.
         let (header, accepted) = self.inner.pay_open(offer).await?;
         if !self.pinned.matches(&accepted) {
             return Err(pay_kit::x402::Error::Other(

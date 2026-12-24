@@ -8,14 +8,14 @@
 use std::collections::HashMap;
 use std::io::IsTerminal as _;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
 
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar};
 use owo_colors::OwoColorize;
 use pay_kit::x402::protocol::stream::{EndReason, StreamEnd};
 use ratatui::text::Span;
 
 use super::media::Track;
+use crate::components::step::{animate, clock};
 use crate::components::terminal::sanitize_terminal_text;
 use crate::components::{PAY_SH_TAGLINE, link, link_with_arrow, render_pay_banner};
 
@@ -38,12 +38,6 @@ const BAR_COLUMNS_MAX: usize = 32;
 
 /// Terminal width assumed when it cannot be read.
 const TERMINAL_COLUMNS_DEFAULT: usize = 80;
-
-/// Time between animation frames: lively, and cheap to redraw over SSH.
-const FRAME_INTERVAL: Duration = Duration::from_millis(140);
-
-/// A small equalizer. indicatif shows the last frame once a line is done.
-const EQUALIZER: &[&str] = &["▂▅▃", "▄▇▂", "▆▃▅", "▃▂▇", "▇▄▃", "▅▆▂", "▂▃▆", "   "];
 
 /// Solana purple and green, the two ends of a progress bar.
 const BAR_START: (u8, u8, u8) = (153, 69, 255);
@@ -342,45 +336,6 @@ pub(crate) fn print_banner() {
     }
 }
 
-/// Something slow that startup is doing: a spinner and a running clock, then
-/// a line that stays. Dropped without `done`, as on an error, it just clears.
-pub(crate) struct StartupStep {
-    line: ProgressBar,
-    started: Instant,
-}
-
-impl StartupStep {
-    pub(crate) fn begin(message: &str) -> Self {
-        let line = ProgressBar::new_spinner();
-        animate(&line, "{spinner:.green} {msg} {elapsed:.dim}");
-        if line.is_hidden() {
-            // Nothing can redraw here, so say it once.
-            eprintln!("{message}");
-        }
-        line.set_message(message.to_string());
-        Self {
-            line,
-            started: Instant::now(),
-        }
-    }
-
-    pub(crate) fn done(self, message: &str) {
-        let seconds = self.started.elapsed().as_secs();
-        self.line.finish_and_clear();
-        eprintln!(
-            "{} {message} {}",
-            "✓".green(),
-            format!("in {}", clock(seconds)).dimmed()
-        );
-    }
-}
-
-impl Drop for StartupStep {
-    fn drop(&mut self) {
-        self.line.finish_and_clear();
-    }
-}
-
 /// The startup screen under the banner.
 pub(crate) fn print_offer(offer: &Offer<'_>) {
     for line in offer_lines(offer) {
@@ -443,14 +398,6 @@ fn offer_lines(offer: &Offer<'_>) -> Vec<String> {
 /// Print a command for someone to listen with.
 pub(crate) fn print_listen(label: &str, command: &str) {
     eprintln!("{}\n  {}\n", label.dimmed(), command.cyan());
-}
-
-fn animate(line: &ProgressBar, template: &str) {
-    let style = ProgressStyle::with_template(template)
-        .expect("a constant, valid template")
-        .tick_strings(EQUALIZER);
-    line.set_style(style);
-    line.enable_steady_tick(FRAME_INTERVAL);
 }
 
 fn live_line(track: &Track, seconds: u64, charged: u64, terminal_columns: usize) -> String {
@@ -556,15 +503,6 @@ fn dollars(amount: u64) -> String {
 }
 
 /// `3:30`, or `1:02:03` past an hour.
-fn clock(seconds: u64) -> String {
-    let (hours, minutes, seconds) = (seconds / 3_600, seconds / 60 % 60, seconds % 60);
-    if hours == 0 {
-        format!("{minutes}:{seconds:02}")
-    } else {
-        format!("{hours}:{minutes:02}:{seconds:02}")
-    }
-}
-
 fn short_key(key: &str) -> String {
     match (key.get(..4), key.get(key.len().saturating_sub(4)..)) {
         (Some(head), Some(tail)) if key.len() > 8 => format!("{head}…{tail}"),

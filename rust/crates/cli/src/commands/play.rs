@@ -13,6 +13,8 @@ use pay_core::client::stream::{
     ApprovedStream, STREAM_BUDGET_DEFAULT_BASE_UNITS, StreamBudget, StreamSummary,
 };
 
+use crate::components::step::Step;
+
 use super::payer_proxy::stream::{
     StreamJob, StreamOutcome, StreamProxy, open_before_playing, stream_to,
 };
@@ -147,8 +149,12 @@ pub(crate) fn fetch_stream(
         .enable_all()
         .build()
         .map_err(|e| pay_core::Error::Config(format!("stream runtime: {e}")))?;
-    announce_opening(&stream);
-    let result = rt.block_on(stream_to(paid_job(stream), tokio::io::stdout()));
+    let step = begin_opening(&stream);
+    let result = rt.block_on(async {
+        let job = open_before_playing(paid_job(stream)).await?;
+        step.done("payment channel open");
+        stream_to(job, tokio::io::stdout()).await
+    });
     match result {
         Ok(summary) => {
             eprintln!("{}", describe_summary(&summary, &asset));
@@ -306,11 +312,11 @@ fn paid_job(stream: ApprovedStream) -> StreamJob {
     Box::new(move |mut pipe| async move { stream.run(&mut pipe).await }.boxed())
 }
 
-/// Tell the user why nothing plays yet.
-fn announce_opening(stream: &ApprovedStream) {
+/// Show the user, live, why nothing plays yet.
+fn begin_opening(stream: &ApprovedStream) -> Step {
     let escrow =
         super::display_token_amount(&stream.budget().base_units().to_string(), stream.asset());
-    eprintln!("Opening the payment channel ({escrow} set aside); this can take a while…");
+    Step::begin(&format!("setting aside {escrow} for the stream"))
 }
 
 /// Serve the stream, run the player on it, stop the stream when it exits.
@@ -321,13 +327,13 @@ fn play(
     let asset = stream.asset().to_string();
     // A player gives up on a source that stays silent, so it starts only once
     // the channel is open and the first bytes are here.
-    announce_opening(&stream);
+    let step = begin_opening(&stream);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| pay_core::Error::Config(format!("stream runtime: {e}")))?;
     let job = runtime.block_on(open_before_playing(paid_job(stream)))?;
-    eprintln!("Channel open; playing.");
+    step.done("payment channel open, playing");
     let proxy = StreamProxy::start(job)?;
     let launch = match launch(&proxy.url) {
         Ok(launch) => launch,

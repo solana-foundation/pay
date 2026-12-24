@@ -29,17 +29,17 @@ use axum::response::Response;
 use axum::routing::{MethodRouter, get};
 use clap::Args;
 use futures_util::StreamExt as _;
+use pay_kit::core::blockhash::BlockhashCache;
 use pay_kit::x402::server::X402BatchSettlement;
 use pay_kit::x402::server::stream::{
     BatchChunkScheme, ChunkScheme, MeteredStream, SendStatus, StreamConfig,
 };
 use pay_kit::{PayKit, PayKitConfig, StreamRequest, paid_batch_stream};
 
-use super::media_screen::{
-    MediaScreen, Offer, StartupStep, print_banner, print_listen, print_offer,
-};
+use super::media_screen::{MediaScreen, Offer, print_banner, print_listen, print_offer};
 use super::payments;
 use crate::components::solana_explorer_cluster_query;
+use crate::components::step::Step;
 use crate::components::terminal::sanitize_terminal_text;
 use crate::network::SolanaNetwork;
 
@@ -211,7 +211,7 @@ impl MediaCommand {
     async fn serve(self, tracks: Vec<Arc<Track>>) -> pay_core::Result<()> {
         let is_hosted =
             payments::resolve_sandbox_rpc_url(None) == pay_core::config::SANDBOX_RPC_URL;
-        let step = StartupStep::begin(if is_hosted {
+        let step = Step::begin(if is_hosted {
             "funding your wallet on the hosted sandbox, which can take a minute"
         } else {
             "funding your sandbox wallet"
@@ -223,6 +223,9 @@ impl MediaCommand {
         let [(_, mint, decimals)] = operator.currency_configs.as_slice() else {
             unreachable!("the sandbox operator takes USDC only");
         };
+        // Every listener's first request is a 402: with a blockhash at hand it
+        // costs no chain call, so the price comes back at once.
+        let blockhashes = BlockhashCache::new();
         let config = PayKitConfig {
             realm: Some("pay-gate-media".into()),
             currency: mint.clone(),
@@ -237,6 +240,7 @@ impl MediaCommand {
             // costs one blocking RPC call per payment scheme, four in all,
             // which a slow sandbox turns into a minute of startup.
             tx_v1: pay_kit::core::tx::TxV1Mode::Off,
+            blockhash_cache: Some(blockhashes.clone()),
             ..Default::default()
         };
         // The kit warns that one wallet both pays fees and gets paid. That
@@ -273,6 +277,8 @@ impl MediaCommand {
             .map_err(|e| pay_core::Error::Config(format!("cannot bind {}: {e}", self.bind)))?;
         self.present(&tracks, &operator);
         screen.open();
+        let rpc = pay_types::solana_rpc::confirmed_client(&operator.rpc_url);
+        tokio::spawn(blockhashes.keep_fresh(Arc::new(rpc)));
         spawn_claimer(&pay, screen, operator.rpc_url);
         axum::serve(listener, app)
             .await
@@ -370,7 +376,7 @@ fn load_tracks(files: &[PathBuf], scratch: &Path) -> pay_core::Result<Vec<Arc<Tr
             Some(SourceFormat::Mp3) => file.clone(),
             Some(SourceFormat::Transcode) => {
                 let title = title(file);
-                let step = StartupStep::begin(&format!("converting {title} to MP3"));
+                let step = Step::begin(&format!("converting {title} to MP3"));
                 let mp3 = transcode(file, &scratch.join(format!("track-{index}.mp3")))?;
                 step.done(&format!("converted {title} to MP3"));
                 mp3
