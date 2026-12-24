@@ -67,11 +67,12 @@ pay --sandbox gate media ~/Music/song.m4a       # in one terminal
 pay --sandbox mpv http://127.0.0.1:4570/song    # in another
 ```
 
-On a terminal, each listener gets a live line with their progress and what
-they have been charged so far, above a running total. Finished plays and
-payouts scroll away above it, with a receipt link for each payout. When stderr
-is not a terminal, or `NO_DNA` is set, plays print one line when they start
-and one when they end.
+The seller sees one live line per listener, a tally per track (what it earned,
+from how many wallets, how many plays completed or were interrupted) and a
+running total. Finished plays scroll away above them. Payout receipts show with
+`-v`. When stderr is not a terminal, or `NO_DNA` is set, each play prints a line when it starts and
+one when it ends, with its track's tally, and every payout its receipt; with
+`PAY_LOG_FORMAT=json` each of those is a JSON object.
 
 Pass files or directories (one level). Each track gets a path from its file
 name, printed at startup; `GET /` lists them for free. Options:
