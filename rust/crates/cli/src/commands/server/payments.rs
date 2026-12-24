@@ -63,6 +63,83 @@ pub(crate) fn load_auto_fee_payer_signer(
     Ok((Arc::new(signer) as Arc<dyn TransactionSigner>, generated))
 }
 
+/// Whether wallet setup says what it is doing. Warnings and errors always
+/// print.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SetupNotices {
+    Shown,
+    /// The caller shows its own progress.
+    Hidden,
+}
+
+/// A sandbox gateway's operator: the auto fee-payer wallet on localnet,
+/// funded on Surfpool, holding the USDC account it is paid into. Payouts go
+/// to the operator's own wallet; sandbox gateways take no recipient flag.
+pub(crate) struct SandboxOperator {
+    pub(crate) network: SolanaNetwork,
+    pub(crate) rpc_url: String,
+    pub(crate) signer: Arc<dyn TransactionSigner>,
+    pub(crate) recipient: String,
+    /// `(symbol, mint, decimals)`: USDC only.
+    pub(crate) currency_configs: Vec<(String, String, u8)>,
+}
+
+/// Load, fund and prepare the sandbox operator, as `pay gate inference` and
+/// `pay gate media` do under `--sandbox`.
+pub(crate) async fn prepare_sandbox_operator(
+    notices: SetupNotices,
+) -> pay_core::Result<SandboxOperator> {
+    let network = SolanaNetwork::Localnet;
+    let rpc_url = resolve_sandbox_rpc_url(None);
+
+    let (signer, generated) = load_auto_fee_payer_signer(&network)?;
+    if generated.is_some() && notices == SetupNotices::Shown {
+        eprintln!("⏺ generated a gateway account on localnet");
+    }
+    let recipient = signer.pubkey().to_string();
+    let recipient_pubkey = solana_pubkey::Pubkey::from_str(&recipient)
+        .map_err(|e| pay_core::Error::Config(format!("gateway wallet pubkey: {e}")))?;
+
+    let currency_configs = vec![{
+        let (mint, decimals) = resolve_currency("USDC", network.slug());
+        ("USDC".to_string(), mint, decimals)
+    }];
+    let stable_requirements = stable_token_account_requirements(&currency_configs, network.slug())?;
+
+    let surfpool_targets = surfpool_funding_targets(&recipient, Some(&recipient));
+    let payout_targets = vec![PayoutRecipientTarget {
+        label: "gateway wallet".to_string(),
+        pubkey: recipient_pubkey,
+    }];
+    let (should_fund, _balances) = prepare_funding_targets(
+        true,
+        &network,
+        &rpc_url,
+        &surfpool_targets,
+        &payout_targets,
+        &stable_requirements,
+        notices,
+    )
+    .await?;
+    ensure_payout_recipient_token_accounts(
+        &[recipient_pubkey],
+        &stable_requirements,
+        network.slug(),
+        &rpc_url,
+        should_fund,
+        Some(signer.clone()),
+    )
+    .await?;
+
+    Ok(SandboxOperator {
+        network,
+        rpc_url,
+        signer,
+        recipient,
+        currency_configs,
+    })
+}
+
 /// Sandbox RPC URL fallback chain.
 ///
 /// In sandbox the spec's `operator.rpc_url` is deliberately dropped from the
@@ -238,21 +315,28 @@ pub(crate) async fn prepare_funding_targets(
     surfpool_targets: &[SurfpoolFundingTarget],
     payout_recipient_targets: &[PayoutRecipientTarget],
     stable_requirements: &[StableTokenAccountRequirement],
+    notices: SetupNotices,
 ) -> pay_core::Result<(bool, Vec<FundingTargetBalance>)> {
     let looks_like_surfpool = rpc_url.contains("surfnet") || rpc_url.contains("surfpool");
     let should_fund = sandbox || looks_like_surfpool;
-    if should_fund {
+    if notices == SetupNotices::Shown {
         crate::components::print_notice(
             crate::components::NoticeLevel::Info,
-            "Preparing sandbox wallets",
+            if should_fund {
+                "Preparing sandbox wallets"
+            } else {
+                "Validating payment configuration"
+            },
             &surfpool_prep_notice_body(
                 rpc_url,
                 surfpool_targets,
                 payout_recipient_targets,
                 stable_requirements,
-                true,
+                should_fund,
             ),
         );
+    }
+    if should_fund {
         for target in surfpool_targets.iter().filter(|target| target.requires_sol) {
             if let Err(e) =
                 pay_core::client::sandbox::fund_via_surfpool(rpc_url, &target.address).await
@@ -274,18 +358,6 @@ pub(crate) async fn prepare_funding_targets(
                 );
             }
         }
-    } else {
-        crate::components::print_notice(
-            crate::components::NoticeLevel::Info,
-            "Validating payment configuration",
-            &surfpool_prep_notice_body(
-                rpc_url,
-                surfpool_targets,
-                payout_recipient_targets,
-                stable_requirements,
-                false,
-            ),
-        );
     }
 
     let balances = validate_funding_target_balances(rpc_url, network, surfpool_targets).await?;
@@ -437,7 +509,7 @@ pub(crate) async fn ensure_payout_recipient_token_accounts(
     };
     let payer = signer.as_ref().map(|signer| signer.pubkey());
     let rpc_endpoint = rpc_endpoint_label(rpc_url);
-    let rpc = pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient::new(rpc_url.to_string());
+    let rpc = pay_types::solana_rpc::confirmed_client(rpc_url.to_string());
     for recipient in recipients {
         for requirement in stable_requirements {
             let mint = solana_pubkey::Pubkey::from_str(&requirement.mint).map_err(|e| {
@@ -515,14 +587,12 @@ async fn sign_and_broadcast_gateway(
     instructions: Vec<solana_instruction::Instruction>,
     rpc_url: &str,
 ) -> pay_core::Result<String> {
-    use pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient;
-
     let url = rpc_url.to_string();
     let signer_pubkey = signer.pubkey();
     let blockhash = tokio::task::spawn_blocking({
         let url = url.clone();
         move || {
-            let rpc = RpcClient::new(url);
+            let rpc = pay_types::solana_rpc::confirmed_client(url);
             rpc.get_latest_blockhash()
                 .map_err(|e| pay_core::Error::Mpp(format!("Failed to fetch blockhash: {e}")))
         }
@@ -543,7 +613,7 @@ async fn sign_and_broadcast_gateway(
         .map_err(|e| pay_core::Error::Mpp(format!("Operator signing failed: {e}")))?;
 
     let confirmed_sig = tokio::task::spawn_blocking(move || {
-        let rpc = RpcClient::new(url);
+        let rpc = pay_types::solana_rpc::confirmed_client(url);
         pay_kit::core::rpc::send_and_confirm_transaction(&rpc, &tx)
             .map_err(|e| pay_core::Error::Mpp(format!("Broadcast failed: {e}")))
     })
@@ -581,13 +651,11 @@ pub(crate) fn init_challenge_binding_secret() -> String {
 /// fall back to a direct fetch when it's empty or stale, so it's purely a
 /// latency optimization — the wire payload is unchanged.
 pub(crate) fn spawn_blockhash_cache(rpc_url: &str) -> pay_kit::mpp::blockhash::BlockhashCache {
-    use pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient;
-
     let blockhash_cache = pay_kit::mpp::blockhash::BlockhashCache::new();
     let cache = blockhash_cache.clone();
     let worker_rpc_url = rpc_url.to_string();
     let refresh = move || {
-        let rpc = RpcClient::new(worker_rpc_url.clone());
+        let rpc = pay_types::solana_rpc::confirmed_client(worker_rpc_url.clone());
         // Fetch blockhash + lastValidBlockHeight + slot in one RPC call:
         // getLatestBlockhash's response context carries the current slot, which
         // the epoch-addressed program needs as the challenge `recentSlot`

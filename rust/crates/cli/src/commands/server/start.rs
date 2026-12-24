@@ -1221,9 +1221,8 @@ fn resolve_session_currency_token_programs(
     rpc_url: &str,
 ) -> pay_core::Result<Vec<solana_pubkey::Pubkey>> {
     use pay_kit::mpp::protocol::solana::programs;
-    use pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient;
 
-    let rpc = RpcClient::new(rpc_url.to_string());
+    let rpc = pay_types::solana_rpc::confirmed_client(rpc_url.to_string());
     currency_configs
         .iter()
         .map(|(symbol, mint, decimals)| {
@@ -1929,6 +1928,7 @@ impl StartCommand {
                 &surfpool_targets,
                 &payout_recipient_targets,
                 &stable_requirements,
+                payments::SetupNotices::Shown,
             )
             .await?;
             let operator_sol = funding_balances

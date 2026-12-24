@@ -17,12 +17,15 @@ pub mod help;
 pub mod http;
 pub mod mcp;
 pub(crate) mod payer_proxy;
+pub mod play;
 pub mod qodercli;
 pub mod sell;
 pub mod send;
 pub mod server;
 pub mod setup;
 pub mod skills;
+#[cfg(test)]
+pub(crate) mod stream_test_support;
 pub mod subscriptions;
 pub mod topup;
 pub mod wget;
@@ -30,6 +33,7 @@ pub mod whoami;
 
 use clap::Subcommand;
 use owo_colors::OwoColorize;
+use pay_core::client::paid_streams::PaidStreams;
 use pay_core::client::receipt;
 use pay_core::client::subscription as sub_client;
 use pay_core::mpp;
@@ -54,6 +58,14 @@ pub enum Command {
     Http(http::HttpCommand),
     /// Fetch a URL using the built-in HTTP client (no external tool required).
     Fetch(fetch::FetchCommand),
+    /// Play a paid x402 metered stream in mpv.
+    Mpv(play::PlayerCommand),
+    /// Play a paid x402 metered stream in ffplay.
+    Ffplay(play::PlayerCommand),
+    /// Play a paid x402 metered stream in VLC.
+    Vlc(play::PlayerCommand),
+    /// Play a paid x402 metered stream in any player: `pay play URL -- PLAYER {url}`.
+    Play(play::PlayCommand),
     /// Run an ACP agent harness with 402 payment support.
     Acp(acp::AcpCommand),
     /// Run Claude Code with 402 payment support.
@@ -171,6 +183,10 @@ impl Command {
             | Command::Wget(_)
             | Command::Http(_)
             | Command::Fetch(_)
+            | Command::Mpv(_)
+            | Command::Ffplay(_)
+            | Command::Vlc(_)
+            | Command::Play(_)
             | Command::Acp(_)
             | Command::Claude(_)
             | Command::Codex(_)
@@ -202,7 +218,11 @@ impl Command {
             Command::Curl(_) => ToolKind::Curl,
             Command::Wget(_) => ToolKind::Wget,
             Command::Http(_) => ToolKind::Http,
-            Command::Fetch(_) => ToolKind::Fetch,
+            Command::Fetch(_)
+            | Command::Mpv(_)
+            | Command::Ffplay(_)
+            | Command::Vlc(_)
+            | Command::Play(_) => ToolKind::Fetch,
             Command::Acp(_) => ToolKind::Acp,
             Command::Claude(_) => ToolKind::Claude,
             Command::Codex(_) => ToolKind::Codex,
@@ -257,6 +277,13 @@ impl Command {
         sandbox: bool,
         alternate_provider: bool,
     ) -> pay_core::Result<()> {
+        let paid_streams = PaidStreams::default_path();
+        let payment_context = play::PaymentContext {
+            payment_cap,
+            network_override,
+            account_override,
+            paid_streams: &paid_streams,
+        };
         let pay_bin = std::env::current_exe()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| "pay".to_string());
@@ -282,7 +309,7 @@ impl Command {
             Command::ConnectOnboard(cmd) => return cmd.run(),
             Command::Topup(cmd) => return cmd.run(),
             Command::Gate { command } => {
-                return command.run(keypair_override, account_override, sandbox);
+                return command.run(keypair_override, account_override, sandbox, verbose);
             }
             Command::Plans { command } => match command {
                 server::PlansCommand::Publish(cmd) => return cmd.run(),
@@ -324,6 +351,12 @@ impl Command {
                 alternate_provider,
             )?),
             Command::Acp(cmd) => std::process::exit(cmd.run(account_override, network_override)?),
+            Command::Mpv(cmd) => std::process::exit(cmd.run(play::Player::Mpv, payment_context)?),
+            Command::Ffplay(cmd) => {
+                std::process::exit(cmd.run(play::Player::Ffplay, payment_context)?)
+            }
+            Command::Vlc(cmd) => std::process::exit(cmd.run(play::Player::Vlc, payment_context)?),
+            Command::Play(cmd) => std::process::exit(cmd.run(payment_context)?),
             Command::Docs { command } => return command.run(),
             Command::Sell { command } => return command.run(),
             _ => {}
@@ -342,6 +375,9 @@ impl Command {
                 pay_core::run_httpie(&cmd.args, network_override, account_override)?,
                 Tool::Http(&cmd.args),
             ),
+            Command::Fetch(cmd) if cmd.stream => {
+                return play::fetch_stream(&cmd.url, cmd.budget, payment_context);
+            }
             Command::Fetch(cmd) => {
                 let prepared = cmd.prepare()?;
                 if prepared.body.is_some() && prepared.validation_body.is_none() {
@@ -404,6 +440,24 @@ impl Command {
             sandbox,
             verbose,
         )
+    }
+}
+
+/// A 402 that offers a metered stream: one payment and a retry cannot buy
+/// it, since every chunk is a refill. curl runs on the stream proxy; the
+/// other tools are pointed at the commands that can play it.
+fn pay_metered_stream(
+    tool: &Tool,
+    resource_url: &str,
+    context: play::PaymentContext<'_>,
+) -> pay_core::Result<()> {
+    match tool {
+        Tool::Curl(args) => std::process::exit(play::reroute_curl(args, resource_url, context)?),
+        Tool::Wget(_) | Tool::Http(_) | Tool::Fetch { .. } => {
+            Err(pay_core::Error::PaymentRejected(format!(
+                "{resource_url} is an x402 metered stream; use `pay fetch --stream {resource_url}`, `pay curl {resource_url}` or `pay mpv {resource_url}`"
+            )))
+        }
     }
 }
 
@@ -795,6 +849,20 @@ fn handle_outcome(
             resource_url,
         } => {
             print_verbose_challenges(&advertised_challenges, verbose, is_json);
+            if auto_pay
+                && pay_core::client::stream::advertises_metered_stream(&advertised_challenges.x402)
+            {
+                return pay_metered_stream(
+                    tool,
+                    &resource_url,
+                    play::PaymentContext {
+                        payment_cap,
+                        network_override,
+                        account_override,
+                        paid_streams: &PaidStreams::default_path(),
+                    },
+                );
+            }
             if auto_pay {
                 enforce_payment_cap(
                     &challenge.requirements.amount,

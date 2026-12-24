@@ -5449,6 +5449,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "solana-commitment-config",
  "solana-pay-kit",
  "solana-pubkey 3.0.0",
  "thiserror 2.0.20",
@@ -8928,9 +8929,10 @@ dependencies = [
 [[package]]
 name = "solana-pay-kit"
 version = "0.10.0"
-source = "git+https://github.com/solana-foundation/pay-kit.git?rev=2c0591ecbbab94d5190ff6bccea9156cc3928da2#2c0591ecbbab94d5190ff6bccea9156cc3928da2"
+source = "git+https://github.com/solana-foundation/pay-kit.git?rev=f3108b1917c0f5940fcf8216266b04a715c41150#f3108b1917c0f5940fcf8216266b04a715c41150"
 dependencies = [
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "bincode",
  "borsh",
@@ -8941,6 +8943,7 @@ dependencies = [
  "ed25519-dalek",
  "five8",
  "five8_core 0.1.2",
+ "futures-core",
  "getrandom 0.3.4",
  "hmac 0.12.1",
  "num-derive 0.4.2",

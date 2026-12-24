@@ -22,6 +22,14 @@ pub enum Error {
     #[error("MPP payment error: {0}")]
     Mpp(String),
 
+    #[error("x402 payment error: {0}")]
+    X402(String),
+
+    /// A stream paid for earlier cannot be had again, for the reason given.
+    /// Nothing was charged; playing it means paying from the start.
+    #[error("{0}")]
+    ReplayGone(&'static str),
+
     #[error("Payment rejected: {0}")]
     PaymentRejected(String),
 

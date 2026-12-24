@@ -6,7 +6,9 @@ pub mod banner;
 pub mod help;
 pub mod link;
 pub mod log_format;
+pub(crate) mod log_writer;
 pub mod notice;
+pub(crate) mod step;
 pub(crate) mod terminal;
 
 pub use account::{

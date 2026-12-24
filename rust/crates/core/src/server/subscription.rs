@@ -652,8 +652,7 @@ pub async fn fetch_plan(rpc_url: &str, plan_pda: &solana_pubkey::Pubkey) -> Resu
     let url = rpc_url.to_string();
     let pda = *plan_pda;
     tokio::task::spawn_blocking(move || -> Result<OnchainPlan> {
-        use pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient;
-        let account = RpcClient::new(url)
+        let account = pay_types::solana_rpc::confirmed_client(url)
             .get_account(&pda)
             .map_err(|e| Error::Mpp(format!("Could not fetch Plan account {pda}: {e}")))?;
         OnchainPlan::decode(&account.data)
@@ -677,13 +676,12 @@ pub async fn check_plan_exists(
     let url = rpc_url.to_string();
     let pda = *plan_pda;
     let outcome = tokio::task::spawn_blocking(move || -> Result<PlanStatus> {
-        use pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient;
         // `get_account_with_commitment` returns `Ok(Response { value:
         // None })` when the account doesn't exist, vs `Err(...)` for
         // any transport / parse / RPC-level failure. That's the
         // distinction we need; the legacy `get_account` collapses both
         // into `Err`, which is why the old impl conflated them.
-        let rpc = RpcClient::new(url);
+        let rpc = pay_types::solana_rpc::confirmed_client(url);
         let commitment = solana_commitment_config::CommitmentConfig::confirmed();
         match rpc.get_account_with_commitment(&pda, commitment) {
             Ok(response) => match response.value {
@@ -835,8 +833,6 @@ async fn sign_and_broadcast(
     instructions: Vec<solana_instruction::Instruction>,
     rpc_url: &str,
 ) -> Result<String> {
-    use pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient;
-
     let url = rpc_url.to_string();
     let signer_pubkey = signer.pubkey();
 
@@ -844,7 +840,7 @@ async fn sign_and_broadcast(
     let blockhash = tokio::task::spawn_blocking({
         let url = url.clone();
         move || {
-            let rpc = RpcClient::new(url);
+            let rpc = pay_types::solana_rpc::confirmed_client(url);
             rpc.get_latest_blockhash()
                 .map_err(|e| Error::Mpp(format!("Failed to fetch blockhash: {e}")))
         }
@@ -865,7 +861,7 @@ async fn sign_and_broadcast(
         .map_err(|e| Error::Mpp(format!("Operator signing failed: {e}")))?;
 
     let confirmed_sig = tokio::task::spawn_blocking(move || {
-        let rpc = RpcClient::new(url);
+        let rpc = pay_types::solana_rpc::confirmed_client(url);
         pay_kit::core::rpc::send_and_confirm_transaction(&rpc, &tx)
             .map_err(|e| Error::Mpp(format!("Broadcast failed: {e}")))
     })

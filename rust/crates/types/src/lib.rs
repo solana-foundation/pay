@@ -5,6 +5,7 @@ pub mod deployment_policy;
 pub mod landing;
 pub mod metering;
 pub mod registry;
+pub mod solana_rpc;
 pub mod splits;
 
 /// Well-known mint addresses for supported Solana stablecoins.

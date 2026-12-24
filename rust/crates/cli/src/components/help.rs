@@ -7,17 +7,18 @@ Options:
 {options}";
 
 pub const SUPPORTED_PASS_THROUGH_COMMANDS: &[&str] = &[
-    "curl", "wget", "http", "claude", "codex", "goose", "qodercli", "whoami",
+    "curl", "wget", "http", "mpv", "ffplay", "vlc", "claude", "codex", "goose", "qodercli",
+    "whoami",
 ];
 pub const DEVELOPER_COMMANDS: &[&str] = &["gate", "plans", "catalog"];
 pub const AGENT_COMMANDS: &[&str] = &["mcp", "skills"];
 pub const ACCOUNT_MANAGEMENT_COMMANDS: &[&str] =
     &["topup", "account", "setup", "send", "subscriptions"];
-pub const OTHER_COMMANDS: &[&str] = &["fetch", "install"];
+pub const OTHER_COMMANDS: &[&str] = &["fetch", "play", "install"];
 
 pub const ROOT_COMMAND_SUMMARY: &str = "\
 Supported pass-through:
-  \x1b[1mcurl\x1b[0m, \x1b[1mwget\x1b[0m, \x1b[1mhttp\x1b[0m, \x1b[1mclaude\x1b[0m, \x1b[1mcodex\x1b[0m, \x1b[1mgoose\x1b[0m, \x1b[1mqodercli\x1b[0m, \x1b[1mwhoami\x1b[0m
+  \x1b[1mcurl\x1b[0m, \x1b[1mwget\x1b[0m, \x1b[1mhttp\x1b[0m, \x1b[1mmpv\x1b[0m, \x1b[1mffplay\x1b[0m, \x1b[1mvlc\x1b[0m, \x1b[1mclaude\x1b[0m, \x1b[1mcodex\x1b[0m, \x1b[1mgoose\x1b[0m, \x1b[1mqodercli\x1b[0m, \x1b[1mwhoami\x1b[0m
 
 Developers:
   \x1b[1mgate\x1b[0m:    Gate APIs, local demos, or inference with stablecoin payments
@@ -37,5 +38,6 @@ Account management:
 
 Other:
   \x1b[1mfetch\x1b[0m:   Fetch a URL using the built-in HTTP client (no external tool required)
+  \x1b[1mplay\x1b[0m:    Play a paid x402 metered stream in any media player
   \x1b[1minstall\x1b[0m: Add a provider source (shorthand for `skills add`)
 ";

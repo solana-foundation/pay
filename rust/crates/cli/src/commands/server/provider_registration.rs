@@ -98,8 +98,7 @@ pub async fn register_service(
     let url = rpc_url.to_string();
     let existing_pda = pda;
     let (existing, rent_lamports) = tokio::task::spawn_blocking(move || {
-        use pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient;
-        let rpc = RpcClient::new(url);
+        let rpc = pay_types::solana_rpc::confirmed_client(url);
         let commitment = solana_commitment_config::CommitmentConfig::confirmed();
         let account = rpc
             .get_account_with_commitment(&existing_pda, commitment)
@@ -329,18 +328,18 @@ async fn sign_simulate_and_broadcast(
     instruction: Instruction,
     rpc_url: &str,
 ) -> pay_core::Result<String> {
-    use pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient;
-
     let url = rpc_url.to_string();
     let signer_pubkey = signer.pubkey();
     let blockhash = tokio::task::spawn_blocking({
         let url = url.clone();
         move || {
-            RpcClient::new(url).get_latest_blockhash().map_err(|error| {
-                pay_core::Error::Mpp(format!(
-                    "failed to fetch provider registration blockhash: {error}"
-                ))
-            })
+            pay_types::solana_rpc::confirmed_client(url)
+                .get_latest_blockhash()
+                .map_err(|error| {
+                    pay_core::Error::Mpp(format!(
+                        "failed to fetch provider registration blockhash: {error}"
+                    ))
+                })
         }
     })
     .await
@@ -363,7 +362,7 @@ async fn sign_simulate_and_broadcast(
         })?;
 
     tokio::task::spawn_blocking(move || {
-        let rpc = RpcClient::new(url);
+        let rpc = pay_types::solana_rpc::confirmed_client(url);
         let simulation =
             pay_kit::core::rpc::simulate_transaction(&rpc, &transaction).map_err(|error| {
                 pay_core::Error::Mpp(format!("provider registration simulation failed: {error}"))

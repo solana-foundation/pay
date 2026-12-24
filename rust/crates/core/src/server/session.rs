@@ -1153,7 +1153,7 @@ async fn settlement_tx_version(rpc_url: Option<String>) -> pay_kit::core::tx::Tx
     tokio::task::spawn_blocking(move || {
         pay_kit::core::tx::highest(
             &pay_kit::core::tx::TxV1Mode::Auto
-                .resolve(&pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient::new(url)),
+                .resolve(&pay_types::solana_rpc::confirmed_client(url)),
         )
     })
     .await

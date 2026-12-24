@@ -41,6 +41,24 @@ pub struct FetchCommand {
     /// MIME type for --body or --body-file. File types are inferred by default.
     #[arg(long, value_name = "MIME")]
     pub content_type: Option<String>,
+
+    /// Pay an x402 metered stream and write its decoded bytes to stdout as
+    /// they arrive, e.g. `pay fetch --stream URL | ffplay -nodisp -`.
+    #[arg(
+        long,
+        conflicts_with_all = ["method", "headers", "body", "body_file", "form_fields", "form_files", "content_type"]
+    )]
+    pub stream: bool,
+
+    /// Most to spend on the stream, in USDC (default 0.10). Escrowed up
+    /// front; what the stream does not use stays in the payment channel.
+    #[arg(
+        long,
+        value_name = "AMOUNT",
+        requires = "stream",
+        value_parser = crate::parse_stablecoin_cap
+    )]
+    pub budget: Option<u64>,
 }
 
 pub struct PreparedFetchRequest {
@@ -253,6 +271,32 @@ mod tests {
     struct TestCli {
         #[command(flatten)]
         command: FetchCommand,
+    }
+
+    #[test]
+    fn stream_mode_is_a_bare_get_with_an_optional_budget() {
+        let cli = TestCli::try_parse_from([
+            "pay-fetch",
+            "--stream",
+            "--budget",
+            "0.25",
+            "https://example.com/song",
+        ])
+        .unwrap();
+        assert!(cli.command.stream);
+        assert_eq!(cli.command.budget, Some(250_000));
+        let plain = TestCli::try_parse_from(["pay-fetch", "https://example.com/song"]).unwrap();
+        assert!(!plain.command.stream);
+        assert!(
+            TestCli::try_parse_from(["pay-fetch", "--budget", "1", "https://example.com/song"])
+                .is_err(),
+            "--budget needs --stream"
+        );
+        for conflicting in [["--body", "x"], ["-X", "POST"], ["-H", "A: b"]] {
+            let mut args = vec!["pay-fetch", "--stream", "https://example.com/song"];
+            args.extend(conflicting);
+            assert!(TestCli::try_parse_from(args).is_err(), "{conflicting:?}");
+        }
     }
 
     #[test]

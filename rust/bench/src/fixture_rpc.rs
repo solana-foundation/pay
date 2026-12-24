@@ -170,7 +170,10 @@ impl FixtureRpc {
             },
         );
         Self {
-            client: Arc::new(RpcClient::new(url)),
+            client: Arc::new(RpcClient::new_with_commitment(
+                url,
+                CommitmentConfig::finalized(),
+            )),
             tx_pipeline,
             limiter: RateLimiter::new(config.rpc_requests_per_second, config.rpc_burst),
             in_flight: Semaphore::new(config.reconcile_concurrency.max(config.submit_concurrency)),
