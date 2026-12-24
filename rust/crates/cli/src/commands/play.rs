@@ -1,10 +1,10 @@
 //! Play a paid x402 metered stream in a local media player.
 //!
-//! `pay mpv <url>`, `pay ffplay <url>`, `pay vlc <url>` and
-//! `pay play <url> -- <player> {url} [args]` approve the stream's budget once,
-//! serve the stream's decoded bytes on a loopback URL (the payer proxy's
-//! stream mode), run the player on that URL, and stop the stream when the
-//! player exits. `pay fetch --stream` and `pay curl` on a stream offer reuse
+//! `pay mpv <url>`, `pay ffplay <url>` and `pay vlc <url>` approve the
+//! stream's budget once, run the player with the stream's decoded bytes on its
+//! standard input, and stop the stream when the player exits.
+//! `pay play <url> -- <player> {url} [args]` does the same for any player,
+//! through a loopback URL (the payer proxy's stream mode). `pay fetch --stream` and `pay curl` on a stream offer reuse
 //! the same pieces.
 
 use clap::Args;
@@ -16,7 +16,7 @@ use pay_core::client::stream::{
 use crate::components::step::Step;
 
 use super::payer_proxy::stream::{
-    StreamJob, StreamOutcome, StreamProxy, open_before_playing, stream_to,
+    StreamJob, StreamOutcome, StreamProxy, open_before_playing, play_on_stdin, stream_to,
 };
 
 /// Stands for the loopback stream URL in `pay play`'s player command line.
@@ -81,9 +81,35 @@ impl Player {
             Self::Vlc => "vlc",
         }
     }
+
+    /// Options that keep the player from reading far ahead. By default mpv
+    /// buffers 150 MB and VLC 16 MB, whole songs at audio bitrates, and go on
+    /// while paused: the listener would pay for all of it. ffplay stops by
+    /// itself about a second ahead. The user's own options come later and win.
+    fn read_ahead_args(self) -> &'static [&'static str] {
+        match self {
+            // Ten seconds outlast a slow payment, for half a cent at the
+            // default price.
+            Self::Mpv => &["--cache-secs=10"],
+            // 128 KiB: eight seconds of 128 kbps audio. VLC raises the buffer
+            // to its read size, 16 MB unless lowered too.
+            Self::Vlc => &["--prefetch-buffer-size=128", "--prefetch-read-size=4096"],
+            Self::Ffplay => &[],
+        }
+    }
+
+    /// How the player is told to read its standard input. None of the three
+    /// needs it for its controls: mpv takes keys from the terminal itself, the
+    /// others from their window.
+    fn stdin_input(self) -> &'static str {
+        match self {
+            Self::Mpv | Self::Vlc => "fd://0",
+            Self::Ffplay => "pipe:0",
+        }
+    }
 }
 
-/// A child process to run on the local stream URL.
+/// A child process to run on the stream.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Launch {
     pub(crate) program: String,
@@ -102,9 +128,7 @@ impl PlayerCommand {
     pub fn run(self, player: Player, context: PaymentContext<'_>) -> pay_core::Result<i32> {
         let (url, player_args) = self.url_and_player_args()?;
         let stream = open_paid_stream(url, self.budget, context)?;
-        play(stream, |local| {
-            Ok(player_launch(player, player_args, local))
-        })
+        play_in(player, player_args, stream)
     }
 
     /// The stream URL (the first argument) and the player's arguments.
@@ -319,14 +343,10 @@ fn begin_opening(stream: &ApprovedStream) -> Step {
     Step::begin(&format!("setting aside {escrow} for the stream"))
 }
 
-/// Serve the stream, run the player on it, stop the stream when it exits.
-fn play(
-    stream: ApprovedStream,
-    launch: impl FnOnce(&str) -> pay_core::Result<Launch>,
-) -> pay_core::Result<i32> {
-    let asset = stream.asset().to_string();
-    // A player gives up on a source that stays silent, so it starts only once
-    // the channel is open and the first bytes are here.
+/// Pay for the stream's opening and wait for its first bytes: a player gives
+/// up on a source that stays silent, so it starts only after this. The job
+/// runs on the returned runtime.
+fn open(stream: ApprovedStream) -> pay_core::Result<(tokio::runtime::Runtime, StreamJob)> {
     let step = begin_opening(&stream);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -334,6 +354,36 @@ fn play(
         .map_err(|e| pay_core::Error::Config(format!("stream runtime: {e}")))?;
     let job = runtime.block_on(open_before_playing(paid_job(stream)))?;
     step.done("payment channel open, playing");
+    Ok((runtime, job))
+}
+
+/// Run a known player with the stream on its standard input.
+fn play_in(
+    player: Player,
+    player_args: &[String],
+    stream: ApprovedStream,
+) -> pay_core::Result<i32> {
+    let asset = stream.asset().to_string();
+    let (runtime, job) = open(stream)?;
+    let launch = player_launch(player, player_args);
+    let mut command = tokio::process::Command::new(&launch.program);
+    command.args(&launch.args);
+    let (status, outcome) = runtime
+        .block_on(play_on_stdin(job, command))
+        .map_err(|error| launch_error(&launch.program, error))?;
+    eprintln!("{}", describe_outcome(Some(&outcome), &asset));
+    Ok(exit_code(status))
+}
+
+/// Serve the stream on a loopback URL, run any program on it, stop the stream
+/// when it exits.
+fn play(
+    stream: ApprovedStream,
+    launch: impl FnOnce(&str) -> pay_core::Result<Launch>,
+) -> pay_core::Result<i32> {
+    let asset = stream.asset().to_string();
+    // Held to the end: the stream runs on it.
+    let (_runtime, job) = open(stream)?;
     let proxy = StreamProxy::start(job)?;
     let launch = match launch(&proxy.url) {
         Ok(launch) => launch,
@@ -352,20 +402,33 @@ fn run_child(launch: &Launch) -> pay_core::Result<i32> {
     let status = std::process::Command::new(&launch.program)
         .args(&launch.args)
         .status()
-        .map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => pay_core::Error::CommandNotFound {
-                cmd: launch.program.clone(),
-            },
-            _ => pay_core::Error::Io(error),
-        })?;
-    // A player killed by a signal has no code; report a failure.
-    Ok(status.code().unwrap_or(1))
+        .map_err(|error| launch_error(&launch.program, error))?;
+    Ok(exit_code(status))
 }
 
-fn player_launch(player: Player, player_args: &[String], local_url: &str) -> Launch {
-    let mut args = player_args.to_vec();
+fn launch_error(program: &str, error: std::io::Error) -> pay_core::Error {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => pay_core::Error::CommandNotFound {
+            cmd: program.to_string(),
+        },
+        _ => pay_core::Error::Io(error),
+    }
+}
+
+/// A player killed by a signal has no code; report a failure.
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    status.code().unwrap_or(1)
+}
+
+fn player_launch(player: Player, player_args: &[String]) -> Launch {
+    let mut args: Vec<String> = player
+        .read_ahead_args()
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+    args.extend_from_slice(player_args);
     // ffplay reads options before the input only; the others accept both.
-    args.push(local_url.to_string());
+    args.push(player.stdin_input().to_string());
     Launch {
         program: player.program().to_string(),
         args,
@@ -558,17 +621,21 @@ mod tests {
     }
 
     #[test]
-    fn known_players_get_the_local_url_last() {
-        let launch = player_launch(Player::Ffplay, &strings(&["-nodisp"]), "http://l/t");
+    fn known_players_read_their_standard_input_last() {
+        let launch = player_launch(Player::Ffplay, &strings(&["-nodisp"]));
         assert_eq!(
             launch,
             Launch {
                 program: "ffplay".into(),
-                args: strings(&["-nodisp", "http://l/t"]),
+                args: strings(&["-nodisp", "pipe:0"]),
             }
         );
-        assert_eq!(player_launch(Player::Vlc, &[], "u").program, "vlc");
-        assert_eq!(player_launch(Player::Mpv, &[], "u").args, strings(&["u"]));
+        assert_eq!(player_launch(Player::Vlc, &[]).program, "vlc");
+        assert_eq!(
+            player_launch(Player::Mpv, &strings(&["--cache-secs=60"])).args,
+            strings(&["--cache-secs=10", "--cache-secs=60", "fd://0"]),
+            "the user's own setting comes last and wins"
+        );
     }
 
     #[test]

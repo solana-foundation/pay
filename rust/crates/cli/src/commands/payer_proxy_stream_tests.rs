@@ -3,13 +3,16 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::http::{StatusCode, header};
 use futures_util::FutureExt as _;
-use pay_kit::x402::client::stream::StreamLimits;
-use pay_kit::x402::protocol::stream::EndReason;
+use pay_kit::x402::client::stream::{StreamLimits, StreamPayer};
+use pay_kit::x402::protocol::stream::{
+    EndReason, OfferedRequirements, PaymentRequiredFrame, PaymentResponseFrame,
+};
 use pay_kit::x402::server::stream::{MeteredStream, SendStatus, StreamConfig};
 use tokio::io::AsyncWrite;
 
@@ -347,4 +350,128 @@ async fn a_reader_that_leaves_an_opened_stream_ends_it() {
         ended.expect("ends promptly"),
         Err(pay_core::Error::Io(_))
     ));
+}
+
+/// Counts what [`FakePayer`] pays for.
+struct CountingPayer(Arc<std::sync::atomic::AtomicU64>);
+
+#[async_trait::async_trait]
+impl StreamPayer for CountingPayer {
+    async fn pay_open(
+        &mut self,
+        offer: &PaymentRequiredFrame,
+    ) -> Result<(String, OfferedRequirements), pay_kit::x402::Error> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        FakePayer.pay_open(offer).await
+    }
+
+    async fn pay_refill(
+        &mut self,
+        chunk: u64,
+        offer: &PaymentRequiredFrame,
+    ) -> Result<String, pay_kit::x402::Error> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        FakePayer.pay_refill(chunk, offer).await
+    }
+
+    fn apply_receipt(
+        &mut self,
+        receipt: &PaymentResponseFrame,
+    ) -> Result<(), pay_kit::x402::Error> {
+        FakePayer.apply_receipt(receipt)
+    }
+
+    fn abandon(&mut self, chunk: u64) {
+        FakePayer.abandon(chunk);
+    }
+}
+
+/// A paused player stays open and stops reading. The server here sends as
+/// fast as it is paid, so only the buffers on the way bound what is bought
+/// meanwhile; playing on then loses nothing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_player_stops_the_payments_until_it_plays_on() {
+    const UNITS: usize = 1_000;
+    /// Bytes bought ahead at most: a 64 KB pipe, pay's two, the server's
+    /// connection to a client that stopped reading, and slack.
+    const AHEAD_BYTES_MAX: u64 = 256 * 1024;
+    let (url, song) = song_server(UNITS).await;
+    let payments = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut payer = CountingPayer(payments.clone());
+    let limits = StreamLimits {
+        max_chunks: Some(UNITS as u64),
+        max_total: Some(1_000_000_000),
+    };
+    let job: StreamJob = Box::new(move |mut writer| {
+        async move {
+            pay_core::client::stream::run_stream(&url, &mut payer, limits, &mut writer).await
+        }
+        .boxed()
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let (resume, heard) = (
+        directory.path().join("resume"),
+        directory.path().join("heard"),
+    );
+    let mut player = tokio::process::Command::new("sh");
+    player
+        .arg("-c")
+        .arg(r#"while [ ! -e "$1" ]; do sleep 0.1; done; cat > "$2""#)
+        .arg("player")
+        .args([&resume, &heard])
+        .kill_on_drop(true);
+    let job = open_before_playing(job).await.unwrap();
+    let playing = tokio::spawn(play_on_stdin(job, player));
+
+    // Paused: the payments must come to rest, not merely slow down.
+    let settled = tokio::time::timeout(TIMEOUT, async {
+        let mut seen = 0;
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let now = payments.load(Ordering::SeqCst);
+            if now == seen && now > 0 {
+                return now;
+            }
+            seen = now;
+        }
+    })
+    .await
+    .expect("payments stop while the player is paused");
+    let bought = settled * UNITS_PER_CHUNK * UNIT_BYTES as u64;
+    assert!(
+        bought <= AHEAD_BYTES_MAX,
+        "{bought} bytes bought while paused"
+    );
+
+    std::fs::write(&resume, b"").unwrap();
+    let (status, outcome) = tokio::time::timeout(TIMEOUT, playing)
+        .await
+        .expect("the stream resumes")
+        .unwrap()
+        .unwrap();
+    assert!(status.success());
+    assert!(matches!(outcome, StreamOutcome::Ended(_)), "{outcome:?}");
+    assert_eq!(std::fs::read(&heard).unwrap(), song);
+}
+
+/// Quitting the player ends the stream, however much of it is left.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_player_that_quits_ends_the_stream_on_its_input() {
+    let (url, _) = song_server(1_000).await;
+    let job = open_before_playing(fake_job(url, generous()))
+        .await
+        .unwrap();
+    let mut player = tokio::process::Command::new("sh");
+    player.args(["-c", "head -c 1000 >/dev/null; exit 3"]);
+    let (status, outcome) = tokio::time::timeout(TIMEOUT, play_on_stdin(job, player))
+        .await
+        .expect("the stream ends with the player")
+        .unwrap();
+    assert_eq!(status.code(), Some(3));
+    assert!(
+        matches!(outcome, StreamOutcome::Closed | StreamOutcome::Stopped),
+        "{outcome:?}"
+    );
 }

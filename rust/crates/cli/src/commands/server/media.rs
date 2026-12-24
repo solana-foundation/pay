@@ -32,7 +32,7 @@ use futures_util::StreamExt as _;
 use pay_kit::core::blockhash::BlockhashCache;
 use pay_kit::x402::server::X402BatchSettlement;
 use pay_kit::x402::server::stream::{
-    BatchChunkScheme, ChunkScheme, MeteredStream, SendStatus, StreamConfig,
+    BatchChunkScheme, ChunkScheme, MeteredStream, REFILL_TIMEOUT_MAX, SendStatus, StreamConfig,
 };
 use pay_kit::{PayKit, PayKitConfig, StreamRequest, paid_batch_stream};
 
@@ -227,6 +227,9 @@ impl MediaCommand {
             seconds.map(|seconds| seconds.div_ceil(self.per)),
             Some(self.refill_at),
         )
+        // A listener who pauses stops paying: wait for them as long as the kit
+        // allows, ten minutes, instead of its one-minute default.
+        .and_then(|config| config.with_refill_timeout(REFILL_TIMEOUT_MAX))
         .map_err(|e| {
             pay_core::Error::Config(format!(
                 "--refill-at must be between half of --per and --per: {e}"
