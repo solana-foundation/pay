@@ -135,6 +135,26 @@ gate charges on localnet only for now and refuses to start without
 `--sandbox`. Its operator is the sandbox gateway wallet, funded on Surfpool
 and paid into directly.
 
+## Sharing on your tailnet
+
+```sh
+pay --sandbox gate media ~/Music/song.m4a --tailnet
+```
+
+`--tailnet`, also on `pay gate inference` and `pay gate api`, makes the gate
+reachable at `https://<machine>.<tailnet>.ts.net:<port>` from the machines on
+your tailnet, until pay exits. It runs the `tailscale serve` of the Tailscale
+installed on this machine, which must be logged in, with MagicDNS and HTTPS
+certificates on.
+
+- The gate itself listens on loopback only, so nothing on the local network
+  reaches it. A port open to the internet with Tailscale Funnel is refused.
+- Who may connect is up to your tailnet's access rules; pay adds none.
+- Buyer and gate must use the same chain. On the hosted sandbox they do. When
+  `PAY_RPC_URL` is a local Surfpool, it is shared too, and pay prints the
+  command for the other machine with its `PAY_RPC_URL`. Surfpool lets anyone
+  who reaches it change any account, so share it only with play money.
+
 ## Sandbox setup
 
 `--sandbox` points both commands at the hosted Surfpool sandbox

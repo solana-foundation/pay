@@ -41,6 +41,7 @@ use super::media_screen::{
     MediaScreen, Offer, Receipts, ScreenMode, print_banner, print_listen, print_offer,
 };
 use super::payments;
+use super::tailnet::{GateShare, tailnet_bind};
 use crate::components::solana_explorer_cluster_query;
 use crate::components::step::Step;
 use crate::components::terminal::sanitize_terminal_text;
@@ -120,6 +121,12 @@ pub struct MediaCommand {
     #[arg(long, default_value = DEFAULT_BIND)]
     pub bind: String,
 
+    /// Share the gate on your tailnet over HTTPS until pay exits, through the
+    /// Tailscale installed on this machine. Never on the public internet. In
+    /// sandbox mode a local Solana RPC is shared with it.
+    #[arg(long)]
+    pub tailnet: bool,
+
     /// Charge on localnet only (required for now; also set by `pay --sandbox`).
     #[arg(short = 's', long)]
     pub sandbox: bool,
@@ -164,7 +171,7 @@ impl SourceFormat {
 
 impl MediaCommand {
     pub fn run(
-        self,
+        mut self,
         _legacy_signer_source: Option<&str>,
         _account_override: Option<&str>,
         global_sandbox: bool,
@@ -180,6 +187,9 @@ impl MediaCommand {
         // Refuse bad pricing before the transcode; each track's own config
         // adds its length.
         self.stream_config(None)?;
+        if self.tailnet {
+            self.bind = tailnet_bind(&self.bind)?;
+        }
         probe_bind(&self.bind)?;
         let files = collect_files(&self.paths)?;
         print_banner();
@@ -191,10 +201,20 @@ impl MediaCommand {
             .enable_all()
             .build()
             .map_err(|e| pay_core::Error::Config(format!("tokio runtime: {e}")))?;
+        // Before the gate is up, so a Tailscale problem costs nothing else.
+        let sandbox_rpc = super::tailnet::sandbox_rpc_url();
+        let share = self
+            .tailnet
+            .then(|| {
+                let step = Step::begin("sharing on your tailnet");
+                GateShare::start(&self.bind, Some(&sandbox_rpc))
+                    .inspect(|_| step.done("shared on your tailnet"))
+            })
+            .transpose()?;
         let log_format = pay_core::Config::load()?.log_format;
         let mode = ScreenMode::detect(log_format);
         let screen = MediaScreen::new(mode, Receipts::choose(mode, is_verbose));
-        rt.block_on(self.serve(tracks, Arc::new(screen)))
+        rt.block_on(self.serve(tracks, share, Arc::new(screen)))
     }
 
     /// The metering of a track of `seconds`, whose `maxChunks` tells a buyer
@@ -234,6 +254,7 @@ impl MediaCommand {
     async fn serve(
         self,
         tracks: Vec<Arc<Track>>,
+        share: Option<GateShare>,
         screen: Arc<MediaScreen>,
     ) -> pay_core::Result<()> {
         let is_hosted =
@@ -301,7 +322,7 @@ impl MediaCommand {
         let listener = tokio::net::TcpListener::bind(&self.bind)
             .await
             .map_err(|e| pay_core::Error::Config(format!("cannot bind {}: {e}", self.bind)))?;
-        self.present(&tracks, &operator);
+        self.present(&tracks, &operator, share.as_ref());
         screen.open();
         let rpc = pay_types::solana_rpc::confirmed_client(&operator.rpc_url);
         tokio::spawn(blockhashes.keep_fresh(Arc::new(rpc)));
@@ -312,7 +333,12 @@ impl MediaCommand {
     }
 
     /// Show what is on sale, and how to listen to it.
-    fn present(&self, tracks: &[Arc<Track>], operator: &payments::SandboxOperator) {
+    fn present(
+        &self,
+        tracks: &[Arc<Track>],
+        operator: &payments::SandboxOperator,
+        share: Option<&GateShare>,
+    ) {
         let url = format!("http://{}", self.bind.replace("0.0.0.0", "127.0.0.1"));
         print_offer(&Offer {
             tracks,
@@ -327,6 +353,17 @@ impl MediaCommand {
             "listen from another terminal",
             &format!("pay --sandbox mpv {url}/{}", first.slug),
         );
+        if let Some(share) = share {
+            print_listen(
+                "listen from another machine on your tailnet",
+                &format!(
+                    "{}pay --sandbox mpv {}/{}",
+                    share.buyer_env(),
+                    share.url,
+                    first.slug
+                ),
+            );
+        }
     }
 }
 
