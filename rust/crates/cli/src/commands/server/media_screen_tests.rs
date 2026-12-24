@@ -134,6 +134,22 @@ fn a_cancelled_play_leaves_the_screen() {
 }
 
 #[test]
+fn an_opening_shows_until_it_plays() {
+    let screen = Arc::new(MediaScreen::with_live(false));
+    let opening = screen.opening(&track("Golden", 10));
+    assert!(plain(&total_line(&screen.takings())).contains("first listener is paying"));
+    screen.opened(opening.id());
+    assert!(screen.takings().openings.is_empty());
+    drop(opening);
+    assert!(!screen.close_opening(1), "closed exactly once");
+
+    let abandoned = screen.opening(&track("Golden", 10));
+    assert_eq!(abandoned.id(), 2, "ids are never reused");
+    drop(abandoned);
+    assert!(screen.takings().openings.is_empty());
+}
+
+#[test]
 fn the_total_tells_earned_from_paid_out() {
     let mut takings = Takings::default();
     assert!(plain(&total_line(&takings)).contains("waiting for your first listener"));

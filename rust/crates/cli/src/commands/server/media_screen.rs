@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::io::IsTerminal as _;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use owo_colors::OwoColorize;
@@ -19,7 +19,7 @@ use super::media::Track;
 use crate::components::terminal::sanitize_terminal_text;
 use crate::components::{PAY_SH_TAGLINE, link, link_with_arrow, render_pay_banner};
 
-/// Plays with a live line of their own. More would push the finished plays
+/// Listeners with a live line of their own. More would push the finished plays
 /// off a small terminal; the total still counts the others.
 const LIVE_LINES_MAX: usize = 8;
 
@@ -71,6 +71,9 @@ struct Takings {
     live: HashMap<u64, u64>,
     /// Paid out on chain.
     settled: u64,
+    openings_seen: u64,
+    /// The lines of first payments still confirming, by opening id.
+    openings: HashMap<u64, ProgressBar>,
 }
 
 impl Takings {
@@ -130,18 +133,10 @@ impl MediaScreen {
         let mut takings = self.takings();
         takings.plays += 1;
         let number = takings.plays;
-        let has_line = self.is_live && takings.live.len() < LIVE_LINES_MAX;
+        let line = self.live_line(&takings, "{spinner:.green} {msg}");
         takings.live.insert(number, 0);
         self.refresh_total(&takings);
         drop(takings);
-        let line = if has_line {
-            // Joined first: a line that animates on its own draws over the rest.
-            let line = self.lines.insert_before(&self.total, ProgressBar::hidden());
-            animate(&line, "{spinner:.green} {msg}");
-            line
-        } else {
-            ProgressBar::hidden()
-        };
         if !self.is_live {
             self.print(&format!(
                 "{} {} {}",
@@ -160,6 +155,56 @@ impl MediaScreen {
         play.line
             .set_message(live_line(track, 0, 0, terminal_columns()));
         play
+    }
+
+    /// Someone sent their first payment for `track`; show it confirming.
+    pub(crate) fn opening(self: &Arc<Self>, track: &Arc<Track>) -> Opening {
+        let mut takings = self.takings();
+        takings.openings_seen += 1;
+        let id = takings.openings_seen;
+        let line = self.live_line(&takings, "{spinner:.yellow} {msg} {elapsed:.dim}");
+        line.set_message(format!(
+            "{}  {}",
+            fit(&track.title, TITLE_COLUMNS_MAX).bold(),
+            "confirming a listener's first payment".dimmed()
+        ));
+        takings.openings.insert(id, line);
+        self.refresh_total(&takings);
+        Opening {
+            screen: self.clone(),
+            track: track.clone(),
+            id,
+            is_accepted: false,
+        }
+    }
+
+    /// Opening `id` is paid and about to play.
+    pub(crate) fn opened(&self, id: u64) {
+        self.close_opening(id);
+    }
+
+    /// Clear the line of opening `id`; false when it was already gone.
+    fn close_opening(&self, id: u64) -> bool {
+        let mut takings = self.takings();
+        let Some(line) = takings.openings.remove(&id) else {
+            return false;
+        };
+        line.finish_and_clear();
+        self.refresh_total(&takings);
+        true
+    }
+
+    /// A new animated line above the total, or a hidden one when nothing can
+    /// redraw or the screen has enough of them.
+    fn live_line(&self, takings: &Takings, template: &str) -> ProgressBar {
+        let shown = takings.live.len() + takings.openings.len();
+        if !self.is_live || shown >= LIVE_LINES_MAX {
+            return ProgressBar::hidden();
+        }
+        // Joined first: a line that animates on its own draws over the rest.
+        let line = self.lines.insert_before(&self.total, ProgressBar::hidden());
+        animate(&line, template);
+        line
     }
 
     /// `amount` reached the seller's wallet in `receipt_urls`' transactions.
@@ -186,6 +231,11 @@ impl MediaScreen {
         self.print(&format!("{} {message}", "!".yellow().bold()));
     }
 
+    #[cfg(test)]
+    pub(crate) fn openings_count(&self) -> usize {
+        self.takings().openings.len()
+    }
+
     fn takings(&self) -> MutexGuard<'_, Takings> {
         self.takings
             .lock()
@@ -194,6 +244,41 @@ impl MediaScreen {
 
     fn refresh_total(&self, takings: &Takings) {
         self.total.set_message(total_line(takings));
+    }
+}
+
+/// A listener's first payment, from its arrival until the play starts.
+pub(crate) struct Opening {
+    screen: Arc<MediaScreen>,
+    track: Arc<Track>,
+    id: u64,
+    is_accepted: bool,
+}
+
+impl Opening {
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The payment is valid; only its confirmation is left.
+    pub(crate) fn accepted(&mut self) {
+        self.is_accepted = true;
+    }
+}
+
+/// Gone before `opened`: refused, unconfirmed, or the listener gave up. A
+/// refusal stays silent, because clients correct those and ask again.
+impl Drop for Opening {
+    fn drop(&mut self) {
+        let was_waiting = self.screen.close_opening(self.id);
+        if was_waiting && self.is_accepted {
+            self.screen.print(&format!(
+                "{} {}  {}",
+                "■".yellow(),
+                fit(&self.track.title, TITLE_COLUMNS_MAX),
+                "never started: no confirmed payment, or the listener left".dimmed()
+            ));
+        }
     }
 }
 
@@ -257,12 +342,43 @@ pub(crate) fn print_banner() {
     }
 }
 
-/// Show `message` with a spinner while startup works on something slow.
-/// Clear it with `finish_and_clear`; hidden where nothing can redraw.
-pub(crate) fn startup_spinner(message: String) -> ProgressBar {
-    let spinner = animated("{spinner:.green} {msg}");
-    spinner.set_message(message);
-    spinner
+/// Something slow that startup is doing: a spinner and a running clock, then
+/// a line that stays. Dropped without `done`, as on an error, it just clears.
+pub(crate) struct StartupStep {
+    line: ProgressBar,
+    started: Instant,
+}
+
+impl StartupStep {
+    pub(crate) fn begin(message: &str) -> Self {
+        let line = ProgressBar::new_spinner();
+        animate(&line, "{spinner:.green} {msg} {elapsed:.dim}");
+        if line.is_hidden() {
+            // Nothing can redraw here, so say it once.
+            eprintln!("{message}");
+        }
+        line.set_message(message.to_string());
+        Self {
+            line,
+            started: Instant::now(),
+        }
+    }
+
+    pub(crate) fn done(self, message: &str) {
+        let seconds = self.started.elapsed().as_secs();
+        self.line.finish_and_clear();
+        eprintln!(
+            "{} {message} {}",
+            "✓".green(),
+            format!("in {}", clock(seconds)).dimmed()
+        );
+    }
+}
+
+impl Drop for StartupStep {
+    fn drop(&mut self) {
+        self.line.finish_and_clear();
+    }
 }
 
 /// The startup screen under the banner.
@@ -277,6 +393,7 @@ fn offer_lines(offer: &Offer<'_>) -> Vec<String> {
     let field = |label: &str, value: String| format!("{}  {value}", format!("{label:<8}").dimmed());
     let hourly = offer.price_per_chunk.saturating_mul(3_600) / offer.seconds_per_chunk;
     let mut lines = vec![
+        String::new(),
         field("network", format!("sandbox {}", "· play money".dimmed())),
         field(
             "price",
@@ -326,12 +443,6 @@ fn offer_lines(offer: &Offer<'_>) -> Vec<String> {
 /// Print a command for someone to listen with.
 pub(crate) fn print_listen(label: &str, command: &str) {
     eprintln!("{}\n  {}\n", label.dimmed(), command.cyan());
-}
-
-fn animated(template: &str) -> ProgressBar {
-    let line = ProgressBar::new_spinner();
-    animate(&line, template);
-    line
 }
 
 fn animate(line: &ProgressBar, template: &str) {
@@ -386,6 +497,9 @@ fn blend(column: usize, last_column: usize) -> (u8, u8, u8) {
 }
 
 fn total_line(takings: &Takings) -> String {
+    if takings.plays == 0 && !takings.openings.is_empty() {
+        return "your first listener is paying".dimmed().to_string();
+    }
     if takings.plays == 0 {
         return "waiting for your first listener".dimmed().to_string();
     }

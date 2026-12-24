@@ -78,8 +78,11 @@ mod with_a_fake_cli {
         cli
     }
 
+    // `mv` because the share is polled meanwhile: a plain write can be read
+    // half done.
     const SHARES_4570: &str = r#"echo "$@" > args; echo $$ > pid
-        echo '{"Foreground":{"s":{"TCP":{"4570":{"HTTPS":true}}}}}' > serve.json
+        echo '{"Foreground":{"s":{"TCP":{"4570":{"HTTPS":true}}}}}' > next.json
+        mv next.json serve.json
         exec sleep 60"#;
 
     fn is_alive(pid: &str) -> bool {
