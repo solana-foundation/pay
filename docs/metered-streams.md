@@ -27,17 +27,33 @@ What happens:
    before playing; without a terminal to ask on, or with `--budget` set, it
    plays up to the budget and says so. `--yolo-upto` is never exceeded. The
    wallet then approves one escrow: the full price, or the budget if lower.
-3. A loopback proxy (the payer proxy's stream mode) serves the decoded bytes
-   on `http://127.0.0.1:<port>/<token>`, where the token is 256 random bits.
-   It serves one `GET`; a second one gets `409`, since a replay would pay
-   again.
-4. Once the payment channel is confirmed on chain and the first bytes are in,
-   pay runs the player on that URL. Every refill is a voucher on the same
-   channel. When the player exits, pay stops the stream and prints what it
-   cost.
+3. Once the payment channel is confirmed on chain and the first bytes are in,
+   pay runs the player with the decoded bytes on its standard input. Every
+   refill is a voucher on the same channel. When the player exits, pay stops
+   the stream and prints what it cost.
 
+`pay play` runs any program, so it hands over a URL instead: a loopback proxy
+(the payer proxy's stream mode) serves the bytes on
+`http://127.0.0.1:<port>/<token>`, where the token is 256 random bits. It
+serves one `GET`; a second one gets `409`, since a replay would pay again.
 `pay curl` on a stream offer does the same with curl as the player, swapping
 the stream URL in curl's arguments for the local one.
+
+## Pausing
+
+Pausing the player pauses the payments. pay cannot see the pause itself: the
+player stops reading, the buffers between it and the server fill up, and pay
+buys no more until they drain. What is already in them is paid for, so they
+are kept short: `pay mpv` limits mpv to 10 seconds ahead
+(`--cache-secs=10`) and `pay vlc` limits VLC to 128 KiB; the same options
+after the URL override them.
+
+With `pay play` and `pay curl` the program reads a local connection, whose
+system buffers hold more: up to 400 KB on macOS, 25 seconds of 128 kbps
+audio. The player's own buffer comes on top.
+
+`pay gate media` waits ten minutes for a paused listener, then ends the
+stream and settles what was played. An ended stream cannot be resumed.
 
 ## Limits
 

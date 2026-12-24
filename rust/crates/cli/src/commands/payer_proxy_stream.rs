@@ -12,6 +12,11 @@
 //! 3. the bytes cross a bounded pipe, so a slow player slows the stream and
 //!    a closed player closes it;
 //! 4. [`StreamProxy::stop`] ends the stream when the player exits.
+//!
+//! The kernel's socket buffers hold up to 400 KB for a paused player on
+//! macOS, which pay cannot lower and the listener pays for. A player that can
+//! read its standard input gets the stream there instead ([`play_on_stdin`]):
+//! a pipe holds 64 KB at most.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -32,12 +37,15 @@ use super::serve_loopback;
 /// Random bytes in a proxy token (256 bits, hex encoded in the path).
 const TOKEN_BYTES: usize = 32;
 
-/// Bytes buffered between the paid stream and its reader. Small enough
-/// that a stalled reader pauses the stream within a chunk or two.
-const PIPE_BYTES: usize = 256 * 1024;
+/// Bytes in flight in each of pay's pipes. Everything between the server and
+/// the player's ear is paid for, and a paused player stops the payments only
+/// once every buffer on the way is full, so they are all kept short: this is
+/// one second of 128 kbps audio.
+const PIPE_BYTES: usize = 16 * 1024;
 
-/// Largest read handed to the reader in one piece.
-const READ_CHUNK_BYTES: usize = 16 * 1024;
+/// Largest read handed to the reader in one piece. Small because hyper queues
+/// up to 16 pieces for a connection that is not being read.
+const READ_CHUNK_BYTES: usize = 4 * 1024;
 
 /// Longest the proxy waits for the first decoded bytes. Short of the opening
 /// itself, which [`open_before_playing`] has already waited out.
@@ -70,6 +78,20 @@ pub(crate) enum StreamOutcome {
     Closed,
     /// The proxy was stopped first (the player exited).
     Stopped,
+}
+
+impl StreamOutcome {
+    /// How a stream that ran to its own end did.
+    fn of(result: pay_core::Result<StreamSummary>) -> Self {
+        match result {
+            Ok(summary) => Self::Ended(summary),
+            Err(pay_core::Error::Io(_)) => Self::Closed,
+            Err(error) => {
+                tracing::warn!(%error, "metered stream failed");
+                Self::Failed(error.to_string())
+            }
+        }
+    }
 }
 
 /// The secret path segment that guards a proxy. Only [`ProxyToken::generate`]
@@ -287,16 +309,9 @@ async fn drive(
     outcome: std::sync::mpsc::Sender<StreamOutcome>,
 ) {
     let ended = tokio::select! {
-        result = job(writer) => match result {
-            Ok(summary) => StreamOutcome::Ended(summary),
-            Err(pay_core::Error::Io(_)) => StreamOutcome::Closed,
-            Err(error) => StreamOutcome::Failed(error.to_string()),
-        },
+        result = job(writer) => StreamOutcome::of(result),
         _ = stop.wait_for(|stopped| *stopped) => StreamOutcome::Stopped,
     };
-    if let StreamOutcome::Failed(error) = &ended {
-        tracing::warn!(%error, "metered stream failed");
-    }
     // The receiver is gone only when the process is already exiting.
     let _ = outcome.send(ended);
 }
@@ -430,6 +445,29 @@ where
         // the output's error, which says why.
         (Err(_), Err(error)) => Err(pay_core::Error::Io(error)),
         (Err(error), Ok(_)) => Err(error),
+    }
+}
+
+/// Run a player with the stream on its standard input, until it exits. The
+/// stream ends with it, and stops being paid for while the player does not
+/// read.
+pub(crate) async fn play_on_stdin(
+    job: StreamJob,
+    mut player: tokio::process::Command,
+) -> std::io::Result<(std::process::ExitStatus, StreamOutcome)> {
+    let mut child = player.stdin(std::process::Stdio::piped()).spawn()?;
+    let stdin = child.stdin.take().expect("stdin was just piped");
+    let mut streaming = std::pin::pin!(stream_to(job, stdin));
+    tokio::select! {
+        // A player closes its input as it exits: when both are ready, the
+        // stream's own ending says more.
+        biased;
+        ended = &mut streaming => {
+            let outcome = StreamOutcome::of(ended);
+            // The input is closed; the player still has its buffer to play.
+            Ok((child.wait().await?, outcome))
+        }
+        status = child.wait() => Ok((status?, StreamOutcome::Stopped)),
     }
 }
 
