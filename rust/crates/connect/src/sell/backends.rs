@@ -309,11 +309,10 @@ impl Operator {
     /// Prime the blockhash cache and keep it fresh from a background thread,
     /// so challenges never wait on RPC.
     pub fn spawn_blockhash_refresh(&self) {
-        use pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient;
         let cache = self.blockhashes.clone();
         let rpc_url = self.rpc_url.clone();
         let refresh = move || {
-            let rpc = RpcClient::new(rpc_url.expose().to_string());
+            let rpc = pay_types::solana_rpc::confirmed_client(rpc_url.expose().to_string());
             match pay_kit::mpp::blockhash::fetch_blockhash_with_slot(&rpc, rpc.commitment()) {
                 Ok(entry) => cache.set(entry.blockhash, entry.last_valid_block_height, entry.slot),
                 Err(error) => tracing::warn!(

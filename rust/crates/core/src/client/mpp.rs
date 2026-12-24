@@ -8,7 +8,6 @@ use pay_kit::mpp::client::{
 };
 use pay_kit::mpp::protocol::solana::default_rpc_url;
 use pay_kit::mpp::solana_keychain::SolanaSigner;
-use pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient;
 use pay_kit::mpp::{ChargeRequest, parse_www_authenticate_all};
 use pay_types::Stablecoin;
 use tracing::{info, warn};
@@ -228,7 +227,7 @@ pub fn build_credential_with_override(
         )?;
 
     let rpc_url = resolve_rpc_url(&network, embedded_blockhash);
-    let rpc = RpcClient::new(rpc_url.clone());
+    let rpc = pay_types::solana_rpc::confirmed_client(rpc_url.clone());
 
     info!(
         amount = %request.amount,
@@ -1097,7 +1096,7 @@ mod tests {
     #[test]
     fn a_challenge_for_another_network_than_the_selected_one_is_not_signed() {
         let challenge = challenge_for_currency("USDC", "1000");
-        let rpc = RpcClient::new("http://127.0.0.1:9".to_string());
+        let rpc = pay_types::solana_rpc::confirmed_client("http://127.0.0.1:9".to_string());
         let signer = pay_kit::mpp::solana_keychain::MemorySigner::from_bytes(
             &ed25519_dalek::SigningKey::generate(&mut rand::thread_rng()).to_keypair_bytes(),
         )

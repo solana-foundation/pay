@@ -2094,8 +2094,7 @@ async fn run_batch(runtime: &SettlementRuntime) -> Result<SettleSessionsMetrics,
 async fn accepted_tx_versions(rpc_url: &str) -> Vec<pay_kit::core::tx::TxVersion> {
     let rpc_url = rpc_url.to_owned();
     tokio::task::spawn_blocking(move || {
-        pay_kit::core::tx::TxV1Mode::Auto
-            .resolve(&pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient::new(rpc_url))
+        pay_kit::core::tx::TxV1Mode::Auto.resolve(&pay_types::solana_rpc::confirmed_client(rpc_url))
     })
     .await
     .unwrap_or_else(|_| vec![pay_kit::core::tx::TxVersion::V0])

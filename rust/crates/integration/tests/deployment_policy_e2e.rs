@@ -154,9 +154,11 @@ async fn open(harness: &Harness, host: &str, payer: &SigningKey, price: u64) -> 
     // Surfpool exposes blockhash context at its processed tip, one slot before
     // the confirmed bank used to verify opens. Wait without changing the
     // challenged slot or bypassing the server's open-slot verification.
-    let rpc = pay_kit::mpp::solana_rpc_client::nonblocking::rpc_client::RpcClient::new(
-        harness.endpoints.rpc.clone(),
-    );
+    let rpc =
+        pay_kit::mpp::solana_rpc_client::nonblocking::rpc_client::RpcClient::new_with_commitment(
+            harness.endpoints.rpc.clone(),
+            solana_commitment_config::CommitmentConfig::confirmed(),
+        );
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while rpc
             .get_slot_with_commitment(solana_commitment_config::CommitmentConfig::confirmed())
@@ -171,7 +173,7 @@ async fn open(harness: &Harness, host: &str, payer: &SigningKey, price: u64) -> 
     .expect("local confirmed bank reaches the challenged slot");
     let operator = Pubkey::from_str(request.method_details.operator.as_deref().unwrap()).unwrap();
     let blockhash = OpenBlockhash::verify(
-        &pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient::new(harness.endpoints.rpc.clone()),
+        &pay_types::solana_rpc::confirmed_client(harness.endpoints.rpc.clone()),
         &request,
     )
     .await

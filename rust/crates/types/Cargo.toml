@@ -9,6 +9,7 @@ license.workspace = true
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+solana-commitment-config = { workspace = true }
 solana-pubkey = { workspace = true }
 thiserror = { workspace = true }
 # Single source of truth for stablecoin mint addresses — pay-types re-exports

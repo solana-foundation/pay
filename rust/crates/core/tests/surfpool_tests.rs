@@ -294,8 +294,7 @@ async fn full_payment_flow_with_surfnet() {
     let payer = Keypair::new();
     surfnet.fund_sol(&payer.pubkey(), 2_000_000_000).await;
     let signer = MemorySigner::from_bytes(&payer.to_bytes()).unwrap();
-    let rpc =
-        pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient::new(surfnet.rpc_url().to_string());
+    let rpc = pay_types::solana_rpc::confirmed_client(surfnet.rpc_url().to_string());
     let auth = pay_kit::mpp::client::build_credential_header(&signer, &rpc, &challenge)
         .await
         .unwrap();
@@ -416,8 +415,7 @@ async fn replayed_authorization_is_rejected() {
     let payer = Keypair::new();
     surfnet.fund_sol(&payer.pubkey(), 2_000_000_000).await;
     let signer = MemorySigner::from_bytes(&payer.to_bytes()).unwrap();
-    let rpc =
-        pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient::new(surfnet.rpc_url().to_string());
+    let rpc = pay_types::solana_rpc::confirmed_client(surfnet.rpc_url().to_string());
     let auth = pay_kit::mpp::client::build_credential_header(&signer, &rpc, &challenge)
         .await
         .unwrap();
@@ -748,7 +746,7 @@ async fn push_session_full_flow() {
         &payer_signer,
         session_signer,
         pay_kit::mpp::client::OpenBlockhash::verify(
-            &pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient::new(rpc_url.clone()),
+            &pay_types::solana_rpc::confirmed_client(rpc_url.clone()),
             &challenged_request,
         )
         .await

@@ -243,8 +243,7 @@ async fn run() -> Result<CloseChannelsMetrics, JobError> {
     // Version 1 when the cluster gate is active: reclaim batches fit 62
     // channels instead of 28.
     let tx_version = pay_kit::core::tx::highest(
-        &TxV1Mode::Auto
-            .resolve(&pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient::new(rpc_url.clone())),
+        &TxV1Mode::Auto.resolve(&pay_types::solana_rpc::confirmed_client(rpc_url.clone())),
     );
     info!(tx_version = %tx_version, "transaction version for operator transactions");
     let treasury_owner = if config.treasury_owner.trim().is_empty() {

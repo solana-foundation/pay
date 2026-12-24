@@ -29,7 +29,6 @@ use pay_kit::mpp::program::subscriptions::{
     find_event_authority_pda, parse_pubkey,
 };
 use pay_kit::mpp::solana_keychain::{SolanaSigner, TransactionSigner};
-use pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient;
 use pay_kit::mpp::{PaymentChallenge, parse_www_authenticate};
 use solana_pubkey::Pubkey;
 
@@ -353,7 +352,7 @@ async fn broadcast_direct(
     let blockhash = tokio::task::spawn_blocking({
         let url = url.clone();
         move || {
-            let rpc = RpcClient::new(url);
+            let rpc = pay_types::solana_rpc::confirmed_client(url);
             rpc.get_latest_blockhash()
                 .map_err(|e| pay_core::Error::Mpp(format!("Failed to fetch blockhash: {e}")))
         }
@@ -374,7 +373,7 @@ async fn broadcast_direct(
         .map_err(|e| pay_core::Error::Mpp(format!("Subscriber signing failed: {e}")))?;
 
     let confirmed = tokio::task::spawn_blocking(move || {
-        let rpc = RpcClient::new(url);
+        let rpc = pay_types::solana_rpc::confirmed_client(url);
         pay_kit::core::rpc::send_and_confirm_transaction(&rpc, &tx)
             .map_err(|e| pay_core::Error::Mpp(format!("Broadcast failed: {e}")))
     })
@@ -417,7 +416,7 @@ async fn broadcast_via_gateway(
     let blockhash = tokio::task::spawn_blocking({
         let url = url.clone();
         move || {
-            let rpc = RpcClient::new(url);
+            let rpc = pay_types::solana_rpc::confirmed_client(url);
             rpc.get_latest_blockhash()
                 .map_err(|e| pay_core::Error::Mpp(format!("Failed to fetch blockhash: {e}")))
         }
@@ -442,7 +441,7 @@ async fn broadcast_via_gateway(
         .map_err(|e| pay_core::Error::Mpp(format!("Failed to serialise tx: {e}")))?;
 
     // ── Sign the USDC charge credential against the probed challenge ───
-    let rpc = RpcClient::new(url.clone());
+    let rpc = pay_types::solana_rpc::confirmed_client(url.clone());
     let authorization = build_credential_header(signer.as_ref(), &rpc, &challenge)
         .await
         .map_err(|e| pay_core::Error::Mpp(format!("Failed to build charge credential: {e}")))?;

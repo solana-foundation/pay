@@ -9,7 +9,6 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use pay_kit::mpp::ChargeRequest;
 use pay_kit::mpp::solana_keychain::memory::MemorySigner;
-use pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient;
 
 use super::{
     BenchScheme, Endpoint, Load, PerUserFunding, PreparedRequest, RequestSource, ResolvedPrice,
@@ -166,7 +165,7 @@ impl RequestSource for ChargeSource {
             .map_err(|e| anyhow::anyhow!("charge: parse challenge: {e}"))?;
         let signer = MemorySigner::from_bytes(&self.keypair)
             .map_err(|e| anyhow::anyhow!("signer from keypair: {e}"))?;
-        let rpc = RpcClient::new(self.rpc_url.clone());
+        let rpc = pay_types::solana_rpc::confirmed_client(self.rpc_url.clone());
         let auth = pay_kit::mpp::client::build_credential_header(&signer, &rpc, &challenge)
             .await
             .map_err(|e| anyhow::anyhow!("charge: build credential: {e}"))?;

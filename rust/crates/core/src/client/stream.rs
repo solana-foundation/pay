@@ -27,7 +27,6 @@ use pay_kit::x402::client::stream::{
 use pay_kit::x402::protocol::stream::{
     OfferedRequirements, PaymentRequiredFrame, PaymentResponseFrame, PinnedTerms, StreamOffer,
 };
-use pay_kit::x402::solana_rpc_client::rpc_client::RpcClient;
 use tokio::io::AsyncWrite;
 use tracing::warn;
 
@@ -279,7 +278,9 @@ impl ApprovedStream {
                 warn!(%error, "could not fund the sandbox wallet; the channel open may fail");
             }
         }
-        let rpc = Arc::new(RpcClient::new(self.approval.rpc_url.clone()));
+        let rpc = Arc::new(pay_types::solana_rpc::confirmed_client(
+            self.approval.rpc_url.clone(),
+        ));
         let signer: Arc<dyn pay_kit::x402::solana_keychain::TransactionSigner> =
             self.approval.signer.clone();
         let inner = BatchStreamPayer::new(signer, rpc, self.budget.base_units());

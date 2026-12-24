@@ -509,7 +509,7 @@ pub(crate) async fn ensure_payout_recipient_token_accounts(
     };
     let payer = signer.as_ref().map(|signer| signer.pubkey());
     let rpc_endpoint = rpc_endpoint_label(rpc_url);
-    let rpc = pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient::new(rpc_url.to_string());
+    let rpc = pay_types::solana_rpc::confirmed_client(rpc_url.to_string());
     for recipient in recipients {
         for requirement in stable_requirements {
             let mint = solana_pubkey::Pubkey::from_str(&requirement.mint).map_err(|e| {
@@ -587,14 +587,12 @@ async fn sign_and_broadcast_gateway(
     instructions: Vec<solana_instruction::Instruction>,
     rpc_url: &str,
 ) -> pay_core::Result<String> {
-    use pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient;
-
     let url = rpc_url.to_string();
     let signer_pubkey = signer.pubkey();
     let blockhash = tokio::task::spawn_blocking({
         let url = url.clone();
         move || {
-            let rpc = RpcClient::new(url);
+            let rpc = pay_types::solana_rpc::confirmed_client(url);
             rpc.get_latest_blockhash()
                 .map_err(|e| pay_core::Error::Mpp(format!("Failed to fetch blockhash: {e}")))
         }
@@ -615,7 +613,7 @@ async fn sign_and_broadcast_gateway(
         .map_err(|e| pay_core::Error::Mpp(format!("Operator signing failed: {e}")))?;
 
     let confirmed_sig = tokio::task::spawn_blocking(move || {
-        let rpc = RpcClient::new(url);
+        let rpc = pay_types::solana_rpc::confirmed_client(url);
         pay_kit::core::rpc::send_and_confirm_transaction(&rpc, &tx)
             .map_err(|e| pay_core::Error::Mpp(format!("Broadcast failed: {e}")))
     })
@@ -653,13 +651,11 @@ pub(crate) fn init_challenge_binding_secret() -> String {
 /// fall back to a direct fetch when it's empty or stale, so it's purely a
 /// latency optimization — the wire payload is unchanged.
 pub(crate) fn spawn_blockhash_cache(rpc_url: &str) -> pay_kit::mpp::blockhash::BlockhashCache {
-    use pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient;
-
     let blockhash_cache = pay_kit::mpp::blockhash::BlockhashCache::new();
     let cache = blockhash_cache.clone();
     let worker_rpc_url = rpc_url.to_string();
     let refresh = move || {
-        let rpc = RpcClient::new(worker_rpc_url.clone());
+        let rpc = pay_types::solana_rpc::confirmed_client(worker_rpc_url.clone());
         // Fetch blockhash + lastValidBlockHeight + slot in one RPC call:
         // getLatestBlockhash's response context carries the current slot, which
         // the epoch-addressed program needs as the challenge `recentSlot`
