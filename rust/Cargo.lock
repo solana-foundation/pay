@@ -8929,7 +8929,7 @@ dependencies = [
 [[package]]
 name = "solana-pay-kit"
 version = "0.10.0"
-source = "git+https://github.com/solana-foundation/pay-kit.git?rev=1ffe47d88a494c2d5d98fa90c5a1004ea3d4a9c0#1ffe47d88a494c2d5d98fa90c5a1004ea3d4a9c0"
+source = "git+https://github.com/solana-foundation/pay-kit.git?rev=f3108b1917c0f5940fcf8216266b04a715c41150#f3108b1917c0f5940fcf8216266b04a715c41150"
 dependencies = [
  "async-trait",
  "axum",
