@@ -108,7 +108,8 @@ borsh = "1"
 serde_yml = { workspace = true }
 toml = { workspace = true }
 reqwest = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
+# `test-util` lets tests move the clock instead of waiting.
+tokio = { workspace = true, features = ["full", "test-util"] }
 serde_json = { workspace = true }
 tower = "0.5"
 serial_test = "3"

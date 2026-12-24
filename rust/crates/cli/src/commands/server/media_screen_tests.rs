@@ -214,3 +214,192 @@ fn a_listener_who_is_back_is_charged_for_new_seconds_only() {
         assert_eq!(charged(), expected, "second {second}");
     }
 }
+
+mod logging {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    /// A screen whose lines are kept.
+    fn recorded(mode: ScreenMode, receipts: Receipts) -> (Arc<MediaScreen>, Lines) {
+        let lines = Lines::default();
+        let write = lines.0.clone();
+        let screen = MediaScreen::with_writer(
+            mode,
+            receipts,
+            Box::new(move |line| write.lock().unwrap().push(plain(line))),
+        );
+        (Arc::new(screen), lines)
+    }
+
+    #[derive(Default)]
+    struct Lines(Arc<Mutex<Vec<String>>>);
+
+    impl Lines {
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+
+        /// The one event logged since the last call: its level and fields.
+        fn event(&self) -> (String, Value) {
+            let lines = self.take();
+            let [line] = lines.as_slice() else {
+                panic!("one event expected: {lines:?}");
+            };
+            let mut event: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(event["target"], "pay::gate::media");
+            let timestamp = event["timestamp"].as_str().unwrap();
+            assert!(chrono::DateTime::parse_from_rfc3339(timestamp).is_ok());
+            let level = event["level"].as_str().unwrap().to_string();
+            (level, event["fields"].take())
+        }
+    }
+
+    #[test]
+    fn a_play_is_a_line_when_it_starts_and_one_when_it_ends() {
+        let (screen, lines) = recorded(ScreenMode::Lines, Receipts::Shown);
+        let play = screen.play(&track("Golden", 210), "ann", 2, 0);
+        assert_eq!(lines.take(), ["♪ Golden #1 started"]);
+        play.delivered(72, 1_000);
+        assert!(lines.take().is_empty(), "a log has no live line");
+        play.ended(&end(EndReason::ClientClosed, 72, "36000"));
+        assert_eq!(
+            lines.take(),
+            ["■ Golden  #1 left at 1:12  +$0.036  · $0.036 from 1 listener · 1 interrupted"]
+        );
+    }
+
+    #[test]
+    fn a_listener_who_is_back_is_told_apart() {
+        let (screen, lines) = recorded(ScreenMode::Lines, Receipts::Shown);
+        let _play = screen.play(&track("Golden", 210), "ann", 2, 72);
+        assert_eq!(lines.take(), ["♪ Golden #1 is back, 1:12 already paid"]);
+    }
+
+    #[test]
+    fn json_events_carry_the_play_and_its_tally() {
+        let (screen, lines) = recorded(ScreenMode::Json, Receipts::Shown);
+        let play = screen.play(&track("Golden", 210), "ann", 2, 4);
+        let started = json!({
+            "message": "play started", "track": "song", "play": 1,
+            "listener": "ann", "seconds_paid": 4,
+        });
+        assert_eq!(lines.event(), ("INFO".into(), started));
+        play.ended(&end(EndReason::Complete, 210, "105000"));
+        let ended = json!({
+            "message": "play ended", "track": "song", "play": 1, "reason": "complete",
+            "seconds": 210, "charged": 105_000, "track_charged": 105_000,
+            "track_listeners": 1, "track_playing": 0, "track_completed": 1,
+            "track_interrupted": 0,
+        });
+        assert_eq!(lines.event(), ("INFO".into(), ended));
+    }
+
+    #[test]
+    fn a_payout_names_every_transaction() {
+        let urls = ["https://a".to_string(), "https://b".to_string()];
+        let (screen, lines) = recorded(ScreenMode::Json, Receipts::Shown);
+        screen.settled(105_000, &urls);
+        let paid = json!({"message": "paid out", "amount": 105_000, "receipts": urls});
+        assert_eq!(lines.event(), ("INFO".into(), paid));
+
+        let (screen, lines) = recorded(ScreenMode::Lines, Receipts::Shown);
+        screen.settled(105_000, &urls);
+        let [line] = &lines.take()[..] else {
+            panic!("one line");
+        };
+        assert!(line.starts_with("◆ $0.105 landed in your wallet"), "{line}");
+        assert_eq!(line.matches("receipt").count(), 2, "{line}");
+    }
+
+    #[test]
+    fn a_hidden_payout_still_counts() {
+        let (screen, lines) = recorded(ScreenMode::Lines, Receipts::Hidden);
+        screen.settled(105_000, &["https://a".to_string()]);
+        screen.settled(u64::MAX, &[]);
+        assert!(lines.take().is_empty());
+        assert_eq!(screen.takings().settled, u64::MAX, "saturates");
+    }
+
+    #[test]
+    fn a_warning_cannot_drive_the_terminal() {
+        let (screen, lines) = recorded(ScreenMode::Lines, Receipts::Shown);
+        screen.warn("bad \u{1b}[2Jname");
+        assert_eq!(lines.take(), ["! bad [2Jname"]);
+        let (screen, lines) = recorded(ScreenMode::Json, Receipts::Shown);
+        screen.warn("no chain");
+        assert_eq!(
+            lines.event(),
+            ("WARN".into(), json!({"message": "no chain"}))
+        );
+    }
+
+    #[test]
+    fn only_an_accepted_payment_that_never_plays_is_reported() {
+        let song = track("Golden", 210);
+        let (screen, lines) = recorded(ScreenMode::Lines, Receipts::Shown);
+        drop(screen.opening(&song));
+        assert!(
+            lines.take().is_empty(),
+            "a refusal is corrected by the client"
+        );
+
+        let mut played = screen.opening(&song);
+        played.accepted();
+        screen.opened(played.id());
+        drop(played);
+        assert!(lines.take().is_empty(), "it plays");
+
+        let mut lost = screen.opening(&song);
+        lost.accepted();
+        drop(lost);
+        let told = lines.take();
+        assert_eq!(told.len(), 1);
+        assert!(told[0].starts_with("■ Golden  never started"), "{told:?}");
+
+        let (screen, lines) = recorded(ScreenMode::Json, Receipts::Shown);
+        let mut lost = screen.opening(&song);
+        lost.accepted();
+        drop(lost);
+        let (level, fields) = lines.event();
+        assert_eq!((level.as_str(), &fields["track"]), ("WARN", &json!("song")));
+    }
+
+    #[test]
+    fn an_unreadable_charge_is_reported_and_earns_nothing() {
+        let (screen, lines) = recorded(ScreenMode::Lines, Receipts::Shown);
+        let play = screen.play(&track("Golden", 210), "ann", 2, 0);
+        lines.take();
+        play.ended(&end(EndReason::Complete, 210, "-1"));
+        let told = lines.take();
+        assert!(told[0].starts_with("! unreadable charge -1"), "{told:?}");
+        assert_eq!(told.len(), 2);
+        assert_eq!(screen.takings().earned(), 0);
+    }
+
+    /// Two listeners of one track: the takings are the sum, whoever leaves.
+    #[test]
+    fn plays_of_one_track_add_up() {
+        let (screen, _lines) = recorded(ScreenMode::Lines, Receipts::Shown);
+        let song = track("Golden", 210);
+        let ann = screen.play(&song, "ann", 2, 0);
+        let bob = screen.play(&song, "bob", 2, 0);
+        ann.delivered(5, 1_000);
+        bob.delivered(3, 1_000);
+        assert_eq!(screen.takings().earned(), 3_000);
+        ann.ended(&end(EndReason::Complete, 5, "3000"));
+        assert_eq!(screen.takings().earned(), 4_000);
+        drop(bob);
+        assert_eq!(screen.takings().earned(), 3_000);
+        assert_eq!(screen.takings().tallies["song"].listeners(), 2);
+    }
+}
+
+#[test]
+fn a_key_is_shortened_only_when_that_helps() {
+    assert_eq!(short_key("CsUpabcdefghijkf1Xy"), "CsUp…f1Xy");
+    assert_eq!(short_key("12345678"), "12345678");
+    assert_eq!(short_key(""), "");
+    assert_eq!(short_key("ééééééééé"), "éé…éé", "cut between characters");
+    assert_eq!(short_key("aéééééééé"), "aéééééééé", "never inside one");
+}

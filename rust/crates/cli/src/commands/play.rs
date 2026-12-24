@@ -10,15 +10,17 @@
 use clap::Args;
 use futures_util::FutureExt as _;
 use pay_core::client::paid_streams::{PaidStream, PaidStreams};
-use pay_core::client::stream::{
-    ApprovedStream, STREAM_BUDGET_DEFAULT_BASE_UNITS, StreamBudget, StreamSummary,
-};
+use pay_core::client::stream::{ApprovedStream, StreamSummary};
 
 use crate::components::step::Step;
 
 use super::payer_proxy::stream::{
     StreamJob, StreamOutcome, StreamProxy, open_before_playing, play_on_stdin, stream_to,
 };
+
+mod plan;
+
+use plan::{Spending, plan_play};
 
 /// Stands for the loopback stream URL in `pay play`'s player command line.
 pub(crate) const URL_PLACEHOLDER: &str = "{url}";
@@ -123,13 +125,15 @@ pub(crate) struct PaymentContext<'a> {
     pub(crate) payment_cap: Option<u64>,
     pub(crate) network_override: Option<&'a str>,
     pub(crate) account_override: Option<&'a str>,
+    /// What earlier runs paid for.
+    pub(crate) paid_streams: &'a PaidStreams,
 }
 
 impl PlayerCommand {
     pub fn run(self, player: Player, context: PaymentContext<'_>) -> pay_core::Result<i32> {
         let (url, player_args) = self.url_and_player_args()?;
         let playing = open_to_play(url, self.budget, context)?;
-        play_in(player, player_args, playing)
+        play_in(&player_launch(player, player_args), playing)
     }
 
     /// The stream URL (the first argument) and the player's arguments.
@@ -174,15 +178,20 @@ pub(crate) fn fetch_stream(
         asset,
         ..
     } = open_to_play(url, budget, context)?;
-    match runtime.block_on(stream_to(job, tokio::io::stdout())) {
-        Ok(summary) => {
-            eprintln!("{}", describe_summary(&summary, &asset));
-            Ok(())
-        }
+    let result = runtime.block_on(stream_to(job, tokio::io::stdout()));
+    eprintln!("{}", describe_fetch(result, &asset)?);
+    Ok(())
+}
+
+fn describe_fetch(
+    result: pay_core::Result<StreamSummary>,
+    asset: &str,
+) -> pay_core::Result<String> {
+    match result {
+        Ok(summary) => Ok(describe_summary(&summary, asset)),
         // The reader of a pipe quit (`| ffplay -` closed): a normal stop.
         Err(pay_core::Error::Io(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => {
-            eprintln!("The stream stopped when its output closed.");
-            Ok(())
+            Ok("The stream stopped when its output closed.".to_string())
         }
         Err(error) => Err(error),
     }
@@ -208,7 +217,7 @@ pub(crate) fn reroute_curl(
 }
 
 /// Whether what an earlier run paid for is asked for again.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Replay {
     Wanted,
     Skipped,
@@ -218,85 +227,29 @@ enum Replay {
 /// or what an earlier run has not paid for yet.
 fn open_paid_stream(
     url: &str,
-    requested: Option<u64>,
+    spending: Spending,
     context: PaymentContext<'_>,
     replay: Replay,
 ) -> pay_core::Result<ApprovedStream> {
-    let limit = resolve_budget(requested, context.payment_cap)?;
     // Refuse an out-of-range budget before touching the network.
-    StreamBudget::new(limit)?;
+    spending.limit()?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| pay_core::Error::Config(format!("stream probe runtime: {e}")))?;
     let offer = rt.block_on(pay_core::client::stream::probe_stream(url))?;
-    let asset = offer.requirements().asset.clone();
-    let usd = |amount: u64| super::display_token_amount(&amount.to_string(), &asset);
     let paid = (replay == Replay::Wanted && offer.is_replayable())
-        .then(|| PaidStreams::default_path().find(url))
+        .then(|| context.paid_streams.find(url))
         .flatten();
-    let full_price = match &paid {
-        Some(paid) => offer.price_after(paid)?,
-        None => offer.full_price()?,
-    };
-    let choice = choose_budget(limit, full_price, |full| {
-        requested.is_none() && within_caps(full, context.payment_cap) && confirm_budget(&usd(full))
-    });
-    let per_chunk = super::display_token_amount(&offer.requirements().amount, &asset);
-    if let Some(paid) = &paid {
-        let unit = offer.unit().unwrap_or("unit");
-        eprintln!(
-            "You already paid for {} {unit}s of this: they play again free.",
-            paid.replay.units
-        );
+    let plan = plan_play(&offer, paid.as_ref(), spending, confirm_budget)?;
+    for notice in &plan.notices {
+        eprintln!("{notice}");
     }
-    match (full_price, choice) {
-        (Some(0), _) => eprintln!("Metered stream: nothing left to pay."),
-        (None, BudgetChoice::Covers(budget)) => {
-            eprintln!(
-                "Metered stream: {per_chunk} per chunk; budget {}.",
-                usd(budget)
-            );
-        }
-        (Some(full), BudgetChoice::Covers(_)) => {
-            eprintln!(
-                "Metered stream: {} for {} ({per_chunk} per chunk).",
-                usd(full),
-                if paid.is_some() {
-                    "the rest"
-                } else {
-                    "all of it"
-                },
-            );
-        }
-        (full, BudgetChoice::StopsEarly(budget)) => eprintln!(
-            "Metered stream: {} for {}, but the budget is {}: it will stop early. \
-             Pass --budget to hear it to the end.",
-            usd(full.unwrap_or(budget)),
-            if paid.is_some() {
-                "the rest"
-            } else {
-                "all of it"
-            },
-            usd(budget),
-        ),
-    }
-    let budget = match (&paid, full_price) {
-        // The rest only. One chunk is the least a budget can be, also when
-        // nothing is left: the server then offers nothing to spend it on.
-        (Some(_), Some(rest)) => {
-            let chunk = offer
-                .requirements()
-                .amount()
-                .map_err(|e| pay_core::Error::InvalidChallenge(format!("stream price: {e}")))?;
-            choice.budget().min(rest).max(chunk)
-        }
-        _ => choice.budget(),
-    };
     let stream = ApprovedStream::approve(
         offer,
-        StreamBudget::new(budget)?,
+        plan.budget,
         &super::interactive_accounts_store(),
+        context.paid_streams.clone(),
         context.network_override,
         context.account_override,
     )?;
@@ -304,59 +257,6 @@ fn open_paid_stream(
         Some(paid) => stream.replaying(paid),
         None => Ok(stream),
     }
-}
-
-/// The requested budget, held under `--yolo-upto` when one is set.
-fn resolve_budget(requested: Option<u64>, payment_cap: Option<u64>) -> pay_core::Result<u64> {
-    match (requested, payment_cap) {
-        (Some(budget), Some(cap)) if budget > cap => Err(pay_core::Error::PaymentRejected(
-            format!("the stream budget {budget} is above the automatic payment cap {cap}"),
-        )),
-        (Some(budget), _) => Ok(budget),
-        (None, Some(cap)) => Ok(STREAM_BUDGET_DEFAULT_BASE_UNITS.min(cap)),
-        (None, None) => Ok(STREAM_BUDGET_DEFAULT_BASE_UNITS),
-    }
-}
-
-/// The budget a stream runs with, against what all of it costs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BudgetChoice {
-    /// Enough for the whole stream, or for one of unknown length.
-    Covers(u64),
-    /// The stream costs more: playback ends when this is spent.
-    StopsEarly(u64),
-}
-
-impl BudgetChoice {
-    fn budget(self) -> u64 {
-        match self {
-            Self::Covers(budget) | Self::StopsEarly(budget) => budget,
-        }
-    }
-}
-
-/// Settle the budget before paying: `limit`, or the full price when it is
-/// higher and `raise_to` agrees.
-fn choose_budget(
-    limit: u64,
-    full_price: Option<u64>,
-    raise_to: impl FnOnce(u64) -> bool,
-) -> BudgetChoice {
-    match full_price {
-        Some(full) if full > limit => {
-            if raise_to(full) {
-                BudgetChoice::Covers(full)
-            } else {
-                BudgetChoice::StopsEarly(limit)
-            }
-        }
-        _ => BudgetChoice::Covers(limit),
-    }
-}
-
-/// Whether pay may offer to raise the budget to `full` at all.
-fn within_caps(full: u64, payment_cap: Option<u64>) -> bool {
-    StreamBudget::new(full).is_ok() && payment_cap.is_none_or(|cap| full <= cap)
 }
 
 /// Ask a person whether to pay for the whole stream. No one to ask (a script,
@@ -394,23 +294,50 @@ struct Playing {
     /// The job runs on it: keep it to the end.
     runtime: tokio::runtime::Runtime,
     job: StreamJob,
-    url: String,
     asset: String,
+    receipts: Receipts,
 }
 
-/// Approve and open the stream at `url`. When an earlier payment turns out not
-/// to be good for a replay any more, start over at the full price, with an
-/// approval of its own.
+/// Where this stream's receipts are kept.
+struct Receipts {
+    url: String,
+    streams: PaidStreams,
+}
+
+impl Receipts {
+    /// Tell the listener they can have what they paid for again.
+    fn say_what_replays(&self) {
+        if let Some(paid) = self.streams.find(&self.url) {
+            eprintln!("{}", describe_replay(&paid, chrono::Utc::now().timestamp()));
+        }
+    }
+}
+
+/// Approve and open the stream at `url`.
 fn open_to_play(
     url: &str,
     requested: Option<u64>,
     context: PaymentContext<'_>,
 ) -> pay_core::Result<Playing> {
-    let replayed = open_paid_stream(url, requested, context, Replay::Wanted).and_then(open);
-    match replayed {
+    let spending = Spending {
+        requested,
+        payment_cap: context.payment_cap,
+    };
+    replay_or_start_over(|replay| {
+        let stream = open_paid_stream(url, spending, context, replay)?;
+        open(stream, context.paid_streams.clone())
+    })
+}
+
+/// When an earlier payment turns out not to be good for a replay any more,
+/// start over at the full price, with an approval of its own.
+fn replay_or_start_over<T>(
+    mut attempt: impl FnMut(Replay) -> pay_core::Result<T>,
+) -> pay_core::Result<T> {
+    match attempt(Replay::Wanted) {
         Err(error @ pay_core::Error::ReplayGone(_)) => {
             eprintln!("{error}; playing from the start.");
-            open_paid_stream(url, requested, context, Replay::Skipped).and_then(open)
+            attempt(Replay::Skipped)
         }
         result => result,
     }
@@ -418,8 +345,10 @@ fn open_to_play(
 
 /// Pay for the stream's opening and wait for its first bytes: a player gives
 /// up on a source that stays silent, so it starts only after this.
-fn open(stream: ApprovedStream) -> pay_core::Result<Playing> {
-    let (url, asset) = (stream.url().to_string(), stream.asset().to_string());
+fn open(stream: ApprovedStream, streams: PaidStreams) -> pay_core::Result<Playing> {
+    let asset = stream.asset().to_string();
+    let url = stream.url().to_string();
+    let receipts = Receipts { url, streams };
     let is_replaying = stream.is_replaying();
     let step = begin_opening(&stream);
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -435,27 +364,26 @@ fn open(stream: ApprovedStream) -> pay_core::Result<Playing> {
     Ok(Playing {
         runtime,
         job,
-        url,
         asset,
+        receipts,
     })
 }
 
-/// Run a known player with the stream on its standard input.
-fn play_in(player: Player, player_args: &[String], playing: Playing) -> pay_core::Result<i32> {
+/// Run `launch` with the stream on its standard input.
+fn play_in(launch: &Launch, playing: Playing) -> pay_core::Result<i32> {
     let Playing {
         runtime,
         job,
-        url,
         asset,
+        receipts,
     } = playing;
-    let launch = player_launch(player, player_args);
     let mut command = tokio::process::Command::new(&launch.program);
     command.args(&launch.args);
     let (status, outcome) = runtime
         .block_on(play_on_stdin(job, command))
         .map_err(|error| launch_error(&launch.program, error))?;
     eprintln!("{}", describe_outcome(Some(&outcome), &asset));
-    say_what_replays(&url);
+    receipts.say_what_replays();
     Ok(exit_code(status))
 }
 
@@ -468,8 +396,8 @@ fn play(
     let Playing {
         runtime: _runtime,
         job,
-        url,
         asset,
+        receipts,
     } = playing;
     let proxy = StreamProxy::start(job)?;
     let launch = match launch(&proxy.url) {
@@ -482,16 +410,8 @@ fn play(
     let status = run_child(&launch);
     let outcome = proxy.stop();
     eprintln!("{}", describe_outcome(outcome.as_ref(), &asset));
-    say_what_replays(&url);
+    receipts.say_what_replays();
     status
-}
-
-/// Tell the listener they can have what they paid for again.
-fn say_what_replays(url: &str) {
-    let Some(paid) = PaidStreams::default_path().find(url) else {
-        return;
-    };
-    eprintln!("{}", describe_replay(&paid, chrono::Utc::now().timestamp()));
 }
 
 fn describe_replay(paid: &PaidStream, now: i64) -> String {
@@ -626,195 +546,5 @@ fn describe_summary(summary: &StreamSummary, asset: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use clap::Parser;
-
-    use super::*;
-
-    #[derive(Parser)]
-    struct Cli {
-        #[command(subcommand)]
-        command: TestCommand,
-    }
-
-    #[derive(clap::Subcommand)]
-    enum TestCommand {
-        Mpv(PlayerCommand),
-        Play(PlayCommand),
-    }
-
-    fn parse(args: &[&str]) -> Result<TestCommand, clap::Error> {
-        Cli::try_parse_from(std::iter::once("pay").chain(args.iter().copied()))
-            .map(|cli| cli.command)
-    }
-
-    fn strings(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| value.to_string()).collect()
-    }
-
-    #[test]
-    fn player_commands_pass_everything_after_the_url_to_the_player() {
-        let TestCommand::Mpv(command) = parse(&[
-            "mpv",
-            "--budget",
-            "0.05",
-            "https://host/song",
-            "--no-video",
-            "--volume=50",
-        ])
-        .unwrap() else {
-            panic!("mpv expected");
-        };
-        assert_eq!(command.budget, Some(50_000));
-        let (url, player_args) = command.url_and_player_args().unwrap();
-        assert_eq!(url, "https://host/song");
-        assert_eq!(player_args, strings(&["--no-video", "--volume=50"]));
-        // After the URL, even pay's own flags belong to the player.
-        let TestCommand::Mpv(command) =
-            parse(&["mpv", "https://host/song", "--budget", "1"]).unwrap()
-        else {
-            panic!("mpv expected");
-        };
-        assert_eq!(command.budget, None);
-        let (_, player_args) = command.url_and_player_args().unwrap();
-        assert_eq!(player_args, strings(&["--budget", "1"]));
-        // A flag pay does not know, before the URL, is not a URL.
-        let TestCommand::Mpv(command) = parse(&["mpv", "-fs", "https://host/song"]).unwrap() else {
-            panic!("mpv expected");
-        };
-        assert!(command.url_and_player_args().is_err());
-        assert!(parse(&["mpv", "--budget", "0", "https://host/song"]).is_err());
-        assert!(parse(&["mpv"]).is_err(), "the URL is required");
-    }
-
-    #[test]
-    fn play_takes_the_player_after_a_double_dash() {
-        let TestCommand::Play(command) = parse(&[
-            "play",
-            "https://host/song",
-            "--",
-            "ffplay",
-            "-nodisp",
-            "{url}",
-        ])
-        .unwrap() else {
-            panic!("play expected");
-        };
-        assert_eq!(command.url, "https://host/song");
-        assert_eq!(command.command, strings(&["ffplay", "-nodisp", "{url}"]));
-        assert!(
-            parse(&["play", "https://host/song"]).is_err(),
-            "a player is required"
-        );
-    }
-
-    #[test]
-    fn a_stream_over_budget_is_raised_only_with_consent() {
-        let never = |_| panic!("nothing to ask");
-        assert_eq!(choose_budget(100, None, never), BudgetChoice::Covers(100));
-        assert_eq!(
-            choose_budget(100, Some(100), never),
-            BudgetChoice::Covers(100)
-        );
-        assert_eq!(
-            choose_budget(100, Some(105), |full| full == 105),
-            BudgetChoice::Covers(105)
-        );
-        assert_eq!(
-            choose_budget(100, Some(105), |_| false),
-            BudgetChoice::StopsEarly(100)
-        );
-    }
-
-    #[test]
-    fn the_budget_is_never_offered_above_a_cap() {
-        assert!(within_caps(105_000, None));
-        assert!(within_caps(105_000, Some(105_000)));
-        assert!(!within_caps(105_000, Some(100_000)));
-        assert!(!within_caps(u64::MAX, None), "above pay's own ceiling");
-    }
-
-    #[test]
-    fn known_players_read_their_standard_input_last() {
-        let launch = player_launch(Player::Ffplay, &strings(&["-nodisp"]));
-        assert_eq!(
-            launch,
-            Launch {
-                program: "ffplay".into(),
-                args: strings(&["-nodisp", "pipe:0"]),
-            }
-        );
-        assert_eq!(player_launch(Player::Vlc, &[]).program, "vlc");
-        assert_eq!(
-            player_launch(Player::Mpv, &strings(&["--cache-secs=60"])).args,
-            strings(&["--cache-secs=10", "--cache-secs=60", "fd://0"]),
-            "the user's own setting comes last and wins"
-        );
-    }
-
-    #[test]
-    fn play_substitutes_the_placeholder_and_requires_it() {
-        let launch = command_launch(
-            &strings(&["mpv", "--title=x", "{url}", "--input={url}#t"]),
-            "http://l/t",
-        )
-        .unwrap();
-        assert_eq!(launch.program, "mpv");
-        assert_eq!(
-            launch.args,
-            strings(&["--title=x", "http://l/t", "--input=http://l/t#t"])
-        );
-        assert!(command_launch(&strings(&["mpv", "song"]), "u").is_err());
-        assert!(command_launch(&strings(&["{url}", "x"]), "u").is_err());
-        assert!(command_launch(&[], "u").is_err());
-        let long = vec!["{url}".to_string(); PLAYER_ARGS_MAX + 1];
-        assert!(command_launch(&[vec!["mpv".to_string()], long].concat(), "u").is_err());
-    }
-
-    #[test]
-    fn curl_gets_the_local_url_in_place_of_the_stream_url() {
-        let args = strings(&["-sS", "-o", "song.mp3", "https://host/song"]);
-        assert_eq!(
-            replace_url_arg(&args, "https://host/song", "http://l/t").unwrap(),
-            strings(&["-sS", "-o", "song.mp3", "http://l/t"])
-        );
-        assert!(replace_url_arg(&args, "https://host/other", "http://l/t").is_err());
-    }
-
-    #[test]
-    fn the_budget_respects_the_automatic_payment_cap() {
-        assert_eq!(
-            resolve_budget(None, None).unwrap(),
-            STREAM_BUDGET_DEFAULT_BASE_UNITS
-        );
-        assert_eq!(resolve_budget(Some(7), None).unwrap(), 7);
-        assert_eq!(resolve_budget(None, Some(5)).unwrap(), 5);
-        assert_eq!(resolve_budget(Some(5), Some(5)).unwrap(), 5);
-        assert!(resolve_budget(Some(6), Some(5)).is_err());
-    }
-
-    #[test]
-    fn the_time_left_to_replay_is_never_overstated() {
-        let paid: PaidStream = serde_json::from_value(serde_json::json!({
-            "url": "u", "payer": "p", "network": "n",
-            "replay": {
-                "id": "ms_9f3c7e2a81b44d0e9c6f1a2b3c4d5e6f", "units": 4, "expiresAt": 10_000,
-            },
-            "channel": {"id": "c", "charged": 0, "deposit": 0, "config": {
-                "payer": "p", "payerAuthorizer": "p", "receiver": "r",
-                "receiverAuthorizer": "r", "token": "t", "withdrawDelay": 900,
-                "salt": "1", "openSlot": 1,
-            }},
-        }))
-        .unwrap();
-        for (left, expected) in [
-            (119, "119 seconds"),
-            (299, "4 minutes"),
-            (7_199, "119 minutes"),
-            (7_201, "2 hours"),
-        ] {
-            let line = describe_replay(&paid, 10_000 - left);
-            assert!(line.contains(expected), "{line}");
-        }
-    }
-}
+#[path = "play_tests.rs"]
+mod tests;

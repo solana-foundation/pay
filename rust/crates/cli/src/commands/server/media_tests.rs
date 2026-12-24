@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
+use base64::Engine as _;
 use clap::Parser;
 use futures_util::FutureExt as _;
-use pay_kit::x402::client::stream::StreamLimits;
-use pay_kit::x402::protocol::stream::EndReason;
+use pay_kit::x402::client::stream::{DataEncoding, StreamClient, StreamError, StreamLimits};
+use pay_kit::x402::protocol::stream::{EndReason, PaymentRequiredFrame, ResumeTarget};
 
 use super::*;
-use crate::commands::stream_test_support::{FakePayer, fake_stream_route, serve_app};
+use crate::commands::stream_test_support::{FakePayer, WalletPayer, fake_stream_route, serve_app};
 
 #[derive(Parser)]
 struct Cli {
@@ -269,24 +270,22 @@ fn mpeg2_frames_use_their_own_bitrate_table() {
     assert_eq!(mp3_bitrate_kbps(b""), None);
 }
 
-/// Smoke test of the media route: the real track loader's output, router,
-/// and paced producer, behind pay-kit's metered stream controller (with a
-/// chainless scheme), bought by pay's stream client.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_media_route_streams_a_track_by_the_second() {
-    const BYTES_PER_SECOND: usize = 4_000;
-    let audio: Vec<u8> = FRAME_128K
-        .iter()
-        .copied()
-        .chain((0..3 * BYTES_PER_SECOND - 4).map(|i| (i % 253) as u8))
-        .collect();
-    let track = Arc::new(Track {
+const BYTES_PER_SECOND: usize = 4_000;
+
+/// `seconds` of audio, no two of them alike.
+fn tone(seconds: usize) -> Arc<Track> {
+    let audio = (0..seconds * BYTES_PER_SECOND).map(|i| (i % 253) as u8);
+    Arc::new(Track {
         slug: "tone".into(),
         title: "tone.mp3".into(),
-        audio: Arc::new(audio.clone()),
+        audio: Arc::new(audio.collect()),
         bytes_per_second: BYTES_PER_SECOND,
-    });
-    let command = parse(&["media", "tone.mp3"]).unwrap();
+    })
+}
+
+/// Serve `track` as the gate does, on a scheme without a chain.
+async fn gate(track: Arc<Track>, arguments: &[&str]) -> String {
+    let command = parse(&[&["media", "tone.mp3"], arguments].concat()).unwrap();
     let config = command.stream_config(Some(track.seconds() as u64)).unwrap();
     let pricing = Pricing {
         price_per_chunk: command.price,
@@ -300,7 +299,24 @@ async fn the_media_route_streams_a_track_by_the_second() {
         Ok(fake_stream_route(config.clone(), producer))
     })
     .unwrap();
-    let base = serve_app(app).await;
+    serve_app(app).await
+}
+
+fn limits(max_chunks: u64) -> StreamLimits {
+    StreamLimits {
+        max_chunks: Some(max_chunks),
+        max_total: Some(1_000_000),
+    }
+}
+
+/// Smoke test of the media route: the real track loader's output, router,
+/// and paced producer, behind pay-kit's metered stream controller (with a
+/// chainless scheme), bought by pay's stream client.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_media_route_streams_a_track_by_the_second() {
+    let track = tone(3);
+    let audio = track.audio.clone();
+    let base = gate(track, &[]).await;
 
     let index = reqwest::get(format!("{base}/")).await.unwrap();
     assert_eq!(index.status(), reqwest::StatusCode::OK, "the index is free");
@@ -310,10 +326,6 @@ async fn the_media_route_streams_a_track_by_the_second() {
     let unpaid = reqwest::get(format!("{base}/tone")).await.unwrap();
     assert_eq!(unpaid.status(), reqwest::StatusCode::PAYMENT_REQUIRED);
 
-    let limits = StreamLimits {
-        max_chunks: Some(10),
-        max_total: Some(1_000_000),
-    };
     let mut output = Vec::new();
     let started = std::time::Instant::now();
     let summary = tokio::time::timeout(
@@ -321,14 +333,14 @@ async fn the_media_route_streams_a_track_by_the_second() {
         pay_core::client::stream::run_stream(
             &format!("{base}/tone"),
             &mut FakePayer,
-            limits,
+            limits(10),
             &mut output,
         ),
     )
     .await
     .expect("the track finishes")
     .expect("the stream succeeds");
-    assert_eq!(output, audio);
+    assert_eq!(output, *audio);
     let end = summary.end.expect("the server ended the stream");
     assert_eq!(end.reason, EndReason::Complete);
     assert_eq!(end.units_delivered, 3);
@@ -339,4 +351,242 @@ async fn the_media_route_streams_a_track_by_the_second() {
         "{:?}",
         started.elapsed()
     );
+}
+
+/// The terms of the unpaid answer at `url`.
+async fn challenge(url: &str) -> PaymentRequiredFrame {
+    let response = reqwest::get(url).await.unwrap();
+    let frame = &response.headers()[pay_kit::x402::PAYMENT_REQUIRED_HEADER];
+    let frame = base64::engine::general_purpose::STANDARD.decode(frame);
+    serde_json::from_slice(&frame.unwrap()).unwrap()
+}
+
+/// A listener who stopped after two chunks hears them again free, then pays
+/// for the rest only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listener_who_is_back_gets_the_same_seconds_and_buys_the_rest() {
+    let wallet = pay_kit::x402::solana_keychain::MemorySigner::from_bytes(
+        &ed25519_dalek::SigningKey::from_bytes(&[7; 32]).to_keypair_bytes(),
+    )
+    .unwrap();
+    let mut payer = WalletPayer {
+        address: pay_kit::x402::solana_keychain::SolanaSigner::pubkey(&wallet).to_string(),
+        granted: None,
+    };
+    let track = tone(5);
+    let audio = track.audio.clone();
+    let url = format!("{}/tone", gate(track, &[]).await);
+
+    let client = StreamClient::new(limits(2), DataEncoding::Base64).unwrap();
+    let mut heard = Vec::new();
+    let stopped = client.run(&url, &mut payer, &mut heard).await;
+    assert!(stopped.is_err(), "the budget ends before the track");
+    assert_eq!(heard, audio[..heard.len()]);
+    let granted = payer.granted.clone().expect("two chunks are paid");
+    assert_eq!(granted.units, 4);
+
+    // From the second second on: a player can also come back midway.
+    let target = ResumeTarget {
+        id: granted.id,
+        from: 1,
+    };
+    let client = StreamClient::new(limits(10), DataEncoding::Base64).unwrap();
+    let mut rest = Vec::new();
+    // The gate may still be closing the first connection.
+    let summary = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let frame = challenge(&url).await;
+            let resumed = client
+                .resume(&url, &frame, &target, &wallet, &mut payer, &mut rest)
+                .await;
+            match resumed {
+                Err(StreamError::ReplayBusy) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                result => break result.unwrap(),
+            }
+        }
+    })
+    .await
+    .expect("the stream is free soon after its listener left");
+    assert_eq!(rest, audio[BYTES_PER_SECOND..]);
+    let end = summary.end.expect("the server ended the stream");
+    assert_eq!(end.reason, EndReason::Complete);
+    assert_eq!(end.units_delivered, 4);
+    assert_eq!(end.chunks_purchased, 1, "only the fifth second is new");
+}
+
+/// Everything a listener who leaves had paid for stays paid; nothing more is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_track_stops_with_its_last_paid_chunk() {
+    let track = tone(20);
+    let url = format!("{}/tone", gate(track.clone(), &["--per", "1s"]).await);
+    let client = StreamClient::new(limits(2), DataEncoding::Base64).unwrap();
+    let mut heard = Vec::new();
+    let stopped = client.run(&url, &mut FakePayer, &mut heard).await;
+    assert!(stopped.is_err());
+    assert!(heard.len() <= 2 * BYTES_PER_SECOND, "{}", heard.len());
+}
+
+#[test]
+fn a_taken_port_is_reported_before_any_work() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = taken.local_addr().unwrap().to_string();
+    let error = probe_bind(&bind).unwrap_err().to_string();
+    assert!(error.contains("already in use"), "{error}");
+    probe_bind("127.0.0.1:0").expect("a free port");
+    let error = probe_bind("nowhere").unwrap_err().to_string();
+    assert!(error.contains("cannot bind nowhere"), "{error}");
+}
+
+#[test]
+fn the_gate_refuses_to_run_outside_the_sandbox() {
+    let command = parse(&["media", "missing.mp3"]).unwrap();
+    let refused = command.run(None, None, false, false).unwrap_err();
+    assert!(refused.to_string().contains("pay --sandbox gate media"));
+}
+
+#[test]
+fn too_many_tracks_are_refused() {
+    let song = PathBuf::from("song.mp3");
+    let most = collect_files(&vec![song.clone(); TRACKS_MAX]).unwrap();
+    assert_eq!(most.len(), TRACKS_MAX);
+    assert!(collect_files(&vec![song; TRACKS_MAX + 1]).is_err());
+}
+
+mod loading {
+    use super::*;
+
+    fn mp3(path: &Path) {
+        let mut bytes = FRAME_128K.to_vec();
+        bytes.resize(16_000, 0x55);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn no_encoder() -> Encoder {
+        Encoder {
+            program: "no-such-encoder".into(),
+            timeout: TRANSCODE_TIMEOUT,
+        }
+    }
+
+    #[test]
+    fn files_of_one_name_get_paths_of_their_own() {
+        let directory = tempfile::tempdir().unwrap();
+        let files = ["a", "b"].map(|album| {
+            let album = directory.path().join(album);
+            std::fs::create_dir(&album).unwrap();
+            let file = album.join("Intro.mp3");
+            mp3(&file);
+            file
+        });
+        // MP3s are served as they are: no encoder is needed.
+        let tracks = load_tracks(&files, directory.path(), &no_encoder()).unwrap();
+        let slugs: Vec<_> = tracks.iter().map(|track| track.slug.as_str()).collect();
+        assert_eq!(slugs, ["intro", "intro-2"]);
+        assert_eq!(tracks[0].seconds(), 1);
+    }
+
+    #[test]
+    fn a_missing_ffmpeg_says_what_to_do() {
+        let directory = tempfile::tempdir().unwrap();
+        let files = [directory.path().join("song.flac")];
+        let error = load_tracks(&files, directory.path(), &no_encoder());
+        let error = error.err().expect("no encoder").to_string();
+        assert!(error.contains("needs ffmpeg on PATH"), "{error}");
+        assert!(error.contains("song.flac"), "{error}");
+    }
+
+    #[cfg(unix)]
+    fn script(directory: &Path, body: &str, timeout: Duration) -> Encoder {
+        use std::os::unix::fs::PermissionsExt as _;
+        let program = directory.join("encoder");
+        std::fs::write(&program, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let runnable = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&program, runnable).unwrap();
+        Encoder { program, timeout }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn other_audio_is_converted_and_keeps_its_name() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("My Song.flac");
+        mp3(&source);
+        // Copies its input (after `-i`) to its last argument.
+        let copy = "for last; do :; done; cp \"$6\" \"$last\"";
+        let encoder = script(directory.path(), copy, TRANSCODE_TIMEOUT);
+        let tracks = load_tracks(&[source], directory.path(), &encoder).unwrap();
+        assert_eq!(
+            (&*tracks[0].slug, &*tracks[0].title),
+            ("my-song", "My Song")
+        );
+        assert_eq!(tracks[0].bytes_per_second, 16_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_conversion_names_the_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let encoder = script(directory.path(), "exit 2", TRANSCODE_TIMEOUT);
+        let output = directory.path().join("out.mp3");
+        let error = encoder.transcode(Path::new("song.flac"), &output);
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("could not transcode song.flac"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stuck_conversion_is_stopped() {
+        let directory = tempfile::tempdir().unwrap();
+        let encoder = script(directory.path(), "exec sleep 60", Duration::ZERO);
+        let output = directory.path().join("out.mp3");
+        let started = std::time::Instant::now();
+        let error = encoder.transcode(Path::new("song.flac"), &output);
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("took longer than"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(30), "it was killed");
+    }
+
+    #[test]
+    fn an_oversized_track_is_not_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let huge = directory.path().join("huge.mp3");
+        // Sparse: it takes no space on disk.
+        let file = std::fs::File::create(&huge).unwrap();
+        file.set_len(TRACK_BYTES_MAX + 1).unwrap();
+        let error = load_mp3(&huge, &huge, "huge".into());
+        let error = error.err().expect("too large").to_string();
+        assert!(error.contains("larger than"), "{error}");
+    }
+
+    /// The tag's stated size is the file's word; it may point past the end.
+    #[test]
+    fn a_tag_longer_than_its_file_is_not_audio() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cut.mp3");
+        std::fs::write(&path, [b'I', b'D', b'3', 4, 0, 0, 127, 127, 127, 127]).unwrap();
+        assert!(load_mp3(&path, &path, "cut".into()).is_err());
+        assert_eq!(id3v2_length(b"ID3"), 0, "too short to be a tag");
+        let with_footer = [b'I', b'D', b'3', 4, 0, 0x10, 0, 0, 1, 0];
+        assert_eq!(id3v2_length(&with_footer), 10 + 128 + 10);
+    }
+}
+
+#[test]
+fn a_payout_is_what_the_claimed_channels_gained() {
+    let paid = |channels: &[(&str, u64)]| -> PaidOut {
+        channels
+            .iter()
+            .map(|(channel, paid)| (channel.to_string(), *paid))
+            .collect()
+    };
+    let before = paid(&[("a", 1_000), ("b", 0), ("gone", 500)]);
+    let after = paid(&[("a", 4_000), ("b", 2_000), ("new", 9_000)]);
+    assert_eq!(amount_between(&before, &after), 5_000);
+    assert_eq!(amount_between(&after, &before), 0, "never negative");
+    assert_eq!(amount_between(&PaidOut::new(), &after), 0);
+    let most = paid(&[("a", u64::MAX), ("b", u64::MAX)]);
+    let least = paid(&[("a", 0), ("b", 0)]);
+    assert_eq!(amount_between(&least, &most), u64::MAX, "saturates");
 }
