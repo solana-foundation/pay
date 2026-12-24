@@ -29,6 +29,7 @@ use axum::response::Response;
 use axum::routing::{MethodRouter, get};
 use clap::Args;
 use futures_util::StreamExt as _;
+use pay_kit::core::blockhash::BlockhashCache;
 use pay_kit::x402::server::X402BatchSettlement;
 use pay_kit::x402::server::stream::{
     BatchChunkScheme, ChunkScheme, MeteredStream, SendStatus, StreamConfig,
@@ -36,11 +37,12 @@ use pay_kit::x402::server::stream::{
 use pay_kit::{PayKit, PayKitConfig, StreamRequest, paid_batch_stream};
 
 use super::media_screen::{
-    MediaScreen, Offer, StartupStep, print_banner, print_listen, print_offer,
+    MediaScreen, Offer, Receipts, ScreenMode, print_banner, print_listen, print_offer,
 };
 use super::payments;
 use super::tailnet::{GateShare, tailnet_bind};
 use crate::components::solana_explorer_cluster_query;
+use crate::components::step::Step;
 use crate::components::terminal::sanitize_terminal_text;
 use crate::network::SolanaNetwork;
 
@@ -163,6 +165,7 @@ impl MediaCommand {
         _legacy_signer_source: Option<&str>,
         _account_override: Option<&str>,
         global_sandbox: bool,
+        is_verbose: bool,
     ) -> pay_core::Result<()> {
         let sandbox = self.sandbox || global_sandbox;
         if !sandbox {
@@ -193,12 +196,15 @@ impl MediaCommand {
         let share = self
             .tailnet
             .then(|| {
-                let step = StartupStep::begin("sharing on your tailnet");
+                let step = Step::begin("sharing on your tailnet");
                 GateShare::start(&self.bind, Some(&sandbox_rpc))
                     .inspect(|_| step.done("shared on your tailnet"))
             })
             .transpose()?;
-        rt.block_on(self.serve(tracks, share))
+        let log_format = pay_core::Config::load()?.log_format;
+        let mode = ScreenMode::detect(log_format);
+        let screen = MediaScreen::new(mode, Receipts::choose(mode, is_verbose));
+        rt.block_on(self.serve(tracks, share, Arc::new(screen)))
     }
 
     /// The metering of a track of `seconds`, whose `maxChunks` tells a buyer
@@ -232,10 +238,11 @@ impl MediaCommand {
         self,
         tracks: Vec<Arc<Track>>,
         share: Option<GateShare>,
+        screen: Arc<MediaScreen>,
     ) -> pay_core::Result<()> {
         let is_hosted =
             payments::resolve_sandbox_rpc_url(None) == pay_core::config::SANDBOX_RPC_URL;
-        let step = StartupStep::begin(if is_hosted {
+        let step = Step::begin(if is_hosted {
             "funding your wallet on the hosted sandbox, which can take a minute"
         } else {
             "funding your sandbox wallet"
@@ -247,6 +254,9 @@ impl MediaCommand {
         let [(_, mint, decimals)] = operator.currency_configs.as_slice() else {
             unreachable!("the sandbox operator takes USDC only");
         };
+        // Every listener's first request is a 402: with a blockhash at hand it
+        // costs no chain call, so the price comes back at once.
+        let blockhashes = BlockhashCache::new();
         let config = PayKitConfig {
             realm: Some("pay-gate-media".into()),
             currency: mint.clone(),
@@ -261,6 +271,7 @@ impl MediaCommand {
             // costs one blocking RPC call per payment scheme, four in all,
             // which a slow sandbox turns into a minute of startup.
             tx_v1: pay_kit::core::tx::TxV1Mode::Off,
+            blockhash_cache: Some(blockhashes.clone()),
             ..Default::default()
         };
         // The kit warns that one wallet both pays fees and gets paid. That
@@ -271,7 +282,6 @@ impl MediaCommand {
             })
             .map_err(|e| pay_core::Error::Config(format!("payment kit: {e}")))?;
         let price = crate::commands::format_stablecoin_amount(self.price);
-        let screen = Arc::new(MediaScreen::new());
         let pricing = Pricing {
             price_per_chunk: self.price,
             seconds_per_chunk: self.per,
@@ -297,6 +307,8 @@ impl MediaCommand {
             .map_err(|e| pay_core::Error::Config(format!("cannot bind {}: {e}", self.bind)))?;
         self.present(&tracks, &operator, share.as_ref());
         screen.open();
+        let rpc = pay_types::solana_rpc::confirmed_client(&operator.rpc_url);
+        tokio::spawn(blockhashes.keep_fresh(Arc::new(rpc)));
         spawn_claimer(&pay, screen, operator.rpc_url);
         axum::serve(listener, app)
             .await
@@ -410,7 +422,7 @@ fn load_tracks(files: &[PathBuf], scratch: &Path) -> pay_core::Result<Vec<Arc<Tr
             Some(SourceFormat::Mp3) => file.clone(),
             Some(SourceFormat::Transcode) => {
                 let title = title(file);
-                let step = StartupStep::begin(&format!("converting {title} to MP3"));
+                let step = Step::begin(&format!("converting {title} to MP3"));
                 let mp3 = transcode(file, &scratch.join(format!("track-{index}.mp3")))?;
                 step.done(&format!("converted {title} to MP3"));
                 mp3
@@ -585,7 +597,7 @@ pub(crate) async fn play<S: ChunkScheme>(
     screen: Arc<MediaScreen>,
     pricing: Pricing,
 ) {
-    let shown = screen.play(&track, pricing.seconds_per_chunk);
+    let shown = screen.play(&track, stream.payer(), pricing.seconds_per_chunk);
     let period = Duration::from_secs(1) * PACE_DENOMINATOR / PACE_NUMERATOR;
     let mut pace = tokio::time::interval(period);
     // After a pause for a slow refill, send the seconds already due at once:

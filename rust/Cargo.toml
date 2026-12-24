@@ -122,7 +122,7 @@ http-body = "1"
 # deps. pay has its own gate (pay-core + pay-proxy); the kit's `axum` feature
 # is on only for `pay gate media`, which serves x402 metered streams with the
 # kit's `paid_batch_stream` route.
-pay-kit = { package = "solana-pay-kit", git = "https://github.com/solana-foundation/pay-kit.git", rev = "127e7c7d20ad3bc597f51bc3ccbf6c99ff67c2c8", default-features = false, features = [
+pay-kit = { package = "solana-pay-kit", git = "https://github.com/solana-foundation/pay-kit.git", rev = "88b1d929f590c15b627620740406d3b4224dab3d", default-features = false, features = [
     "mpp",
     "x402",
     "client",

@@ -3,7 +3,7 @@ use pay_kit::x402::protocol::stream::{EndReason, StreamEnd};
 use super::*;
 
 /// `text` without its colors and hyperlinks.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let mut shown = String::new();
     let mut rest = text;
     while let Some(start) = rest.find('\u{1b}') {
@@ -110,8 +110,8 @@ fn a_long_offer_is_cut_and_says_so() {
 
 #[test]
 fn only_charged_chunks_count_as_earned_while_playing() {
-    let screen = Arc::new(MediaScreen::with_live(false));
-    let play = screen.play(&track("Golden", 10), 2);
+    let screen = Arc::new(MediaScreen::new(ScreenMode::Lines, Receipts::Shown));
+    let play = screen.play(&track("Golden", 10), "ann", 2);
     play.delivered(2, 1_000);
     assert_eq!(screen.takings().earned(), 0, "chunk 1 is still playing");
     play.delivered(3, 1_000);
@@ -124,18 +124,19 @@ fn only_charged_chunks_count_as_earned_while_playing() {
 
 #[test]
 fn a_cancelled_play_leaves_the_screen() {
-    let screen = Arc::new(MediaScreen::with_live(false));
-    let play = screen.play(&track("Golden", 10), 2);
+    let screen = Arc::new(MediaScreen::new(ScreenMode::Lines, Receipts::Shown));
+    let play = screen.play(&track("Golden", 10), "ann", 2);
     play.delivered(5, 1_000);
     drop(play);
     let takings = screen.takings();
     assert_eq!((takings.plays, takings.live.len()), (1, 0));
     assert_eq!(takings.earned(), 0, "nothing confirmed its charges");
+    assert_eq!(takings.tallies["song"].interrupted, 1);
 }
 
 #[test]
 fn an_opening_shows_until_it_plays() {
-    let screen = Arc::new(MediaScreen::with_live(false));
+    let screen = Arc::new(MediaScreen::new(ScreenMode::Lines, Receipts::Shown));
     let opening = screen.opening(&track("Golden", 10));
     assert!(plain(&total_line(&screen.takings())).contains("first listener is paying"));
     screen.opened(opening.id());
@@ -154,8 +155,12 @@ fn the_total_tells_earned_from_paid_out() {
     let mut takings = Takings::default();
     assert!(plain(&total_line(&takings)).contains("waiting for your first listener"));
     takings.plays = 2;
-    takings.ended = 105_000;
-    takings.live.insert(2, 3_000);
+    let song = track("Golden", 210);
+    takings.tally(&song).started("ann");
+    takings.tally(&song).started("bob");
+    takings.tally(&song).ended(Outcome::Completed, 105_000);
+    let (slug, charged) = (song.slug.clone(), 3_000);
+    takings.live.insert(2, LivePlay { slug, charged });
     takings.settled = 100_000;
     assert_eq!(
         plain(&total_line(&takings)),
@@ -187,4 +192,14 @@ fn every_ending_tells_its_own_story() {
     .map(line)
     .into();
     assert_eq!(stories.len(), 7, "no two endings read the same");
+}
+
+#[test]
+fn receipts_stay_out_of_the_live_screen_unless_asked_for() {
+    use {Receipts::*, ScreenMode::*};
+    assert_eq!(Receipts::choose(Live, false), Hidden);
+    assert_eq!(Receipts::choose(Live, true), Shown);
+    assert_eq!(Receipts::choose(Lines, false), Shown);
+    assert_eq!(Receipts::choose(Json, false), Shown);
+    assert_eq!(ScreenMode::detect(LogFormat::Json), Json);
 }

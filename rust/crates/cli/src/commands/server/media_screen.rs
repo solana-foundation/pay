@@ -1,21 +1,25 @@
 //! What `pay gate media` shows its seller: the Pay banner and the tracks on
 //! sale, then one live line per listener above a running total of earnings.
 //!
-//! On a terminal the live lines redraw in place and finished plays scroll
-//! away above them. Anywhere else (a log file, an agent) nothing redraws:
-//! each play prints a line when it starts and one when it ends.
+//! On a terminal the live lines and each track's tally redraw in place, and
+//! finished plays scroll away above them. Anywhere else (a log file, an agent)
+//! nothing redraws: each play prints a line when it starts and one when it
+//! ends, as JSON objects when that is pay's log format.
 
 use std::collections::HashMap;
 use std::io::IsTerminal as _;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
 
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar};
 use owo_colors::OwoColorize;
+use pay_core::LogFormat;
 use pay_kit::x402::protocol::stream::{EndReason, StreamEnd};
 use ratatui::text::Span;
 
 use super::media::Track;
+use super::media_tally::{Outcome, Tally, scoreboard};
+use crate::components::log_writer::write_logs_around;
+use crate::components::step::{animate, clock};
 use crate::components::terminal::sanitize_terminal_text;
 use crate::components::{PAY_SH_TAGLINE, link, link_with_arrow, render_pay_banner};
 
@@ -27,7 +31,7 @@ const LIVE_LINES_MAX: usize = 8;
 const TRACKS_LISTED_MAX: usize = 20;
 
 /// Widest a title is shown, in terminal columns.
-const TITLE_COLUMNS_MAX: usize = 44;
+pub(crate) const TITLE_COLUMNS_MAX: usize = 44;
 
 /// Columns of a live line that are not its title or progress bar.
 const LIVE_LINE_FIXED_COLUMNS: usize = 44;
@@ -38,12 +42,6 @@ const BAR_COLUMNS_MAX: usize = 32;
 
 /// Terminal width assumed when it cannot be read.
 const TERMINAL_COLUMNS_DEFAULT: usize = 80;
-
-/// Time between animation frames: lively, and cheap to redraw over SSH.
-const FRAME_INTERVAL: Duration = Duration::from_millis(140);
-
-/// A small equalizer. indicatif shows the last frame once a line is done.
-const EQUALIZER: &[&str] = &["▂▅▃", "▄▇▂", "▆▃▅", "▃▂▇", "▇▄▃", "▅▆▂", "▂▃▆", "   "];
 
 /// Solana purple and green, the two ends of a progress bar.
 const BAR_START: (u8, u8, u8) = (153, 69, 255);
@@ -61,14 +59,66 @@ pub(crate) struct Offer<'a> {
     pub(crate) recipient_url: &'a str,
 }
 
+/// How the screen reports what happens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScreenMode {
+    /// Lines that redraw in place, on a terminal someone watches.
+    Live,
+    /// One line of text per event.
+    Lines,
+    /// One JSON object per event.
+    Json,
+}
+
+impl ScreenMode {
+    /// The mode for this process's stderr.
+    pub(crate) fn detect(log_format: LogFormat) -> Self {
+        match log_format {
+            LogFormat::Json => Self::Json,
+            LogFormat::Text => {
+                if std::io::stderr().is_terminal() && !crate::no_dna::is_agent() {
+                    Self::Live
+                } else {
+                    Self::Lines
+                }
+            }
+        }
+    }
+}
+
+/// Whether each payout is reported, with its transactions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Receipts {
+    Shown,
+    Hidden,
+}
+
+impl Receipts {
+    /// Logs keep every receipt; someone watching the terminal sees the total
+    /// paid out, and asks for the receipts with `-v`.
+    pub(crate) fn choose(mode: ScreenMode, is_verbose: bool) -> Self {
+        match mode {
+            ScreenMode::Live if !is_verbose => Self::Hidden,
+            ScreenMode::Live | ScreenMode::Lines | ScreenMode::Json => Self::Shown,
+        }
+    }
+}
+
+/// A play in progress.
+struct LivePlay {
+    slug: String,
+    /// Charged so far.
+    charged: u64,
+}
+
 /// What the gate has taken since it started, in USDC micro-units.
 #[derive(Default)]
 struct Takings {
     plays: u64,
-    /// Charged by plays that ended.
-    ended: u64,
-    /// Charged so far by each play in progress, by play number.
-    live: HashMap<u64, u64>,
+    /// The tracks played so far, by slug.
+    tallies: HashMap<String, Tally>,
+    /// The plays in progress, by play number.
+    live: HashMap<u64, LivePlay>,
     /// Paid out on chain.
     settled: u64,
     openings_seen: u64,
@@ -78,29 +128,44 @@ struct Takings {
 
 impl Takings {
     fn earned(&self) -> u64 {
-        self.live
-            .values()
-            .fold(self.ended, |sum, charged| sum.saturating_add(*charged))
+        self.earned_by_track()
+            .iter()
+            .fold(0, |sum, (_, earned)| sum.saturating_add(*earned))
+    }
+
+    /// Every tally with its charges, those of live plays included.
+    fn earned_by_track(&self) -> Vec<(&Tally, u64)> {
+        self.tallies
+            .iter()
+            .map(|(slug, tally)| {
+                let live = self.live.values().filter(|play| play.slug == *slug);
+                let earned = live.fold(tally.charged, |sum, play| sum.saturating_add(play.charged));
+                (tally, earned)
+            })
+            .collect()
+    }
+
+    fn tally(&mut self, track: &Track) -> &mut Tally {
+        self.tallies
+            .entry(track.slug.clone())
+            .or_insert_with(|| Tally::new(&track.title))
     }
 }
 
 /// The seller's screen, shared by every play and the settlement task.
 pub(crate) struct MediaScreen {
-    is_live: bool,
+    mode: ScreenMode,
+    receipts: Receipts,
     lines: MultiProgress,
     total: ProgressBar,
     takings: Mutex<Takings>,
 }
 
 impl MediaScreen {
-    /// A screen for this process's stderr.
-    pub(crate) fn new() -> Self {
-        Self::with_live(std::io::stderr().is_terminal() && !crate::no_dna::is_agent())
-    }
-
-    pub(crate) fn with_live(is_live: bool) -> Self {
+    pub(crate) fn new(mode: ScreenMode, receipts: Receipts) -> Self {
         Self {
-            is_live,
+            mode,
+            receipts,
             lines: MultiProgress::new(),
             total: ProgressBar::hidden(),
             takings: Mutex::default(),
@@ -109,16 +174,18 @@ impl MediaScreen {
 
     /// Show the running total under everything else, from now on.
     pub(crate) fn open(&self) {
-        if self.is_live {
+        if self.mode == ScreenMode::Live {
+            write_logs_around(&self.lines);
             let total = self.lines.add(self.total.clone());
-            animate(&total, "\n{spinner:.green} {msg}");
+            // The prefix is the scoreboard, one line per track played.
+            animate(&total, "\n{prefix}{spinner:.green} {msg}");
         }
         self.refresh_total(&self.takings());
     }
 
     /// Print one line above the live ones.
     pub(crate) fn print(&self, line: &str) {
-        if self.is_live {
+        if self.mode == ScreenMode::Live {
             // Only a failed write to the terminal errs, and there is nowhere
             // left to report that.
             let _unwritable = self.lines.println(line);
@@ -127,23 +194,49 @@ impl MediaScreen {
         }
     }
 
-    /// A play started: give it a live line.
-    pub(crate) fn play(self: &Arc<Self>, track: &Arc<Track>, seconds_per_chunk: u64) -> Play {
+    /// Log `fields` as an event, in the shape of pay's other JSON logs.
+    fn log(&self, level: &str, message: &str, mut fields: serde_json::Value) {
+        assert!(fields.is_object(), "an event's fields have names");
+        fields["message"] = message.into();
+        let event = serde_json::json!({
+            "timestamp": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            "level": level,
+            "fields": fields,
+            "target": "pay::gate::media",
+        });
+        eprintln!("{event}");
+    }
+
+    /// `listener`'s play started: count it, and give it a live line.
+    pub(crate) fn play(
+        self: &Arc<Self>,
+        track: &Arc<Track>,
+        listener: &str,
+        seconds_per_chunk: u64,
+    ) -> Play {
         assert!(seconds_per_chunk > 0, "StreamConfig rejects empty chunks");
         let mut takings = self.takings();
         takings.plays += 1;
         let number = takings.plays;
         let line = self.live_line(&takings, "{spinner:.green} {msg}");
-        takings.live.insert(number, 0);
+        takings.tally(track).started(listener);
+        let slug = track.slug.clone();
+        takings.live.insert(number, LivePlay { slug, charged: 0 });
         self.refresh_total(&takings);
         drop(takings);
-        if !self.is_live {
-            self.print(&format!(
+        match self.mode {
+            ScreenMode::Live => {}
+            ScreenMode::Lines => self.print(&format!(
                 "{} {} {}",
                 "♪".green(),
                 track.title,
                 format!("#{number} started").dimmed()
-            ));
+            )),
+            ScreenMode::Json => self.log(
+                "INFO",
+                "play started",
+                serde_json::json!({"track": track.slug, "play": number, "listener": listener}),
+            ),
         }
         let play = Play {
             screen: self.clone(),
@@ -151,6 +244,7 @@ impl MediaScreen {
             number,
             seconds_per_chunk,
             line,
+            is_counted: false,
         };
         play.line
             .set_message(live_line(track, 0, 0, terminal_columns()));
@@ -198,7 +292,7 @@ impl MediaScreen {
     /// redraw or the screen has enough of them.
     fn live_line(&self, takings: &Takings, template: &str) -> ProgressBar {
         let shown = takings.live.len() + takings.openings.len();
-        if !self.is_live || shown >= LIVE_LINES_MAX {
+        if self.mode != ScreenMode::Live || shown >= LIVE_LINES_MAX {
             return ProgressBar::hidden();
         }
         // Joined first: a line that animates on its own draws over the rest.
@@ -209,6 +303,20 @@ impl MediaScreen {
 
     /// `amount` reached the seller's wallet in `receipt_urls`' transactions.
     pub(crate) fn settled(&self, amount: u64, receipt_urls: &[String]) {
+        if self.receipts == Receipts::Shown {
+            self.print_payout(amount, receipt_urls);
+        }
+        let mut takings = self.takings();
+        takings.settled = takings.settled.saturating_add(amount);
+        self.refresh_total(&takings);
+    }
+
+    fn print_payout(&self, amount: u64, receipt_urls: &[String]) {
+        if self.mode == ScreenMode::Json {
+            let fields = serde_json::json!({"amount": amount, "receipts": receipt_urls});
+            self.log("INFO", "paid out", fields);
+            return;
+        }
         let receipts: Vec<String> = receipt_urls
             .iter()
             .map(|url| link_with_arrow("receipt", url))
@@ -220,13 +328,14 @@ impl MediaScreen {
             "landed in your wallet on Solana".dimmed(),
             receipts.join(" ")
         ));
-        let mut takings = self.takings();
-        takings.settled = takings.settled.saturating_add(amount);
-        self.refresh_total(&takings);
     }
 
     /// Something the seller should know went wrong.
     pub(crate) fn warn(&self, message: &str) {
+        if self.mode == ScreenMode::Json {
+            self.log("WARN", message, serde_json::json!({}));
+            return;
+        }
         let message = sanitize_terminal_text(message);
         self.print(&format!("{} {message}", "!".yellow().bold()));
     }
@@ -243,6 +352,12 @@ impl MediaScreen {
     }
 
     fn refresh_total(&self, takings: &Takings) {
+        if self.mode != ScreenMode::Live {
+            return;
+        }
+        let board = scoreboard(takings.earned_by_track(), terminal_columns());
+        let board: String = board.iter().map(|line| format!("{line}\n")).collect();
+        self.total.set_prefix(board);
         self.total.set_message(total_line(takings));
     }
 }
@@ -271,14 +386,21 @@ impl Opening {
 impl Drop for Opening {
     fn drop(&mut self) {
         let was_waiting = self.screen.close_opening(self.id);
-        if was_waiting && self.is_accepted {
-            self.screen.print(&format!(
-                "{} {}  {}",
-                "■".yellow(),
-                fit(&self.track.title, TITLE_COLUMNS_MAX),
-                "never started: no confirmed payment, or the listener left".dimmed()
-            ));
+        if !(was_waiting && self.is_accepted) {
+            return;
         }
+        let story = "never started: no confirmed payment, or the listener left";
+        if self.screen.mode == ScreenMode::Json {
+            let fields = serde_json::json!({"track": self.track.slug});
+            self.screen.log("WARN", story, fields);
+            return;
+        }
+        self.screen.print(&format!(
+            "{} {}  {}",
+            "■".yellow(),
+            fit(&self.track.title, TITLE_COLUMNS_MAX),
+            story.dimmed()
+        ));
     }
 }
 
@@ -289,6 +411,8 @@ pub(crate) struct Play {
     number: u64,
     seconds_per_chunk: u64,
     line: ProgressBar,
+    /// Whether the track's tally has this play's outcome.
+    is_counted: bool,
 }
 
 impl Play {
@@ -301,12 +425,13 @@ impl Play {
         let line = live_line(&self.track, seconds, charged, terminal_columns());
         self.line.set_message(line);
         let mut takings = self.screen.takings();
-        takings.live.insert(self.number, charged);
+        let live = takings.live.get_mut(&self.number);
+        live.expect("a play is live until it drops").charged = charged;
         self.screen.refresh_total(&takings);
     }
 
     /// The play ended, and `end` is what it really charged.
-    pub(crate) fn ended(self, end: &StreamEnd) {
+    pub(crate) fn ended(mut self, end: &StreamEnd) {
         let charged = match end.total_charged.parse::<u64>() {
             Ok(charged) => charged,
             Err(error) => {
@@ -316,20 +441,53 @@ impl Play {
             }
         };
         let mut takings = self.screen.takings();
-        takings.ended = takings.ended.saturating_add(charged);
-        drop(takings);
-        self.screen
-            .print(&ended_line(&self.track, self.number, end, charged));
+        // Its running charges give way to the final ones.
+        takings.live.remove(&self.number);
+        let tally = takings.tally(&self.track);
+        tally.ended(Outcome::of(end.reason), charged);
+        self.is_counted = true;
+        let line = ended_line(&self.track, self.number, end, charged);
+        match self.screen.mode {
+            ScreenMode::Live => {
+                drop(takings);
+                self.screen.print(&line);
+            }
+            ScreenMode::Lines => {
+                let so_far = format!("· {} from {}", dollars(tally.charged), tally.story());
+                drop(takings);
+                self.screen.print(&format!("{line}  {}", so_far.dimmed()));
+            }
+            ScreenMode::Json => {
+                let fields = serde_json::json!({
+                    "track": self.track.slug,
+                    "play": self.number,
+                    "reason": end.reason,
+                    "seconds": end.units_delivered,
+                    "charged": charged,
+                    "track_charged": tally.charged,
+                    "track_listeners": tally.listeners(),
+                    "track_playing": tally.playing,
+                    "track_completed": tally.completed,
+                    "track_interrupted": tally.interrupted,
+                });
+                drop(takings);
+                self.screen.log("INFO", "play ended", fields);
+            }
+        }
     }
 }
 
 /// However a play ends, a producer cancelled midway included, its live line
-/// goes with it.
+/// goes with it. One that never reported its end was interrupted, and charged
+/// nothing this screen can vouch for.
 impl Drop for Play {
     fn drop(&mut self) {
         self.line.finish_and_clear();
         let mut takings = self.screen.takings();
         takings.live.remove(&self.number);
+        if !self.is_counted {
+            takings.tally(&self.track).ended(Outcome::Interrupted, 0);
+        }
         self.screen.refresh_total(&takings);
     }
 }
@@ -339,45 +497,6 @@ pub(crate) fn print_banner() {
     let banner = render_pay_banner(PAY_SH_TAGLINE.dimmed());
     if !banner.is_empty() {
         eprintln!("{banner}\n");
-    }
-}
-
-/// Something slow that startup is doing: a spinner and a running clock, then
-/// a line that stays. Dropped without `done`, as on an error, it just clears.
-pub(crate) struct StartupStep {
-    line: ProgressBar,
-    started: Instant,
-}
-
-impl StartupStep {
-    pub(crate) fn begin(message: &str) -> Self {
-        let line = ProgressBar::new_spinner();
-        animate(&line, "{spinner:.green} {msg} {elapsed:.dim}");
-        if line.is_hidden() {
-            // Nothing can redraw here, so say it once.
-            eprintln!("{message}");
-        }
-        line.set_message(message.to_string());
-        Self {
-            line,
-            started: Instant::now(),
-        }
-    }
-
-    pub(crate) fn done(self, message: &str) {
-        let seconds = self.started.elapsed().as_secs();
-        self.line.finish_and_clear();
-        eprintln!(
-            "{} {message} {}",
-            "✓".green(),
-            format!("in {}", clock(seconds)).dimmed()
-        );
-    }
-}
-
-impl Drop for StartupStep {
-    fn drop(&mut self) {
-        self.line.finish_and_clear();
     }
 }
 
@@ -443,14 +562,6 @@ fn offer_lines(offer: &Offer<'_>) -> Vec<String> {
 /// Print a command for someone to listen with.
 pub(crate) fn print_listen(label: &str, command: &str) {
     eprintln!("{}\n  {}\n", label.dimmed(), command.cyan());
-}
-
-fn animate(line: &ProgressBar, template: &str) {
-    let style = ProgressStyle::with_template(template)
-        .expect("a constant, valid template")
-        .tick_strings(EQUALIZER);
-    line.set_style(style);
-    line.enable_steady_tick(FRAME_INTERVAL);
 }
 
 fn live_line(track: &Track, seconds: u64, charged: u64, terminal_columns: usize) -> String {
@@ -547,21 +658,11 @@ fn ended_line(track: &Track, number: u64, end: &StreamEnd, charged: u64) -> Stri
 }
 
 /// `$0.105`: at least cents, and every micro-unit that is not zero.
-fn dollars(amount: u64) -> String {
+pub(crate) fn dollars(amount: u64) -> String {
     let text = crate::commands::format_stablecoin_amount(amount);
     match text.split_once('.') {
         None => format!("${text}.00"),
         Some((whole, fraction)) => format!("${whole}.{fraction:0<2}"),
-    }
-}
-
-/// `3:30`, or `1:02:03` past an hour.
-fn clock(seconds: u64) -> String {
-    let (hours, minutes, seconds) = (seconds / 3_600, seconds / 60 % 60, seconds % 60);
-    if hours == 0 {
-        format!("{minutes}:{seconds:02}")
-    } else {
-        format!("{hours}:{minutes:02}:{seconds:02}")
     }
 }
 
@@ -572,12 +673,12 @@ fn short_key(key: &str) -> String {
     }
 }
 
-fn columns(text: &str) -> usize {
+pub(crate) fn columns(text: &str) -> usize {
     Span::raw(text).width()
 }
 
 /// `text`, cut with an ellipsis to at most `columns_max` columns.
-fn fit(text: &str, columns_max: usize) -> String {
+pub(crate) fn fit(text: &str, columns_max: usize) -> String {
     if columns(text) <= columns_max {
         return text.to_string();
     }
@@ -598,4 +699,4 @@ fn terminal_columns() -> usize {
 
 #[cfg(test)]
 #[path = "media_screen_tests.rs"]
-mod tests;
+pub(crate) mod tests;

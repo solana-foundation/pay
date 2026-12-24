@@ -3,6 +3,7 @@ pub mod inference;
 pub mod local_registration;
 pub mod media;
 pub(crate) mod media_screen;
+mod media_tally;
 pub(crate) mod payments;
 pub(crate) mod plan_yaml;
 pub mod plans;
@@ -83,12 +84,15 @@ impl GateCommand {
         legacy_signer_source: Option<&str>,
         account_override: Option<&str>,
         sandbox: bool,
+        is_verbose: bool,
     ) -> pay_core::Result<()> {
         match self {
             Self::Demo(cmd) => cmd.run(legacy_signer_source, account_override, sandbox),
             Self::Api(cmd) => cmd.run(legacy_signer_source, account_override, sandbox),
             Self::Inference(cmd) => cmd.run(legacy_signer_source, account_override, sandbox),
-            Self::Media(cmd) => cmd.run(legacy_signer_source, account_override, sandbox),
+            Self::Media(cmd) => {
+                cmd.run(legacy_signer_source, account_override, sandbox, is_verbose)
+            }
             Self::Scaffold(cmd) => cmd.run(),
             Self::Start(cmd) => cmd.run(legacy_signer_source, account_override, sandbox),
         }
