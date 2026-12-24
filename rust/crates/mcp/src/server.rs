@@ -230,8 +230,15 @@ and does not submit the request or payment.
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let scope = self.context.scope(&ctx)?;
+        let authority = self.context.spending_authority(&ctx)?;
         let early = scope.approval.early_answer();
-        let call = tools::curl::run(params, ctx.peer, self.session_cache.clone(), scope);
+        let call = tools::curl::run(
+            params,
+            ctx.peer,
+            self.session_cache.clone(),
+            scope,
+            authority,
+        );
         match early {
             None => call.await,
             // The payment may wait on an approval this client cannot show:
