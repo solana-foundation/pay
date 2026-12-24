@@ -306,7 +306,7 @@ impl Command {
             Command::ConnectOnboard(cmd) => return cmd.run(),
             Command::Topup(cmd) => return cmd.run(),
             Command::Gate { command } => {
-                return command.run(keypair_override, account_override, sandbox);
+                return command.run(keypair_override, account_override, sandbox, verbose);
             }
             Command::Plans { command } => match command {
                 server::PlansCommand::Publish(cmd) => return cmd.run(),

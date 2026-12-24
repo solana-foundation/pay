@@ -582,7 +582,7 @@ fn init_logging(
 
     let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_writer(std::io::stderr);
+        .with_writer(|| components::log_writer::LogWriter);
 
     match log_format {
         // Human-readable runtime logs in the CLI's notice style (colored `│`

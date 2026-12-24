@@ -36,7 +36,9 @@ use pay_kit::x402::server::stream::{
 };
 use pay_kit::{PayKit, PayKitConfig, StreamRequest, paid_batch_stream};
 
-use super::media_screen::{MediaScreen, Offer, print_banner, print_listen, print_offer};
+use super::media_screen::{
+    MediaScreen, Offer, Receipts, ScreenMode, print_banner, print_listen, print_offer,
+};
 use super::payments;
 use crate::components::solana_explorer_cluster_query;
 use crate::components::step::Step;
@@ -156,6 +158,7 @@ impl MediaCommand {
         _legacy_signer_source: Option<&str>,
         _account_override: Option<&str>,
         global_sandbox: bool,
+        is_verbose: bool,
     ) -> pay_core::Result<()> {
         let sandbox = self.sandbox || global_sandbox;
         if !sandbox {
@@ -178,7 +181,10 @@ impl MediaCommand {
             .enable_all()
             .build()
             .map_err(|e| pay_core::Error::Config(format!("tokio runtime: {e}")))?;
-        rt.block_on(self.serve(tracks))
+        let log_format = pay_core::Config::load()?.log_format;
+        let mode = ScreenMode::detect(log_format);
+        let screen = MediaScreen::new(mode, Receipts::choose(mode, is_verbose));
+        rt.block_on(self.serve(tracks, Arc::new(screen)))
     }
 
     /// The metering of a track of `seconds`, whose `maxChunks` tells a buyer
@@ -208,7 +214,11 @@ impl MediaCommand {
         })
     }
 
-    async fn serve(self, tracks: Vec<Arc<Track>>) -> pay_core::Result<()> {
+    async fn serve(
+        self,
+        tracks: Vec<Arc<Track>>,
+        screen: Arc<MediaScreen>,
+    ) -> pay_core::Result<()> {
         let is_hosted =
             payments::resolve_sandbox_rpc_url(None) == pay_core::config::SANDBOX_RPC_URL;
         let step = Step::begin(if is_hosted {
@@ -251,7 +261,6 @@ impl MediaCommand {
             })
             .map_err(|e| pay_core::Error::Config(format!("payment kit: {e}")))?;
         let price = crate::commands::format_stablecoin_amount(self.price);
-        let screen = Arc::new(MediaScreen::new());
         let pricing = Pricing {
             price_per_chunk: self.price,
             seconds_per_chunk: self.per,
@@ -551,7 +560,7 @@ pub(crate) async fn play<S: ChunkScheme>(
     screen: Arc<MediaScreen>,
     pricing: Pricing,
 ) {
-    let shown = screen.play(&track, pricing.seconds_per_chunk);
+    let shown = screen.play(&track, stream.payer(), pricing.seconds_per_chunk);
     let period = Duration::from_secs(1) * PACE_DENOMINATOR / PACE_NUMERATOR;
     let mut pace = tokio::time::interval(period);
     // After a pause for a slow refill, send the seconds already due at once:

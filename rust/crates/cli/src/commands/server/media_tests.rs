@@ -148,7 +148,7 @@ fn receipts_open_where_the_settlement_can_be_found() {
 /// client cannot name someone else's.
 #[tokio::test]
 async fn only_a_paid_open_is_watched() {
-    let screen = Arc::new(MediaScreen::with_live(false));
+    let screen = Arc::new(MediaScreen::new(ScreenMode::Lines, Receipts::Shown));
     let song = Arc::new(Track {
         slug: "song".into(),
         title: "Song".into(),
@@ -260,7 +260,7 @@ async fn the_media_route_streams_a_track_by_the_second() {
         price_per_chunk: command.price,
         seconds_per_chunk: command.per,
     };
-    let screen = Arc::new(MediaScreen::with_live(false));
+    let screen = Arc::new(MediaScreen::new(ScreenMode::Lines, Receipts::Shown));
     let app = media_router(&[track], |track| {
         let shown = screen.clone();
         let producer =
