@@ -380,7 +380,7 @@ pub(crate) async fn open_before_playing(job: StreamJob) -> pay_core::Result<Stre
         Ok(read) => read?,
         Err(_) => {
             running.abort();
-            return Err(pay_core::Error::Mpp(format!(
+            return Err(pay_core::Error::X402(format!(
                 "the stream did not start within {} s; its payment channel may still open",
                 OPEN_TIMEOUT.as_secs()
             )));
@@ -390,7 +390,7 @@ pub(crate) async fn open_before_playing(job: StreamJob) -> pay_core::Result<Stre
         // The job is over: its own error says why.
         let summary = joined(running.await)?;
         let reason = summary.end.map(|end| format!(" ({:?})", end.reason));
-        return Err(pay_core::Error::Mpp(format!(
+        return Err(pay_core::Error::X402(format!(
             "the stream ended before any bytes{}",
             reason.unwrap_or_default()
         )));
@@ -412,7 +412,7 @@ pub(crate) async fn open_before_playing(job: StreamJob) -> pay_core::Result<Stre
 fn joined(
     result: std::result::Result<pay_core::Result<StreamSummary>, tokio::task::JoinError>,
 ) -> pay_core::Result<StreamSummary> {
-    result.map_err(|e| pay_core::Error::Mpp(format!("stream task: {e}")))?
+    result.map_err(|e| pay_core::Error::X402(format!("stream task: {e}")))?
 }
 
 /// Run `job` and copy its bytes to `output`, flushing every piece so a pipe
