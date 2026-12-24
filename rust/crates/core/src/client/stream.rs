@@ -139,7 +139,7 @@ pub async fn probe_stream(url: &str) -> Result<StreamOpenOffer> {
         .header(reqwest::header::ACCEPT, "text/event-stream")
         .send()
         .await
-        .map_err(|e| Error::Mpp(format!("stream probe of {url} failed: {e}")))?;
+        .map_err(|e| Error::X402(format!("stream probe of {url} failed: {e}")))?;
     if response.status() != reqwest::StatusCode::PAYMENT_REQUIRED {
         return Err(Error::InvalidChallenge(format!(
             "{url} answered {} instead of 402; it is not a paid stream",
@@ -275,8 +275,10 @@ impl ApprovedStream {
     /// chunk from one channel escrowing the whole budget. Returns when the
     /// server ends the stream; dropping the future closes it.
     ///
-    /// A sandbox wallet that turns out to be short is funded, and the stream
-    /// opened again, once. Finding out from the refusal keeps every other play
+    /// On a sandbox, an open the seller could not check on chain is sent again,
+    /// once; not with real money, where that would sign a second deposit. A
+    /// sandbox wallet that turns out to be short is funded and the stream
+    /// opened again, also once. Finding out from the refusal keeps every other play
     /// from waiting for a refill it does not need.
     pub async fn run<W>(self, sink: &mut W) -> Result<StreamSummary>
     where
@@ -291,7 +293,8 @@ impl ApprovedStream {
             // Only a refused open is tried again: nothing was served or
             // charged, and the sink is untouched.
             Err(StreamError::Open(reason)) if self.approval.auto_fund_surfpool => {
-                if !self.fund_if_short().await {
+                let is_worth_retrying = is_unchecked(&reason) || self.fund_if_short().await;
+                if !is_worth_retrying {
                     return Err(pay_error(StreamError::Open(reason)));
                 }
                 self.attempt(None, sink).await.map_err(pay_error)
@@ -386,9 +389,20 @@ fn stream_client(limits: StreamLimits) -> std::result::Result<StreamClient, Stre
         .with_request_timeout(STREAM_REQUEST_TIMEOUT))
 }
 
+/// Whether a refused open's `reason` blames no particular check: x402's
+/// catch-all, which a seller sends when its own chain reads failed.
+fn is_unchecked(reason: &str) -> bool {
+    reason.ends_with("transaction_failed")
+}
+
 /// A stream failure as pay reports it.
 fn pay_error(error: StreamError) -> Error {
     match error {
+        StreamError::Open(reason) if is_unchecked(&reason) => Error::X402(
+            "the seller could not verify the payment on chain, so the stream did not start; \
+             nothing was charged, try again (transaction_failed)"
+                .into(),
+        ),
         // The sink's reader went away (a player quit, a pipe closed): the
         // caller tells that apart from a failed payment.
         StreamError::Sink(io) => Error::Io(io),
@@ -398,7 +412,7 @@ fn pay_error(error: StreamError) -> Error {
         } => Error::PaymentRejected(
             "the stream reached its budget before its end; a larger --budget plays the rest".into(),
         ),
-        other => Error::Mpp(format!("metered stream: {other}")),
+        other => Error::X402(format!("metered stream: {other}")),
     }
 }
 
@@ -673,6 +687,22 @@ mod tests {
         let mut floored = offer(json!({"chunk": 1, "unitsPerChunk": 2, "maxChunks": 2}));
         floored.extra.min_deposit = Some("5000".into());
         assert_eq!(escrow_for(&floored, limit).unwrap().base_units(), 5_000);
+    }
+
+    #[test]
+    fn an_unchecked_payment_is_not_blamed_on_the_buyer() {
+        let open = |code: &str| {
+            let reason = format!("paid open answered 402 Payment Required {code}");
+            pay_error(StreamError::Open(reason)).to_string()
+        };
+        let unchecked = open("transaction_failed");
+        assert!(unchecked.starts_with("x402 payment error: the seller could not verify"));
+        let refused = open("invalid_payment_requirements");
+        assert!(
+            refused.contains("invalid_payment_requirements"),
+            "{refused}"
+        );
+        assert!(!refused.contains("MPP"), "{refused}");
     }
 
     #[test]

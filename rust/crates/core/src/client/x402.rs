@@ -327,7 +327,7 @@ pub fn build_payment_for_attempt(
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(|e| Error::Mpp(format!("Failed to create runtime: {e}")))?;
+        .map_err(|e| Error::X402(format!("Failed to create runtime: {e}")))?;
 
     if should_auto_fund_surfpool {
         let pubkey = signer.pubkey().to_string();
@@ -348,7 +348,7 @@ pub fn build_payment_for_attempt(
                     requirements,
                     signer.max_tx_version(),
                 ))
-                .map_err(|e| Error::Mpp(format!("Failed to build x402 payment: {e}")))?;
+                .map_err(|e| Error::X402(format!("Failed to build x402 payment: {e}")))?;
             (X402_V1_PAYMENT_HEADER, header)
         }
         _ => {
@@ -382,7 +382,7 @@ pub fn build_payment_for_attempt(
                     extensions,
                     signer.max_tx_version(),
                 ))
-                .map_err(|e| Error::Mpp(format!("Failed to build x402 payment: {e}")))?;
+                .map_err(|e| Error::X402(format!("Failed to build x402 payment: {e}")))?;
             (X402_V2_PAYMENT_HEADER, header)
         }
     };
@@ -410,7 +410,7 @@ fn exact_payment_decimals(
     } else {
         pay_kit::x402::client::exact::payment_decimals(rpc, requirements)
             .map(Some)
-            .map_err(|e| Error::Mpp(format!("Failed to resolve x402 asset decimals: {e}")))?
+            .map_err(|e| Error::X402(format!("Failed to resolve x402 asset decimals: {e}")))?
     };
     decimals
         .map(|decimals| crate::client::prompt::Decimals::new(u64::from(decimals)))
@@ -512,7 +512,7 @@ fn configured_channel_payer(
     };
     solana_pubkey::Pubkey::from_str(pubkey)
         .map(Some)
-        .map_err(|e| Error::Mpp(format!("configured account has an invalid public key: {e}")))
+        .map_err(|e| Error::X402(format!("configured account has an invalid public key: {e}")))
 }
 
 /// Prepare a channel payment against `offer`.
@@ -550,7 +550,7 @@ fn prepare_channel_payment(
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(|e| Error::Mpp(format!("Failed to create runtime: {e}")))?;
+        .map_err(|e| Error::X402(format!("Failed to create runtime: {e}")))?;
 
     if route.should_auto_fund_surfpool {
         let pubkey = signer.pubkey().to_string();
@@ -750,7 +750,7 @@ pub fn build_upto_payment_with_override(
             nonce,
             signer.max_tx_version(),
         ))
-        .map_err(|e| Error::Mpp(format!("Failed to build x402 upto payment: {e}")))?;
+        .map_err(|e| Error::X402(format!("Failed to build x402 upto payment: {e}")))?;
 
     Ok(BuiltPayment {
         headers: vec![(X402_V2_PAYMENT_HEADER, header)],
@@ -901,7 +901,7 @@ pub fn build_upto_payment_for_attempt(
                 .headers
                 .pop()
                 .map(|(_, value)| value)
-                .ok_or_else(|| Error::Mpp("x402 upto payment built no header".to_string()))
+                .ok_or_else(|| Error::X402("x402 upto payment built no header".to_string()))
         },
     )?;
     Ok(BuiltPayment {
@@ -1030,9 +1030,9 @@ pub fn recover_batch_channel(
     let rpc = pay_types::solana_rpc::confirmed_client(route.rpc_url);
     let policy = blockrun_server_signed_policy();
     let terms = batch_client::resolve_terms_with_policy(&rpc, requirements, None, Some(&policy))
-        .map_err(|e| Error::Mpp(format!("batch-settlement terms rejected: {e}")))?;
+        .map_err(|e| Error::X402(format!("batch-settlement terms rejected: {e}")))?;
     if let Some(channel) = batch_client::discover_channel(&rpc, &payer, requirements, &terms)
-        .map_err(|e| Error::Mpp(format!("Failed to discover batch channel: {e}")))?
+        .map_err(|e| Error::X402(format!("Failed to discover batch channel: {e}")))?
     {
         cache.insert_recovered(requirements, channel)?;
     }
@@ -1099,7 +1099,7 @@ pub fn build_batch_payment_checked(
     let requirements = &challenge.requirements;
     let price = requirements
         .amount()
-        .map_err(|e| Error::Mpp(format!("invalid batch-settlement amount: {e}")))?;
+        .map_err(|e| Error::X402(format!("invalid batch-settlement amount: {e}")))?;
     let offer = ChannelOffer {
         network: &requirements.network,
         amount: &requirements.amount,
@@ -1172,13 +1172,13 @@ pub fn build_batch_payment_checked(
     // a wrong value would escrow into accounts the program never touches.
     let policy = blockrun_server_signed_policy();
     let terms = batch_client::resolve_terms_with_policy(&rpc, requirements, None, Some(&policy))
-        .map_err(|e| Error::Mpp(format!("batch-settlement terms rejected: {e}")))?;
+        .map_err(|e| Error::X402(format!("batch-settlement terms rejected: {e}")))?;
 
     // Lazy local/dev accounts have no configured public key before signer
     // resolution. They get one final discovery attempt here.
     if existing.is_none() {
         existing = batch_client::discover_channel(&rpc, &signer.pubkey(), requirements, &terms)
-            .map_err(|e| Error::Mpp(format!("Failed to discover batch channel: {e}")))?;
+            .map_err(|e| Error::X402(format!("Failed to discover batch channel: {e}")))?;
         if let Some(channel) = &existing {
             cache.insert_recovered(requirements, channel.clone())?;
         }
@@ -1192,10 +1192,10 @@ pub fn build_batch_payment_checked(
                     price,
                     batch_authorization_expiry(terms.authorization_ttl_seconds)?,
                 ))
-                .map_err(|e| Error::Mpp(format!("Failed to sign batch authorization: {e}")))?
+                .map_err(|e| Error::X402(format!("Failed to sign batch authorization: {e}")))?
             } else {
                 rt.block_on(channel.voucher_payload(signer.as_ref(), price))
-                    .map_err(|e| Error::Mpp(format!("Failed to sign batch voucher: {e}")))?
+                    .map_err(|e| Error::X402(format!("Failed to sign batch voucher: {e}")))?
             };
             let submission = crate::client::batch::Submission::from_payload(&payload)?;
             (channel, payload, submission)
@@ -1209,7 +1209,7 @@ pub fn build_batch_payment_checked(
             let confirmed_deposit = channel
                 .deposit()
                 .checked_add(top_up)
-                .ok_or_else(|| Error::Mpp("batch-settlement deposit overflow".to_string()))?;
+                .ok_or_else(|| Error::X402("batch-settlement deposit overflow".to_string()))?;
             let payload = rt
                 .block_on(batch_client::build_top_up(
                     signer.as_ref(),
@@ -1218,7 +1218,7 @@ pub fn build_batch_payment_checked(
                     top_up,
                     blockhash,
                 ))
-                .map_err(|e| Error::Mpp(format!("Failed to build batch top-up: {e}")))?;
+                .map_err(|e| Error::X402(format!("Failed to build batch top-up: {e}")))?;
             let submission = crate::client::batch::Submission::from_payload(&payload)?
                 .with_confirmed_deposit(confirmed_deposit);
             (channel, payload, submission)
@@ -1230,7 +1230,7 @@ pub fn build_batch_payment_checked(
                 Some(slot) => slot,
                 None => rpc
                     .get_slot()
-                    .map_err(|e| Error::Mpp(format!("Failed to fetch slot: {e}")))?,
+                    .map_err(|e| Error::X402(format!("Failed to fetch slot: {e}")))?,
             };
             let deposit = escrow_amount.expect("open requires escrow authorization");
             let (channel, payload) = rt
@@ -1242,7 +1242,7 @@ pub fn build_batch_payment_checked(
                     blockhash,
                     open_slot,
                 ))
-                .map_err(|e| Error::Mpp(format!("Failed to build batch deposit: {e}")))?;
+                .map_err(|e| Error::X402(format!("Failed to build batch deposit: {e}")))?;
             let submission = crate::client::batch::Submission::from_payload(&payload)?
                 .with_confirmed_deposit(deposit);
             (channel, payload, submission)
@@ -1252,7 +1252,7 @@ pub fn build_batch_payment_checked(
     cache.insert(requirements, channel)?;
     cache.insert_signer(requirements, resource_url, signer.clone())?;
     let header = batch_client::encode_payment_header(requirements, payload)
-        .map_err(|e| Error::Mpp(format!("Failed to encode batch payment: {e}")))?;
+        .map_err(|e| Error::X402(format!("Failed to encode batch payment: {e}")))?;
     cache.register_submission(requirements, &submission)?;
     Ok(BuiltBatchPayment {
         payment: BuiltPayment {
@@ -1268,10 +1268,10 @@ fn batch_authorization_expiry(ttl_seconds: u64) -> Result<i64> {
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|e| Error::Mpp(format!("system clock is before Unix epoch: {e}")))?
+        .map_err(|e| Error::X402(format!("system clock is before Unix epoch: {e}")))?
         .as_secs();
     i64::try_from(now.saturating_add(ttl_seconds.max(1)))
-        .map_err(|_| Error::Mpp("batch authorization expiry exceeds i64".to_string()))
+        .map_err(|_| Error::X402("batch authorization expiry exceeds i64".to_string()))
 }
 
 /// Use the challenge's blockhash hint when it is present, else fetch one.
@@ -1285,7 +1285,7 @@ fn resolve_blockhash(rpc: &RpcClient, hint: Option<&str>) -> Result<solana_hash:
         return Ok(hash);
     }
     rpc.get_latest_blockhash()
-        .map_err(|e| Error::Mpp(format!("Failed to fetch blockhash: {e}")))
+        .map_err(|e| Error::X402(format!("Failed to fetch blockhash: {e}")))
 }
 
 /// Build a signed x402 SIWX-only retry header.
@@ -1335,10 +1335,10 @@ pub fn build_siwx_auth_header_with_override(
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(|e| Error::Mpp(format!("Failed to create runtime: {e}")))?;
+        .map_err(|e| Error::X402(format!("Failed to create runtime: {e}")))?;
     let header = rt
         .block_on(create_siwx_header(&challenge.extension, &chain, &signer))
-        .map_err(|e| Error::Mpp(format!("Failed to sign x402 sign-in challenge: {e}")))?;
+        .map_err(|e| Error::X402(format!("Failed to sign x402 sign-in challenge: {e}")))?;
 
     Ok(BuiltPayment {
         headers: vec![(SIGN_IN_WITH_X_HEADER, header)],
@@ -1364,7 +1364,7 @@ pub(crate) fn sign_in_chain(
             supported_chain_ids: vec![],
         },
     )
-    .map_err(|e| Error::Mpp(format!("Failed to select x402 sign-in challenge: {e}")))?;
+    .map_err(|e| Error::X402(format!("Failed to select x402 sign-in challenge: {e}")))?;
     let network = network_override
         .map(str::to_string)
         .unwrap_or_else(|| normalize_network(&chain.chain_id));
@@ -1407,7 +1407,7 @@ fn build_outbound_extensions(
     payment_identifier: impl FnOnce() -> Result<String>,
 ) -> Result<Option<PaymentExtensions>> {
     let Some(mut ext) = PaymentExtensions::echoing(inbound)
-        .map_err(|e| Error::Mpp(format!("malformed PAYMENT-REQUIRED extensions: {e}")))?
+        .map_err(|e| Error::X402(format!("malformed PAYMENT-REQUIRED extensions: {e}")))?
     else {
         return Ok(None);
     };

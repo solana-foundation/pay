@@ -22,6 +22,9 @@ pub enum Error {
     #[error("MPP payment error: {0}")]
     Mpp(String),
 
+    #[error("x402 payment error: {0}")]
+    X402(String),
+
     #[error("Payment rejected: {0}")]
     PaymentRejected(String),
 

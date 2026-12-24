@@ -107,7 +107,7 @@ impl Submission {
                 confirmed_deposit: None,
                 attempt: Attempt::default(),
             }),
-            _ => Err(Error::Mpp(
+            _ => Err(Error::X402(
                 "batch-settlement paid request carries no credential".to_string(),
             )),
         }
@@ -291,7 +291,7 @@ impl BatchChannelCache {
         let signers = self
             .signers
             .lock()
-            .map_err(|_| Error::Mpp("batch-settlement signer cache lock poisoned".to_string()))?;
+            .map_err(|_| Error::X402("batch-settlement signer cache lock poisoned".to_string()))?;
         Ok(signers
             .get(&cache_key(requirements))
             .filter(|resident| resident.origins.contains(&origin))
@@ -308,7 +308,7 @@ impl BatchChannelCache {
         let mut signers = self
             .signers
             .lock()
-            .map_err(|_| Error::Mpp("batch-settlement signer cache lock poisoned".to_string()))?;
+            .map_err(|_| Error::X402("batch-settlement signer cache lock poisoned".to_string()))?;
         let key = cache_key(requirements);
         let mut origins = signers
             .remove(&key)
@@ -333,7 +333,7 @@ impl BatchChannelCache {
         let mut signers = self
             .signers
             .lock()
-            .map_err(|_| Error::Mpp("batch-settlement signer cache lock poisoned".to_string()))?;
+            .map_err(|_| Error::X402("batch-settlement signer cache lock poisoned".to_string()))?;
         signers.remove(&key);
         Ok(())
     }
@@ -353,13 +353,13 @@ impl BatchChannelCache {
         let mut channels = self.lock()?;
         let key = cache_key(requirements);
         let entry = channels.get_mut(&key).ok_or_else(|| {
-            Error::Mpp("no cached batch-settlement channel for this offer".to_string())
+            Error::X402("no cached batch-settlement channel for this offer".to_string())
         })?;
         let mut channel = entry.confirmed.clone();
         match submitted {
             Submission::Voucher(voucher) => channel
                 .apply_payment_response(response, requirements, voucher)
-                .map_err(|e| Error::Mpp(format!("batch-settlement settlement rejected: {e}")))?,
+                .map_err(|e| Error::X402(format!("batch-settlement settlement rejected: {e}")))?,
             Submission::Authorization {
                 authorization,
                 confirmed_deposit,
@@ -368,13 +368,15 @@ impl BatchChannelCache {
                 let mut state = attempt
                     .0
                     .lock()
-                    .map_err(|_| Error::Mpp("batch attempt lock poisoned".to_string()))?;
+                    .map_err(|_| Error::X402("batch attempt lock poisoned".to_string()))?;
                 let registered = state.as_mut().ok_or_else(|| {
-                    Error::Mpp("batch authorization was not registered before dispatch".to_string())
+                    Error::X402(
+                        "batch authorization was not registered before dispatch".to_string(),
+                    )
                 })?;
                 check_attempt(entry, registered, authorization)?;
                 if registered.rejected {
-                    return Err(Error::Mpp(
+                    return Err(Error::X402(
                         "batch attempt was definitively rejected".to_string(),
                     ));
                 }
@@ -387,12 +389,12 @@ impl BatchChannelCache {
                             extra.charged_amount.as_deref()?.parse::<u64>().ok()?,
                         ))
                     })
-                    .ok_or_else(|| Error::Mpp("invalid batch receipt amounts".to_string()))?;
+                    .ok_or_else(|| Error::X402("invalid batch receipt amounts".to_string()))?;
                 let prior = cumulative.checked_sub(charged).ok_or_else(|| {
-                    Error::Mpp("batch receipt charge exceeds cumulative".to_string())
+                    Error::X402("batch receipt charge exceeds cumulative".to_string())
                 })?;
                 if prior < registered.floor {
-                    return Err(Error::Mpp(
+                    return Err(Error::X402(
                         "batch receipt predates its authorization".to_string(),
                     ));
                 }
@@ -400,7 +402,7 @@ impl BatchChannelCache {
                     .settled
                     .is_some_and(|value| value != (cumulative, charged))
                 {
-                    return Err(Error::Mpp(
+                    return Err(Error::X402(
                         "batch attempt has conflicting receipts".to_string(),
                     ));
                 }
@@ -430,11 +432,11 @@ impl BatchChannelCache {
                     );
                 }
                 result.map_err(|e| {
-                    Error::Mpp(format!("batch-settlement settlement rejected: {e}"))
+                    Error::X402(format!("batch-settlement settlement rejected: {e}"))
                 })?;
                 let release = if registered.settled.is_none() {
                     registered.ceiling.checked_sub(charged).ok_or_else(|| {
-                        Error::Mpp("batch receipt exceeds registered ceiling".to_string())
+                        Error::X402("batch receipt exceeds registered ceiling".to_string())
                     })?
                 } else {
                     0
@@ -443,7 +445,7 @@ impl BatchChannelCache {
                     .remaining
                     .checked_sub(u128::from(release))
                     .ok_or_else(|| {
-                        Error::Mpp(
+                        Error::X402(
                             "batch receipt contradicts previously confirmed spend".to_string(),
                         )
                     })?;
@@ -462,13 +464,13 @@ impl BatchChannelCache {
                     // pre-process history. It cannot identify which other live
                     // attempts completed, so preserve their potential budgets.
                     available.checked_sub(u128::from(charged)).ok_or_else(|| {
-                        Error::Mpp("recovered batch receipt exceeds its budget".to_string())
+                        Error::X402("recovered batch receipt exceeds its budget".to_string())
                     })?
                 } else {
                     available
                         .checked_sub(delta + u128::from(exempt_charge))
                         .ok_or_else(|| {
-                            Error::Mpp(
+                            Error::X402(
                                 "batch receipt exceeds submitted authorization budget".to_string(),
                             )
                         })?
@@ -518,7 +520,7 @@ impl BatchChannelCache {
         let mut candidate = entry.confirmed.clone();
         let cumulative = candidate
             .adopt_corrective_state(requirements)
-            .map_err(|e| Error::Mpp(format!("batch-settlement corrective state rejected: {e}")))?;
+            .map_err(|e| Error::X402(format!("batch-settlement corrective state rejected: {e}")))?;
         let floor = entry.confirmed.charged_cumulative_amount();
         if cumulative > floor {
             if !entry.recovered && entry.confirmed.config().voucher_signer.is_some() {
@@ -526,7 +528,7 @@ impl BatchChannelCache {
                     .remaining
                     .checked_sub(u128::from(cumulative - floor))
                     .ok_or_else(|| {
-                        Error::Mpp(
+                        Error::X402(
                             "batch corrective exceeds submitted authorization budget".to_string(),
                         )
                     })?;
@@ -590,21 +592,21 @@ impl BatchChannelCache {
             .authorized_amount
             .parse::<u64>()
             .map_err(|_| {
-                Error::Mpp("batch-settlement authorization amount is invalid".to_string())
+                Error::X402("batch-settlement authorization amount is invalid".to_string())
             })?;
         let mut channels = self.lock()?;
         let key = cache_key(requirements);
         let entry = channels.get_mut(&key).ok_or_else(|| {
-            Error::Mpp("no cached batch-settlement channel for this offer".to_string())
+            Error::X402("no cached batch-settlement channel for this offer".to_string())
         })?;
         let mut state = attempt
             .0
             .lock()
-            .map_err(|_| Error::Mpp("batch attempt lock poisoned".to_string()))?;
+            .map_err(|_| Error::X402("batch attempt lock poisoned".to_string()))?;
         if let Some(registered) = state.as_ref() {
             check_attempt(entry, registered, authorization)?;
             if registered.rejected {
-                return Err(Error::Mpp(
+                return Err(Error::X402(
                     "cannot resubmit a definitively rejected batch attempt".to_string(),
                 ));
             }
@@ -617,7 +619,7 @@ impl BatchChannelCache {
         if authorization.channel_id != channel.channel_id().to_string()
             || authorization.payer != channel.config().payer
         {
-            return Err(Error::Mpp(
+            return Err(Error::X402(
                 "batch-settlement authorization does not match cached channel".to_string(),
             ));
         }
@@ -625,14 +627,14 @@ impl BatchChannelCache {
         if deposit < channel.deposit()
             || authorized > deposit.saturating_sub(channel.charged_cumulative_amount())
         {
-            return Err(Error::Mpp(
+            return Err(Error::X402(
                 "batch-settlement authorization exceeds confirmed escrow".to_string(),
             ));
         }
         entry.remaining = entry
             .remaining
             .checked_add(u128::from(authorized))
-            .ok_or_else(|| Error::Mpp("batch authorization budget overflow".to_string()))?;
+            .ok_or_else(|| Error::X402("batch authorization budget overflow".to_string()))?;
         *state = Some(RegisteredAttempt {
             generation: Arc::clone(&entry.generation),
             request_id: authorization.request_id.clone(),
@@ -665,14 +667,14 @@ impl BatchChannelCache {
         };
         let channels = self.lock()?;
         let entry = channels.get(&cache_key(requirements)).ok_or_else(|| {
-            Error::Mpp("no cached batch-settlement channel for this offer".to_string())
+            Error::X402("no cached batch-settlement channel for this offer".to_string())
         })?;
         let state = attempt
             .0
             .lock()
-            .map_err(|_| Error::Mpp("batch attempt lock poisoned".to_string()))?;
+            .map_err(|_| Error::X402("batch attempt lock poisoned".to_string()))?;
         let registered = state.as_ref().ok_or_else(|| {
-            Error::Mpp("batch authorization was not registered before dispatch".to_string())
+            Error::X402("batch authorization was not registered before dispatch".to_string())
         })?;
         check_attempt(entry, registered, authorization)?;
         Ok(Some(entry.confirmed.charged_cumulative_amount()))
@@ -696,28 +698,30 @@ impl BatchChannelCache {
         };
         let mut channels = self.lock()?;
         let entry = channels.get_mut(&cache_key(requirements)).ok_or_else(|| {
-            Error::Mpp("no cached batch-settlement channel for this offer".to_string())
+            Error::X402("no cached batch-settlement channel for this offer".to_string())
         })?;
         let mut state = attempt
             .0
             .lock()
-            .map_err(|_| Error::Mpp("batch attempt lock poisoned".to_string()))?;
+            .map_err(|_| Error::X402("batch attempt lock poisoned".to_string()))?;
         let registered = state.as_mut().ok_or_else(|| {
-            Error::Mpp("batch authorization was not registered before dispatch".to_string())
+            Error::X402("batch authorization was not registered before dispatch".to_string())
         })?;
         check_attempt(entry, registered, authorization)?;
         if registered.rejected {
             return Ok(());
         }
         if registered.settled.is_some() {
-            return Err(Error::Mpp(
+            return Err(Error::X402(
                 "cannot reject a settled batch attempt".to_string(),
             ));
         }
         entry.remaining = entry
             .remaining
             .checked_sub(u128::from(registered.ceiling))
-            .ok_or_else(|| Error::Mpp("batch rejection contradicts confirmed spend".to_string()))?;
+            .ok_or_else(|| {
+                Error::X402("batch rejection contradicts confirmed spend".to_string())
+            })?;
         registered.rejected = true;
         if entry
             .pending_funding
@@ -732,12 +736,12 @@ impl BatchChannelCache {
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, CachedChannel>>> {
         self.channels
             .lock()
-            .map_err(|_| Error::Mpp("batch-settlement channel cache lock poisoned".to_string()))
+            .map_err(|_| Error::X402("batch-settlement channel cache lock poisoned".to_string()))
     }
 }
 
 pub(crate) fn pending_funding_error() -> Error {
-    Error::Mpp(
+    Error::X402(
         "batch funding is pending confirmation; retry after the original payment completes"
             .to_string(),
     )
@@ -754,7 +758,7 @@ fn check_attempt(
         || authorization.channel_id != entry.confirmed.channel_id().to_string()
         || authorization.payer != entry.confirmed.config().payer
     {
-        return Err(Error::Mpp(
+        return Err(Error::X402(
             "batch attempt does not match registered authorization".to_string(),
         ));
     }
