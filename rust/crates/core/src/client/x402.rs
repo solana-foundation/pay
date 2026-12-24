@@ -289,21 +289,11 @@ pub fn build_payment_for_attempt(
     let rpc = RpcClient::new(rpc_url.clone());
 
     // Value the payment at the decimals it is signed at, before approval.
-    let amount = crate::client::prompt::payment_display_amount(
-        &requirements.amount,
-        &requirements.currency,
+    let (amount, intent) = exact_payment_approval(
+        requirements,
+        resource_url,
         exact_payment_decimals(&rpc, requirements)?,
     )?;
-    let prompt_context = crate::client::prompt::payment_prompt_context(
-        requirements.description.as_deref(),
-        &[Some(requirements.resource.as_str()), resource_url],
-    );
-    let intent = crate::keystore::AuthIntent::authorize_payment_details(
-        &amount,
-        &prompt_context.reason,
-        &prompt_context.operator,
-    )
-    .with_payment_destinations(&requirements.recipient, &[]);
     let (signer, ephemeral_notice) =
         crate::signer::load_signer_for_network_payment_with_intent_and_override(
             &network,
@@ -393,6 +383,48 @@ pub fn build_payment_for_attempt(
         headers: vec![(payment_header_name, payment_header_value)],
         ephemeral_notice,
     })
+}
+
+fn exact_payment_approval(
+    requirements: &PaymentRequirements,
+    resource_url: Option<&str>,
+    decimals: Option<crate::client::prompt::Decimals>,
+) -> Result<(crate::keystore::PaymentAmount, crate::keystore::AuthIntent)> {
+    let amount = crate::client::prompt::payment_display_amount(
+        &requirements.amount,
+        &requirements.currency,
+        decimals,
+    )?;
+    // The first SDK leg is the primary remainder. Only the other legs
+    // are splits, and each is denominated in the quoted asset.
+    let mut shares = Vec::new();
+    if pay_kit::x402::exact::uses_split_terms(requirements) {
+        let legs = pay_kit::x402::exact::payment_legs(requirements)
+            .map_err(|error| Error::InvalidChallenge(error.to_string()))?;
+        for leg in legs.into_iter().skip(1) {
+            let share = crate::client::prompt::payment_display_amount(
+                &leg.amount.to_string(),
+                &requirements.currency,
+                decimals,
+            )?;
+            shares.push((leg.owner.to_string(), share.to_string()));
+        }
+    }
+    let splits: Vec<_> = shares
+        .iter()
+        .map(|(owner, share)| (owner.as_str(), share.as_str()))
+        .collect();
+    let prompt_context = crate::client::prompt::payment_prompt_context(
+        requirements.description.as_deref(),
+        &[Some(requirements.resource.as_str()), resource_url],
+    );
+    let intent = crate::keystore::AuthIntent::authorize_payment_details(
+        &amount,
+        &prompt_context.reason,
+        &prompt_context.operator,
+    )
+    .with_payment_destinations(&requirements.recipient, &splits);
+    Ok((amount, intent))
 }
 
 /// Decimals of an exact payment's asset: the challenge's, else the mint's
@@ -1651,6 +1683,29 @@ mod tests {
             resource_info: None,
             transaction_versions: None,
         }
+    }
+
+    #[test]
+    fn exact_splits_show_the_shares_and_keep_the_quoted_total() {
+        let mut offer = sample_requirements();
+        let decimals = Some(crate::client::prompt::Decimals::new(6).unwrap());
+        let (_, single) = exact_payment_approval(&offer, None, decimals).unwrap();
+        assert!(!single.message().contains("splits"));
+        offer.extra = Some(serde_json::json!({
+            "splits": [
+                {"payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY", "amount": "250000"},
+                {"payTo": "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", "amount": "50000"}
+            ]
+        }));
+        let (_, split) = exact_payment_approval(&offer, None, decimals).unwrap();
+        assert_eq!(split.amount_minor_units(), Some(10_000));
+        assert_eq!(split.amount_minor_units(), single.amount_minor_units());
+        assert!(split.message().contains("to: 1111...1111"));
+        assert!(
+            split
+                .message()
+                .contains("splits (2): $0.25 CXhr...6MPY, $0.05 9xQe...VFin")
+        );
     }
 
     fn surfpool_hash() -> &'static str {
