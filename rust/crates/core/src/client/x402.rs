@@ -286,7 +286,7 @@ pub fn build_payment_for_attempt(
             default_rpc_url(&network).to_string()
         }
     });
-    let rpc = RpcClient::new(rpc_url.clone());
+    let rpc = pay_types::solana_rpc::confirmed_client(rpc_url.clone());
 
     // Value the payment at the decimals it is signed at, before approval.
     let amount = crate::client::prompt::payment_display_amount(
@@ -545,7 +545,7 @@ fn prepare_channel_payment(
         )?,
     };
 
-    let rpc = RpcClient::new(route.rpc_url.clone());
+    let rpc = pay_types::solana_rpc::confirmed_client(route.rpc_url.clone());
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1027,7 +1027,7 @@ pub fn recover_batch_channel(
     {
         return Ok(());
     }
-    let rpc = RpcClient::new(route.rpc_url);
+    let rpc = pay_types::solana_rpc::confirmed_client(route.rpc_url);
     let policy = blockrun_server_signed_policy();
     let terms = batch_client::resolve_terms_with_policy(&rpc, requirements, None, Some(&policy))
         .map_err(|e| Error::Mpp(format!("batch-settlement terms rejected: {e}")))?;

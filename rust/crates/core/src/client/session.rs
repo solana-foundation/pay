@@ -362,7 +362,6 @@ pub fn open_payment_channel_session_header_with_override(
     };
     use pay_kit::mpp::protocol::solana::default_rpc_url;
     use pay_kit::mpp::solana_keychain::MemorySigner;
-    use pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient;
 
     crate::mpp_channel_profile::validate_challenge(request)?;
     let details = &request.method_details;
@@ -526,7 +525,10 @@ pub fn open_payment_channel_session_header_with_override(
     let rpc_url =
         crate::config::payment_rpc_url().unwrap_or_else(|| default_rpc_url(&network).to_string());
     let blockhash = rt
-        .block_on(OpenBlockhash::verify(&RpcClient::new(rpc_url), request))
+        .block_on(OpenBlockhash::verify(
+            &pay_types::solana_rpc::confirmed_client(rpc_url),
+            request,
+        ))
         .map_err(|e| Error::Mpp(format!("session open blockhash: {e}")))?;
     let opened = rt
         .block_on(create_payment_channel_session_opener(

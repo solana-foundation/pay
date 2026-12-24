@@ -24,7 +24,6 @@ use pay_kit::mpp::client::{
     create_payment_channel_session_opener,
 };
 use pay_kit::mpp::solana_keychain::memory::MemorySigner;
-use pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient;
 use pay_kit::mpp::{PaymentCredential, format_authorization};
 use reqwest::StatusCode;
 use solana_pubkey::Pubkey;
@@ -358,9 +357,12 @@ impl BenchScheme for MppSession {
         );
         let payer_signer = MemorySigner::from_bytes(&ctx.wallet.keypair)
             .map_err(|e| anyhow::anyhow!("payer signer: {e}"))?;
-        let blockhash = OpenBlockhash::verify(&RpcClient::new(ctx.rpc_url.clone()), &request)
-            .await
-            .map_err(|e| anyhow::anyhow!("check challenged blockhash: {e}"))?;
+        let blockhash = OpenBlockhash::verify(
+            &pay_types::solana_rpc::confirmed_client(ctx.rpc_url.clone()),
+            &request,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("check challenged blockhash: {e}"))?;
         let opened = create_payment_channel_session_opener(
             &request,
             &payer_signer,

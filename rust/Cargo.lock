@@ -5449,6 +5449,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "solana-commitment-config",
  "solana-pay-kit",
  "solana-pubkey 3.0.0",
  "thiserror 2.0.20",

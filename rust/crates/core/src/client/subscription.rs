@@ -22,7 +22,6 @@ use pay_kit::mpp::protocol::intents::{
     SubscriptionPeriodUnit, SubscriptionReceiptExtensions, SubscriptionRequest,
 };
 use pay_kit::mpp::solana_keychain::SolanaSigner;
-use pay_kit::mpp::solana_rpc_client::rpc_client::RpcClient;
 use tracing::{info, warn};
 
 use crate::accounts::{
@@ -325,15 +324,10 @@ pub fn build_credential_with_authenticate_and_override(
     let subscriber = signer.pubkey().to_string();
 
     let rpc_url = resolve_rpc_url(&network, embedded_blockhash);
-    // `confirmed` (not the default `finalized`) — the interactive 402
-    // flow blocks on this round-trip and finalisation costs ~13 extra
-    // seconds for no UX gain. The SubscriptionAuthority init we send
-    // through this client is also recovered automatically on the next
-    // request if the cluster forks past it, which is vanishingly rare.
-    let rpc = RpcClient::new_with_commitment(
-        rpc_url.clone(),
-        solana_commitment_config::CommitmentConfig::confirmed(),
-    );
+    // The interactive 402 flow blocks on this client. The SubscriptionAuthority
+    // init sent through it is recovered on the next request, should the cluster
+    // ever fork past it.
+    let rpc = pay_types::solana_rpc::confirmed_client(rpc_url.clone());
 
     info!(
         amount = %decoded.amount_base_units,
@@ -618,7 +612,7 @@ pub fn lookup_activation_signature(
     let rpc_url = rpc_url
         .map(str::to_string)
         .unwrap_or_else(|| default_rpc_url_for_network(network));
-    let rpc = RpcClient::new(rpc_url);
+    let rpc = pay_types::solana_rpc::confirmed_client(rpc_url);
     let sigs = rpc.get_signatures_for_address(&pda).ok()?;
     sigs.into_iter().last().map(|s| s.signature)
 }

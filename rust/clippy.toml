@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "solana_rpc_client::rpc_client::RpcClient::new", reason = "defaults to `finalized`; use pay_types::solana_rpc::confirmed_client, or new_with_commitment to name another level" },
+    { path = "solana_rpc_client::nonblocking::rpc_client::RpcClient::new", reason = "defaults to `finalized`; use new_with_commitment to name the level" },
+]
