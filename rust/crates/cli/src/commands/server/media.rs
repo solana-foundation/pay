@@ -64,6 +64,10 @@ const SECONDS_PER_CHUNK_MAX: u64 = 3_600;
 /// Longest a single transcode may run.
 const TRANSCODE_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// How often a running transcode is checked: often enough that a short song
+/// does not wait on it.
+const TRANSCODE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 /// Bitrate a transcoded track is encoded at.
 const TRANSCODE_BITRATE_KBPS: u32 = 128;
 
@@ -181,7 +185,7 @@ impl MediaCommand {
         print_banner();
         let scratch = tempfile::tempdir()
             .map_err(|e| pay_core::Error::Config(format!("transcode directory: {e}")))?;
-        let tracks = load_tracks(&files, scratch.path())?;
+        let tracks = load_tracks(&files, scratch.path(), &Encoder::ffmpeg())?;
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -421,7 +425,11 @@ pub(crate) fn collect_files(paths: &[PathBuf]) -> pay_core::Result<Vec<PathBuf>>
     Ok(files)
 }
 
-fn load_tracks(files: &[PathBuf], scratch: &Path) -> pay_core::Result<Vec<Arc<Track>>> {
+fn load_tracks(
+    files: &[PathBuf],
+    scratch: &Path,
+    encoder: &Encoder,
+) -> pay_core::Result<Vec<Arc<Track>>> {
     let mut tracks: Vec<Arc<Track>> = Vec::with_capacity(files.len());
     for (index, file) in files.iter().enumerate() {
         let mp3 = match SourceFormat::of(file) {
@@ -429,7 +437,7 @@ fn load_tracks(files: &[PathBuf], scratch: &Path) -> pay_core::Result<Vec<Arc<Tr
             Some(SourceFormat::Transcode) => {
                 let title = title(file);
                 let step = Step::begin(&format!("converting {title} to MP3"));
-                let mp3 = transcode(file, &scratch.join(format!("track-{index}.mp3")))?;
+                let mp3 = encoder.transcode(file, &scratch.join(format!("track-{index}.mp3")))?;
                 step.done(&format!("converted {title} to MP3"));
                 mp3
             }
@@ -469,49 +477,68 @@ fn load_mp3(source: &Path, mp3: &Path, slug: String) -> pay_core::Result<Track> 
     })
 }
 
-/// Transcode `input` to a constant-bitrate MP3 at `output`.
-fn transcode(input: &Path, output: &Path) -> pay_core::Result<PathBuf> {
-    let spawned = std::process::Command::new("ffmpeg")
-        .args(["-nostdin", "-v", "error", "-y", "-i"])
-        .arg(input)
-        .args(["-vn", "-map_metadata", "-1", "-ac", "2", "-ar", "44100"])
-        // No Xing header: it states a file length, which a player reading a
-        // live stream reports as a broken file.
-        .args(["-write_xing", "0"])
-        .args(["-b:a", &format!("{TRANSCODE_BITRATE_KBPS}k"), "-f", "mp3"])
-        .arg(output)
-        .spawn();
-    let mut child = match spawned {
-        Ok(child) => child,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(pay_core::Error::Config(format!(
+/// The program that turns other audio into MP3.
+struct Encoder {
+    program: PathBuf,
+    /// Longest one track may take.
+    timeout: Duration,
+}
+
+impl Encoder {
+    fn ffmpeg() -> Self {
+        Self {
+            program: "ffmpeg".into(),
+            timeout: TRANSCODE_TIMEOUT,
+        }
+    }
+
+    /// Transcode `input` to a constant-bitrate MP3 at `output`.
+    fn transcode(&self, input: &Path, output: &Path) -> pay_core::Result<PathBuf> {
+        let mut child = self.start(input, output)?;
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(status) = child.try_wait()? {
+                if !status.success() {
+                    return Err(pay_core::Error::Config(format!(
+                        "ffmpeg could not transcode {} ({status})",
+                        input.display()
+                    )));
+                }
+                return Ok(output.to_path_buf());
+            }
+            if started.elapsed() > self.timeout {
+                child.kill()?;
+                child.wait()?;
+                return Err(pay_core::Error::Config(format!(
+                    "transcoding {} took longer than {:?}",
+                    input.display(),
+                    self.timeout
+                )));
+            }
+            std::thread::sleep(TRANSCODE_POLL_INTERVAL);
+        }
+    }
+
+    fn start(&self, input: &Path, output: &Path) -> pay_core::Result<std::process::Child> {
+        let spawned = std::process::Command::new(&self.program)
+            .args(["-nostdin", "-v", "error", "-y", "-i"])
+            .arg(input)
+            .args(["-vn", "-map_metadata", "-1", "-ac", "2", "-ar", "44100"])
+            // No Xing header: it states a file length, which a player reading a
+            // live stream reports as a broken file.
+            .args(["-write_xing", "0"])
+            .args(["-b:a", &format!("{TRANSCODE_BITRATE_KBPS}k"), "-f", "mp3"])
+            .arg(output)
+            .spawn();
+        spawned.map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => pay_core::Error::Config(format!(
                 "{} is not an MP3, and transcoding it needs ffmpeg on PATH. Install ffmpeg, \
                  or convert it yourself: ffmpeg -i {} -b:a 128k out.mp3",
                 input.display(),
                 input.display()
-            )));
-        }
-        Err(e) => return Err(pay_core::Error::Io(e)),
-    };
-    let started = std::time::Instant::now();
-    loop {
-        if let Some(status) = child.try_wait()? {
-            if !status.success() {
-                return Err(pay_core::Error::Config(format!(
-                    "ffmpeg could not transcode {} ({status})",
-                    input.display()
-                )));
-            }
-            return Ok(output.to_path_buf());
-        }
-        if started.elapsed() > TRANSCODE_TIMEOUT {
-            let _ = child.kill();
-            return Err(pay_core::Error::Config(format!(
-                "transcoding {} took longer than {TRANSCODE_TIMEOUT:?}",
-                input.display()
-            )));
-        }
-        std::thread::sleep(Duration::from_millis(100));
+            )),
+            _ => pay_core::Error::Io(error),
+        })
     }
 }
 
@@ -716,14 +743,11 @@ struct Payout {
 async fn collect_payments(
     batch: &X402BatchSettlement,
 ) -> Result<Option<Payout>, Box<dyn std::error::Error + Send + Sync>> {
-    let before = batch.store().list_channels().await?;
+    let before = paid_out(batch).await?;
     if before.is_empty() {
         return Ok(None);
     }
-    let channels: Vec<String> = before
-        .iter()
-        .map(|state| state.channel_id.clone())
-        .collect();
+    let channels: Vec<String> = before.keys().cloned().collect();
     batch.claim(&channels).await?;
     // Also when this round claimed nothing: an earlier round may have
     // claimed and then failed to settle.
@@ -731,21 +755,30 @@ async fn collect_payments(
     if signatures.is_empty() {
         return Ok(None);
     }
-    let paid_before: HashMap<String, u64> = before
+    let amount = amount_between(&before, &paid_out(batch).await?);
+    Ok(Some(Payout { amount, signatures }))
+}
+
+/// What each channel has paid the recipient so far, by channel id.
+type PaidOut = HashMap<String, u64>;
+
+async fn paid_out(
+    batch: &X402BatchSettlement,
+) -> Result<PaidOut, Box<dyn std::error::Error + Send + Sync>> {
+    let channels = batch.store().list_channels().await?;
+    Ok(channels
         .into_iter()
         .map(|state| (state.channel_id, state.distributed_on_chain))
-        .collect();
-    let amount = batch
-        .store()
-        .list_channels()
-        .await?
+        .collect())
+}
+
+/// What the channels of `before` paid since. A channel opened meanwhile was
+/// not part of the round, and one that is gone paid in a way not seen here.
+fn amount_between(before: &PaidOut, after: &PaidOut) -> u64 {
+    before
         .iter()
-        .filter_map(|state| {
-            let before = paid_before.get(&state.channel_id)?;
-            Some(state.distributed_on_chain.saturating_sub(*before))
-        })
-        .fold(0, u64::saturating_add);
-    Ok(Some(Payout { amount, signatures }))
+        .filter_map(|(channel, paid)| Some(after.get(channel)?.saturating_sub(*paid)))
+        .fold(0, u64::saturating_add)
 }
 
 /// Where to look a settlement up. pay.sh reads the hosted sandbox only, so a

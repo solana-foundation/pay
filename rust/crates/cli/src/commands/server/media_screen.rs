@@ -152,10 +152,14 @@ impl Takings {
     }
 }
 
+/// Takes finished lines when nothing redraws.
+type LineWriter = Box<dyn Fn(&str) + Send + Sync>;
+
 /// The seller's screen, shared by every play and the settlement task.
 pub(crate) struct MediaScreen {
     mode: ScreenMode,
     receipts: Receipts,
+    write: LineWriter,
     lines: MultiProgress,
     total: ProgressBar,
     takings: Mutex<Takings>,
@@ -163,9 +167,14 @@ pub(crate) struct MediaScreen {
 
 impl MediaScreen {
     pub(crate) fn new(mode: ScreenMode, receipts: Receipts) -> Self {
+        Self::with_writer(mode, receipts, Box::new(|line| eprintln!("{line}")))
+    }
+
+    fn with_writer(mode: ScreenMode, receipts: Receipts, write: LineWriter) -> Self {
         Self {
             mode,
             receipts,
+            write,
             lines: MultiProgress::new(),
             total: ProgressBar::hidden(),
             takings: Mutex::default(),
@@ -190,7 +199,7 @@ impl MediaScreen {
             // left to report that.
             let _unwritable = self.lines.println(line);
         } else {
-            eprintln!("{line}");
+            (self.write)(line);
         }
     }
 
@@ -204,7 +213,7 @@ impl MediaScreen {
             "fields": fields,
             "target": "pay::gate::media",
         });
-        eprintln!("{event}");
+        (self.write)(&event.to_string());
     }
 
     /// `listener`'s play started: count it, and give it a live line.
