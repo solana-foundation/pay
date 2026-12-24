@@ -121,6 +121,30 @@ fn slugs_are_path_safe_and_unique() {
 }
 
 #[test]
+fn titles_drop_the_extension_and_a_downloaded_video_id() {
+    let named = |name: &str| title(Path::new(name));
+    assert_eq!(
+        named("/m/Artist - Song (Official Video) [a1B2c3D4_-x].m4a"),
+        "Artist - Song (Official Video)"
+    );
+    assert_eq!(named("Song [Live].mp3"), "Song [Live]");
+    assert_eq!(named("Song [Remastered!].mp3"), "Song [Remastered!]");
+    assert_eq!(named("[a1B2c3D4_-x].mp3"), "[a1B2c3D4_-x]");
+    assert_eq!(named("a\u{1b}[2Jb.mp3"), "a[2Jb");
+}
+
+#[test]
+fn receipts_open_where_the_settlement_can_be_found() {
+    assert_eq!(
+        receipt_url("sig", pay_core::config::SANDBOX_RPC_URL),
+        "https://pay.sh/receipt/sig?network=sandbox"
+    );
+    let local = receipt_url("sig", "http://127.0.0.1:8899");
+    assert!(local.starts_with("https://explorer.solana.com/tx/sig?cluster=custom"));
+    assert!(local.contains("127.0.0.1"));
+}
+
+#[test]
 fn directories_expand_to_their_audio_files_in_order() {
     let dir = tempfile::tempdir().unwrap();
     for name in ["b.mp3", "a.m4a", "cover.jpg"] {
@@ -154,7 +178,7 @@ fn mp3_tracks_drop_their_tag_and_meter_by_bitrate() {
     assert_eq!(&track.audio[..4], FRAME_128K);
     assert_eq!(track.audio.len(), bytes.len() - 15);
     assert_eq!(track.seconds(), 3);
-    assert_eq!(track.title, "Tone.mp3");
+    assert_eq!(track.title, "Tone");
 
     let not_audio = dir.path().join("fake.mp3");
     std::fs::write(&not_audio, b"not an mp3").unwrap();
@@ -192,8 +216,15 @@ async fn the_media_route_streams_a_track_by_the_second() {
     });
     let command = parse(&["media", "tone.mp3"]).unwrap();
     let config = command.stream_config(Some(track.seconds() as u64)).unwrap();
+    let pricing = Pricing {
+        price_per_chunk: command.price,
+        seconds_per_chunk: command.per,
+    };
+    let screen = Arc::new(MediaScreen::with_live(false));
     let app = media_router(&[track], |track| {
-        let producer = Arc::new(move |stream| play(track.clone(), stream).boxed());
+        let shown = screen.clone();
+        let producer =
+            Arc::new(move |stream| play(track.clone(), stream, shown.clone(), pricing).boxed());
         Ok(fake_stream_route(config.clone(), producer))
     })
     .unwrap();

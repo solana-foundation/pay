@@ -63,6 +63,15 @@ pub(crate) fn load_auto_fee_payer_signer(
     Ok((Arc::new(signer) as Arc<dyn TransactionSigner>, generated))
 }
 
+/// Whether wallet setup says what it is doing. Warnings and errors always
+/// print.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SetupNotices {
+    Shown,
+    /// The caller shows its own progress.
+    Hidden,
+}
+
 /// A sandbox gateway's operator: the auto fee-payer wallet on localnet,
 /// funded on Surfpool, holding the USDC account it is paid into. Payouts go
 /// to the operator's own wallet; sandbox gateways take no recipient flag.
@@ -77,12 +86,14 @@ pub(crate) struct SandboxOperator {
 
 /// Load, fund and prepare the sandbox operator, as `pay gate inference` and
 /// `pay gate media` do under `--sandbox`.
-pub(crate) async fn prepare_sandbox_operator() -> pay_core::Result<SandboxOperator> {
+pub(crate) async fn prepare_sandbox_operator(
+    notices: SetupNotices,
+) -> pay_core::Result<SandboxOperator> {
     let network = SolanaNetwork::Localnet;
     let rpc_url = resolve_sandbox_rpc_url(None);
 
     let (signer, generated) = load_auto_fee_payer_signer(&network)?;
-    if generated.is_some() {
+    if generated.is_some() && notices == SetupNotices::Shown {
         eprintln!("⏺ generated a gateway account on localnet");
     }
     let recipient = signer.pubkey().to_string();
@@ -107,6 +118,7 @@ pub(crate) async fn prepare_sandbox_operator() -> pay_core::Result<SandboxOperat
         &surfpool_targets,
         &payout_targets,
         &stable_requirements,
+        notices,
     )
     .await?;
     ensure_payout_recipient_token_accounts(
@@ -303,21 +315,28 @@ pub(crate) async fn prepare_funding_targets(
     surfpool_targets: &[SurfpoolFundingTarget],
     payout_recipient_targets: &[PayoutRecipientTarget],
     stable_requirements: &[StableTokenAccountRequirement],
+    notices: SetupNotices,
 ) -> pay_core::Result<(bool, Vec<FundingTargetBalance>)> {
     let looks_like_surfpool = rpc_url.contains("surfnet") || rpc_url.contains("surfpool");
     let should_fund = sandbox || looks_like_surfpool;
-    if should_fund {
+    if notices == SetupNotices::Shown {
         crate::components::print_notice(
             crate::components::NoticeLevel::Info,
-            "Preparing sandbox wallets",
+            if should_fund {
+                "Preparing sandbox wallets"
+            } else {
+                "Validating payment configuration"
+            },
             &surfpool_prep_notice_body(
                 rpc_url,
                 surfpool_targets,
                 payout_recipient_targets,
                 stable_requirements,
-                true,
+                should_fund,
             ),
         );
+    }
+    if should_fund {
         for target in surfpool_targets.iter().filter(|target| target.requires_sol) {
             if let Err(e) =
                 pay_core::client::sandbox::fund_via_surfpool(rpc_url, &target.address).await
@@ -339,18 +358,6 @@ pub(crate) async fn prepare_funding_targets(
                 );
             }
         }
-    } else {
-        crate::components::print_notice(
-            crate::components::NoticeLevel::Info,
-            "Validating payment configuration",
-            &surfpool_prep_notice_body(
-                rpc_url,
-                surfpool_targets,
-                payout_recipient_targets,
-                stable_requirements,
-                false,
-            ),
-        );
     }
 
     let balances = validate_funding_target_balances(rpc_url, network, surfpool_targets).await?;

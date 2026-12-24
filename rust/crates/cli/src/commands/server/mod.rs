@@ -2,6 +2,7 @@ pub mod demo;
 pub mod inference;
 pub mod local_registration;
 pub mod media;
+pub(crate) mod media_screen;
 pub(crate) mod payments;
 pub(crate) mod plan_yaml;
 pub mod plans;

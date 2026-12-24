@@ -67,6 +67,12 @@ pay --sandbox gate media ~/Music/song.m4a       # in one terminal
 pay --sandbox mpv http://127.0.0.1:4570/song    # in another
 ```
 
+On a terminal, each listener gets a live line with their progress and what
+they have been charged so far, above a running total. Finished plays and
+payouts scroll away above it, with a receipt link for each payout. When stderr
+is not a terminal, or `NO_DNA` is set, plays print one line when they start
+and one when they end.
+
 Pass files or directories (one level). Each track gets a path from its file
 name, printed at startup; `GET /` lists them for free. Options:
 

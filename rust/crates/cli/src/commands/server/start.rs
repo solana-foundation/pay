@@ -1940,6 +1940,7 @@ impl StartCommand {
                 &surfpool_targets,
                 &payout_recipient_targets,
                 &stable_requirements,
+                payments::SetupNotices::Shown,
             )
             .await?;
             let operator_sol = funding_balances
