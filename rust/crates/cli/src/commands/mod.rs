@@ -33,6 +33,7 @@ pub mod whoami;
 
 use clap::Subcommand;
 use owo_colors::OwoColorize;
+use pay_core::client::paid_streams::PaidStreams;
 use pay_core::client::receipt;
 use pay_core::client::subscription as sub_client;
 use pay_core::mpp;
@@ -276,10 +277,12 @@ impl Command {
         sandbox: bool,
         alternate_provider: bool,
     ) -> pay_core::Result<()> {
+        let paid_streams = PaidStreams::default_path();
         let payment_context = play::PaymentContext {
             payment_cap,
             network_override,
             account_override,
+            paid_streams: &paid_streams,
         };
         let pay_bin = std::env::current_exe()
             .map(|p| p.to_string_lossy().to_string())
@@ -856,6 +859,7 @@ fn handle_outcome(
                         payment_cap,
                         network_override,
                         account_override,
+                        paid_streams: &PaidStreams::default_path(),
                     },
                 );
             }

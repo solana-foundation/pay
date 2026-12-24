@@ -10,7 +10,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 
 use pay_kit::x402::batch_settlement::BatchChannelConfig;
-use pay_kit::x402::protocol::stream::ReplayGrant;
+use pay_kit::x402::protocol::stream::{ReplayGrant, StreamId};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -84,7 +84,7 @@ impl PaidStreams {
                     )
                     .ok()?;
                 if paid.replay.expires_at <= now {
-                    self.forget(&paid);
+                    self.forget(&paid.replay.id);
                     return None;
                 }
                 Some(paid)
@@ -100,22 +100,22 @@ impl PaidStreams {
         // kill midway leaves the previous receipt.
         let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
         file.write_all(&serde_json::to_vec(paid)?)?;
-        file.persist(self.path(paid))
+        file.persist(self.path(&paid.replay.id))
             .map_err(|error| crate::Error::Io(error.error))?;
         Ok(())
     }
 
     /// Drop a stream the seller no longer replays.
-    pub fn forget(&self, paid: &PaidStream) {
-        if let Err(error) = std::fs::remove_file(self.path(paid)) {
+    pub fn forget(&self, id: &StreamId) {
+        if let Err(error) = std::fs::remove_file(self.path(id)) {
             // Another pay may have done it first; it expires in any case.
             tracing::debug!(%error, "paid stream not removed");
         }
     }
 
     /// Stream ids are letters, digits, `_` and `-`, so they are file names.
-    fn path(&self, paid: &PaidStream) -> PathBuf {
-        self.directory.join(format!("{}.json", paid.replay.id))
+    fn path(&self, id: &StreamId) -> PathBuf {
+        self.directory.join(format!("{id}.json"))
     }
 }
 
@@ -129,7 +129,6 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pay_kit::x402::protocol::stream::StreamId;
 
     fn paid(url: &str, units: u64) -> PaidStream {
         let config = serde_json::json!({
@@ -167,7 +166,7 @@ mod tests {
         long.replay.units = 6;
         streams.remember(&long).unwrap();
         assert_eq!(streams.find_at("a", 999), Some(long.clone()), "replaced");
-        streams.forget(&long);
+        streams.forget(&long.replay.id);
         assert_eq!(streams.find_at("a", 999), Some(short));
         assert_eq!(streams.find_at("a", 1_000), None);
         let left = std::fs::read_dir(directory.path().join("streams")).unwrap();
@@ -192,7 +191,53 @@ mod tests {
         let streams = PaidStreams::at(directory.path().into());
         let stream = paid("a", 2);
         streams.remember(&stream).unwrap();
-        let metadata = std::fs::metadata(streams.path(&stream)).unwrap();
+        let metadata = std::fs::metadata(streams.path(&stream.replay.id)).unwrap();
         assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn the_last_second_of_a_window_still_counts() {
+        let directory = tempfile::tempdir().unwrap();
+        let streams = PaidStreams::at(directory.path().into());
+        let stream = paid("a", 2);
+        streams.remember(&stream).unwrap();
+        assert!(streams.find_at("a", 999).is_some());
+        assert_eq!(streams.find_at("a", 1_000), None);
+    }
+
+    #[test]
+    fn only_receipts_are_looked_at_and_only_expired_ones_deleted() {
+        let directory = tempfile::tempdir().unwrap();
+        let streams = PaidStreams::at(directory.path().into());
+        let other = directory.path().join("notes.txt");
+        std::fs::write(&other, b"mine").unwrap();
+        let bad = directory.path().join("ms_bad.json");
+        std::fs::write(&bad, b"{").unwrap();
+        streams.remember(&paid("a", 2)).unwrap();
+        assert_eq!(streams.find_at("b", 5_000), None);
+        assert!(other.exists() && bad.exists(), "not known to be expired");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_url_is_matched_whole() {
+        let directory = tempfile::tempdir().unwrap();
+        let streams = PaidStreams::at(directory.path().into());
+        streams.remember(&paid("http://host/song", 2)).unwrap();
+        for other in ["http://host/song2", "http://host/", "http://host/song?x=1"] {
+            assert_eq!(streams.find_at(other, 999), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn forgetting_twice_or_before_anything_was_paid_is_harmless() {
+        let directory = tempfile::tempdir().unwrap();
+        let streams = PaidStreams::at(directory.path().join("streams"));
+        let stream = paid("a", 2);
+        streams.forget(&stream.replay.id);
+        streams.remember(&stream).unwrap();
+        streams.forget(&stream.replay.id);
+        streams.forget(&stream.replay.id);
+        assert_eq!(streams.find_at("a", 0), None);
     }
 }
