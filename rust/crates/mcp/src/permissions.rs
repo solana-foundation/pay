@@ -290,6 +290,12 @@ impl McpPermissions {
         resource_url: &str,
     ) -> Result<(), pay_core::Error> {
         let requirement = &challenge.requirements;
+        if pay_kit::x402::exact::uses_split_terms(requirement) {
+            let terms = PaymentTerms::from_x402_exact(requirement, resource_url)
+                .map_err(|error| permission_error(error.message))?
+                .ok_or_else(|| permission_error("x402 splits require an exact SPL payment"))?;
+            return self.authorize_candidate(&terms.candidate());
+        }
         let network = requirement
             .cluster
             .as_deref()
@@ -575,6 +581,43 @@ assets:
                 .authorize_mpp(&split_charge(PAYEE, SPLIT), url)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn exact_splits_use_the_whole_quote_and_every_destination() {
+        let url = "https://merchant.example/paid";
+        let challenge = x402::Challenge {
+            x402_version: 2,
+            requirements: serde_json::from_value(serde_json::json!({
+                "scheme": "exact",
+                "network": pay_kit::x402::exact::SOLANA_MAINNET,
+                "amount": "5000000", "asset": USDC, "payTo": PAYEE,
+                "extra": {
+                    "feePayer": "AepWpq3GQwL8CeKMtZyKtKPa7W91Coygh3ropAJapVdU",
+                    "splits": [{"payTo": SPLIT, "amount": "4000000"}]
+                }
+            }))
+            .unwrap(),
+            extensions: None,
+        };
+        assert!(
+            only(&[PAYEE, SPLIT])
+                .authorize_x402(&challenge, url)
+                .is_ok()
+        );
+        for recipient in [PAYEE, SPLIT] {
+            assert!(only(&[recipient]).authorize_x402(&challenge, url).is_err());
+        }
+        // The cap applies once to the full $5, even though each share is smaller.
+        for (cap, allowed) in [("$4.00", false), ("$5.00", true)] {
+            let permissions = McpPermissions::from_config(&PermissionConfig {
+                max_payment: Some(cap.into()),
+                recipients: Some(vec![PAYEE.into(), SPLIT.into()]),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(permissions.authorize_x402(&challenge, url).is_ok(), allowed);
+        }
     }
 
     #[test]
