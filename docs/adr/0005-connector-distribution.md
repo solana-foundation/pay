@@ -1,7 +1,7 @@
 # ADR 0005: Distributing the hosted connector to AI hosts
 
 Status: accepted · Living design
-Updated: 2026-12-18
+Updated: 2026-12-22
 
 ## Scope and concepts
 
@@ -255,7 +255,11 @@ Researched 2026-12-16 from each vendor's documentation; links are the sources.
 - `rust/crates/mcp/src/server.rs`: each tool's `title` and annotations, which
   the portals review. They ship with the server, not the packages: `curl`,
   `sell_inference` and `create_skill` are destructive (they spend, publish or
-  write a file); every other tool, `topup` included, is read-only.
+  write a file); every other hosted tool, `topup` included, is read-only.
+  `topup` lists the `TopupFlow`s its server holds
+  (`rust/crates/topup`), and stops claiming to be read-only once
+  one submits a proposal. `pay mcp` adds such a flow, `ledger_agent_intent`,
+  when built with the `ledger-agent-intent` feature; pay-connect adds none.
   `PayMcp::list_tools` rewords `curl` for a caller whose reach is Pay's
   catalog (`PayContext::curl_reach`); the router stays the one tool set.
 - `rust/crates/mcp/src/catalog_reach.rs`: which URLs a catalog-only `curl`

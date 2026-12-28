@@ -3458,6 +3458,10 @@ mod tests {
 
     /// The raw JSON-RPC reply to a `topup` call, result or error.
     async fn topup_message(app: &Router, access: &str) -> Value {
+        topup_message_with(app, access, "mobile_wallet").await
+    }
+
+    async fn topup_message_with(app: &Router, access: &str, method: &str) -> Value {
         let init = send(
             app,
             Request::builder()
@@ -3490,7 +3494,13 @@ mod tests {
             .await;
             assert_eq!(r.status, expected, "{}", r.body);
         }
-        let call = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"topup","arguments":{"method":"mobile_wallet","amount_usdc":5}}}"#;
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "topup", "arguments": {"method": method, "amount_usdc": 5}},
+        })
+        .to_string();
         let r = send(
             app,
             Request::builder()
@@ -4415,6 +4425,13 @@ mod tests {
             assert_eq!(tokens.status, StatusCode::OK, "{}", tokens.body);
             let access = tokens.json()["access_token"].as_str().unwrap().to_string();
             assert!(topup_text(&app, &access).await.contains(ADDRESS));
+
+            // A Ledger proposal would run a program on this server: refused,
+            // even from a client that asks for the unlisted method.
+            let refused = topup_message_with(&app, &access, "ledger_agent_intent").await;
+            assert_eq!(refused["result"]["isError"], true, "{refused}");
+            let reason = refused["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(reason.contains("not available on this server"), "{reason}");
 
             // Same browser, another host: the cookie is recognised but is not
             // a login. Approving needs the signed-in session again, and no

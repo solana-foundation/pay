@@ -19,6 +19,7 @@ pay-keystore = { path = "crates/keystore" }
 pay-mcp = { path = "crates/mcp" }
 pay-pdb = { path = "crates/pdb" }
 pay-proxy = { path = "crates/proxy" }
+pay-topup = { path = "crates/topup" }
 
 # CLI
 clap = { version = "4", features = ["derive", "wrap_help"] }

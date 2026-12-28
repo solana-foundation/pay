@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use clap::Args;
 
@@ -38,7 +39,10 @@ impl McpCommand {
             || self.unlimited_amount
             || self.allow_any_asset;
         if self.permissions.is_none() && !has_inline {
-            return Ok(pay_mcp::McpOptions::default());
+            return Ok(pay_mcp::McpOptions {
+                permissions: None,
+                topups: topups(),
+            });
         }
 
         let mut config = match &self.permissions {
@@ -69,13 +73,29 @@ impl McpCommand {
 
         Ok(pay_mcp::McpOptions {
             permissions: Some(pay_mcp::McpPermissions::from_config(&config)?),
+            topups: topups(),
         })
     }
+}
+
+/// The ways to top up that need this machine, by Cargo feature.
+fn topups() -> Vec<Arc<dyn pay_topup::TopupFlow>> {
+    vec![
+        #[cfg(feature = "ledger-agent-intent")]
+        Arc::new(pay_topup::LedgerAgentIntent),
+    ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ledger_agent_intent_follows_its_cargo_feature() {
+        let methods: Vec<_> = topups().iter().map(|flow| flow.method()).collect();
+        let offered = methods.contains(&pay_topup::TopupMethod::LedgerAgentIntent);
+        assert_eq!(offered, cfg!(feature = "ledger-agent-intent"));
+    }
 
     #[test]
     fn no_flags_preserve_the_existing_interactive_behavior() {

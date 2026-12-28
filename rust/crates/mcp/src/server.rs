@@ -11,7 +11,9 @@ use std::sync::Arc;
 use crate::context::{CurlReach, LocalContext, PayContext};
 use crate::detached::Detached;
 use crate::tools;
+use crate::topup::TopupFlows;
 use pay_core::client::fetch::OutboundPolicy;
+use pay_topup::TopupFlow;
 
 pub struct PayMcp {
     tool_router: rmcp::handler::server::router::tool::ToolRouter<Self>,
@@ -25,6 +27,8 @@ pub struct PayMcp {
     detached: Arc<Detached>,
     /// Where this server runs, which decides how `curl` is listed.
     hosting: Hosting,
+    /// The ways `topup` can fund an account here.
+    topups: TopupFlows,
 }
 
 /// Where a server runs: on the user's machine, or as mcp.pay.sh.
@@ -86,6 +90,23 @@ returns a clear validation error instead of submitting the request or payment.
 "#;
 
 impl PayMcp {
+    /// Offer another way to top up. Only a local server: a hosted one must not
+    /// run anything for its callers.
+    pub(crate) fn with_topup(mut self, flow: Arc<dyn TopupFlow>) -> Self {
+        assert_eq!(self.hosting, Hosting::Local, "added flows are local");
+        self.topups.add(flow);
+        self.list_topup();
+        self
+    }
+
+    /// List `topup` with the flows this server has.
+    fn list_topup(&mut self) {
+        let mut topup = Self::topup_tool_attr();
+        self.topups.describe(&mut topup);
+        let route = self.tool_router.map.get_mut("topup");
+        route.expect("topup is always routed").attr = topup;
+    }
+
     /// The tools listed to a caller whose `curl` has `reach`: the router's
     /// tools, with `curl` described as it behaves on this server for that
     /// caller.
@@ -158,7 +179,9 @@ impl PayMcp {
             catalog_outbound: OutboundPolicy::Unrestricted,
             detached: Arc::new(Detached::default()),
             hosting: Hosting::Local,
+            topups: TopupFlows::default(),
         };
+        server.list_topup();
         for tool in HOSTED_ONLY_TOOLS {
             server.tool_router.disable_route(*tool);
         }
@@ -389,15 +412,8 @@ fees and setup costs. Use this to check available funds before making paid API c
             idempotent_hint = true,
             open_world_hint = false
         ),
-        description = r#"Generate a top-up QR code PNG for the user's Pay account.
-
-Use this when the user asks to top up, fund, add money, deposit stablecoins, or
-create a QR code for adding funds to Pay. The user must choose the top-up method:
-`mobile_wallet` for a Solana Pay USDC QR code, or `onramp` for a provider QR
-code. When `method` is `onramp`, the user must also specify the provider
-(`coinbase`, `paypal`, or `venmo`). This tool does not spend funds or initiate
-a purchase; it only renders the QR PNG and returns the funding address.
-"#
+        // Listed by `TopupFlows::describe`, from the flows this server has.
+        description = "Fund the user's Pay account."
     )]
     async fn topup(
         &self,
@@ -405,7 +421,8 @@ a purchase; it only renders the QR PNG and returns the funding address.
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let scope = self.context.scope(&ctx)?;
-        tools::topup::run(params, &scope).await
+        let ct = ctx.ct;
+        tools::topup::run(params, &scope, &self.topups, move || ct.is_cancelled()).await
     }
 
     #[tool(
@@ -614,6 +631,62 @@ mod tests {
         }
         for local_only in ["sell_inference", "create_skill", "body_file", "pay fetch"] {
             assert!(!instructions.contains(local_only), "{local_only} is local");
+        }
+    }
+
+    fn with_ledger(server: PayMcp) -> PayMcp {
+        server.with_topup(crate::topup::tests::FakeProposals::answering(Err(
+            "listing tools starts nothing".to_string(),
+        )))
+    }
+
+    #[test]
+    fn topup_lists_the_ledger_method_only_when_it_can_propose() {
+        let topup = |server: &PayMcp, reach| {
+            let tools = server.listed_tools(reach);
+            let tool = tools.into_iter().find(|tool| tool.name == "topup");
+            tool.expect("topup is listed")
+        };
+        let hosted = PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default());
+        for (server, reach) in [
+            (&PayMcp::new(), CurlReach::AnyUrl),
+            (&hosted, CurlReach::AnyUrl),
+            (&hosted, CurlReach::PayCatalogOnly),
+        ] {
+            let tool = topup(server, reach);
+            let listed = serde_json::to_string(&tool).expect("tool serializes");
+            assert!(!listed.to_lowercase().contains("ledger"), "{listed}");
+            assert!(listed.contains("\"mobile_wallet\"") && listed.contains("\"onramp\""));
+            assert!(listed.contains("it only renders the QR PNG"), "{listed}");
+            let hints = tool.annotations.unwrap();
+            assert_eq!(hints.read_only_hint, Some(true));
+            assert_eq!(hints.idempotent_hint, Some(true));
+            assert_eq!(hints.open_world_hint, Some(false));
+        }
+
+        let tool = topup(&with_ledger(PayMcp::new()), CurlReach::AnyUrl);
+        let listed = serde_json::to_string(&tool).expect("tool serializes");
+        assert!(listed.contains("\"ledger_agent_intent\""), "{listed}");
+        assert!(listed.contains("\"ledger_profile\""), "{listed}");
+        let hints = tool.annotations.unwrap();
+        assert_eq!(hints.read_only_hint, Some(false), "it submits a proposal");
+        assert_eq!(hints.destructive_hint, Some(false));
+        assert_eq!(hints.idempotent_hint, Some(false));
+        assert_eq!(hints.open_world_hint, Some(true));
+    }
+
+    /// Ledger is one of the `topup` methods the user can pick, never something
+    /// the server tells agents to reach for.
+    #[test]
+    fn instructions_do_not_promote_a_topup_method() {
+        for server in [
+            with_ledger(PayMcp::new()),
+            PayMcp::with_hosted_context(Arc::new(LocalContext::new()), Arc::default()),
+        ] {
+            let instructions = server.get_info().instructions.expect("instructions");
+            assert!(!instructions.to_lowercase().contains("ledger"));
+            assert!(!instructions.contains("wallet-cli"));
+            assert!(instructions.contains("`topup`"), "control: names the tool");
         }
     }
 

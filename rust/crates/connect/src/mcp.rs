@@ -828,6 +828,9 @@ pub(crate) mod tests {
             "tool metadata must not recommend it"
         );
 
+        // Ledger proposals run a program on the user's machine.
+        assert!(!body.to_lowercase().contains("ledger"), "{body}");
+
         for (id, tool) in [(3, "sell_inference"), (4, "create_skill")] {
             let call = format!(
                 r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{tool}","arguments":{{}}}}}}"#

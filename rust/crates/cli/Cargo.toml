@@ -18,6 +18,9 @@ default = ["redis-session-store"]
 # macOS enables the core feature through its target dependency below so a
 # normal `cargo install` includes Ledger support there. Other targets opt in.
 ledger = ["pay-core/ledger"]
+# `topup` with `ledger_agent_intent` in `pay mcp`, through the user's
+# `wallet-cli`. Off by default until it is tried on a device.
+ledger-agent-intent = ["pay-topup/ledger-agent-intent"]
 gcp_kms = ["pay-kit/gcp_kms"]
 vendored-openssl = ["pay-core/vendored-openssl"]
 redis-session-store = ["pay-core/redis-session-store", "pay-kit/redis-store"]
@@ -47,6 +50,7 @@ opentelemetry-otlp = { workspace = true }
 opentelemetry-semantic-conventions = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 pay-mcp = { workspace = true }
+pay-topup = { workspace = true }
 reqwest = { workspace = true }
 pay-kit = { workspace = true }
 solana-pubkey = { workspace = true }
