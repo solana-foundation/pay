@@ -241,7 +241,12 @@ pub fn extract_paid_endpoint(headers: &[(String, String)], body: Option<&str>) -
                 found_x402_solana = true;
                 push_unique(&mut paid.supported_usd, &symbol);
 
-                let amount_str = accept.get("amount").and_then(|v| v.as_str()).unwrap_or("0");
+                // x402 v1 offers name the price `maxAmountRequired`.
+                let amount_str = accept
+                    .get("amount")
+                    .or_else(|| accept.get("maxAmountRequired"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("0");
                 let decimals = decimals_for(&symbol);
                 if let Some(usd) = amount_to_usd(amount_str, decimals) {
                     update_canonical_price(&mut paid.price_usd, usd, &symbol);
@@ -858,6 +863,33 @@ mod tests {
         // Canonical price prefers USDC tier (0.02) over USDT (0.03)
         assert_eq!(paid.price_usd, Some(0.02));
         assert_eq!(paid.recipients.len(), 2);
+    }
+
+    #[test]
+    fn extract_x402_v1_offer_reads_max_amount_required() {
+        // x402 v1 offers carry the price in `maxAmountRequired`; `amount`
+        // is the v2 name.
+        let body = serde_json::json!({
+            "x402Version": 1,
+            "error": "X-PAYMENT header is required",
+            "accepts": [{
+                "scheme": "exact",
+                "network": "solana",
+                "maxAmountRequired": "10000",
+                "resource": "https://example.com/api/foo",
+                "description": "Test endpoint",
+                "mimeType": "application/json",
+                "payTo": "BENrLoUbndxoNMUS5JXApGMtNykLjFXXixMtpDwDR9SP",
+                "maxTimeoutSeconds": 60,
+                "asset": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                "extra": {"feePayer": "BENrLoUbndxoNMUS5JXApGMtNykLjFXXixMtpDwDR9SP"}
+            }]
+        })
+        .to_string();
+        let paid = extract_paid_endpoint(&[], Some(&body));
+        assert_eq!(paid.protocols, vec!["x402".to_string()]);
+        assert_eq!(paid.supported_usd, vec!["USDC".to_string()]);
+        assert_eq!(paid.price_usd, Some(0.01));
     }
 
     #[test]
