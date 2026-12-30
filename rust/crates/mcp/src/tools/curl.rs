@@ -1356,12 +1356,11 @@ fn do_paid_fetch(
         account_override =
             prepare_hardware_account(store, &payment_network, account_override, peer.as_ref())?;
     }
-    let signer_support = outcome.configured_signer_support(
+    let outcome = outcome.for_configured_signer(
         store,
         network_override.as_deref(),
         account_override.as_deref(),
     )?;
-    let outcome = outcome.for_signer_support(signer_support);
 
     // A reused authorization that receives a 402 is no longer trustworthy.
     // Drop it before negotiating a fresh session from the server challenge.
@@ -1371,6 +1370,72 @@ fn do_paid_fetch(
     {
         session_cache.remove(key);
     }
+
+    // Prefer spending existing credits: sign in with the wallet and retry. The
+    // sign-in signature takes its own approval (hosted callers need a client
+    // prompt for it); if sign-in is refused or doesn't grant access, the
+    // payment offer of the same 402 is taken below with a second approval.
+    let outcome = match outcome {
+        RunOutcome::X402SignInChallenge {
+            challenge,
+            payment_fallback,
+            resource_url,
+            ..
+        } => {
+            let signed_in = scope.with_approval(peer.as_ref(), |auth| {
+                pay_core::client::x402::build_siwx_auth_header_with_override(
+                    &challenge,
+                    store,
+                    network_override.as_deref(),
+                    account_override.as_deref(),
+                    Some(url),
+                    auth,
+                )
+            });
+            match signed_in {
+                Ok(built) => {
+                    let mut headers = extra_headers.to_vec();
+                    headers.extend(
+                        built
+                            .headers
+                            .into_iter()
+                            .map(|(name, value)| (name.to_string(), value)),
+                    );
+                    match paid_fetch(&headers)?
+                        .payment_after_sign_in(&resource_url, payment_fallback)
+                    {
+                        Ok(payment) => payment,
+                        // Sign-in granted access: credits were spent, no payment made.
+                        Err(answer) if matches!(*answer, RunOutcome::Completed { .. }) => {
+                            return interpret_retry(*answer);
+                        }
+                        Err(answer) => {
+                            return Err(match *answer {
+                                RunOutcome::PaymentRejected { reason, .. } => {
+                                    pay_core::Error::PaymentRejected(reason)
+                                }
+                                // Typically the wallet has no credits yet.
+                                // Don't claim a payment was made/rejected here.
+                                _ => pay_core::Error::Mpp(
+                                    "Server returned 402 again after sign-in — the wallet has \
+                                     no usable credits"
+                                        .to_string(),
+                                ),
+                            });
+                        }
+                    }
+                }
+                Err(error) => match payment_fallback {
+                    Some(payment) => {
+                        tracing::info!(%error, "Not signed in; asking to pay instead");
+                        *payment
+                    }
+                    None => return Err(error),
+                },
+            }
+        }
+        other => other,
+    };
 
     match outcome {
         RunOutcome::MppChallenge {
@@ -1607,84 +1672,6 @@ fn do_paid_fetch(
             );
             interpret_retry(outcome)
         }
-        RunOutcome::X402SignInChallenge {
-            challenge,
-            payment_fallback,
-            resource_url,
-            ..
-        } => {
-            // Prefer spending existing credits: sign in with the wallet and
-            // retry. The sign-in signature takes its own approval (hosted
-            // callers need a client prompt for it); if sign-in is refused or
-            // doesn't grant access and we fall back to paying below, the
-            // payment signature requires a second approval.
-            let signed_in = scope.with_approval(peer.as_ref(), |auth| {
-                pay_core::client::x402::build_siwx_auth_header_with_override(
-                    &challenge,
-                    store,
-                    network_override.as_deref(),
-                    account_override.as_deref(),
-                    Some(url),
-                    auth,
-                )
-            });
-            let retry = match signed_in {
-                Ok(built) => {
-                    let mut headers = extra_headers.to_vec();
-                    headers.extend(
-                        built
-                            .headers
-                            .into_iter()
-                            .map(|(name, value)| (name.to_string(), value)),
-                    );
-                    Some(paid_fetch(&headers)?)
-                }
-                Err(error) if payment_fallback.is_none() => return Err(error),
-                Err(_) => None,
-            };
-
-            // If sign-in granted access, we're done — credits were spent, no
-            // payment made. If the server still refuses (e.g. the wallet has
-            // no credits yet) and the same 402 also offered a payment option,
-            // fall back to paying so the call can still go through.
-            if let Some(retry @ RunOutcome::Completed { .. }) = retry {
-                interpret_retry(retry)
-            } else if let Some(pay_challenge) = payment_fallback {
-                if let Some(permissions) = &scope.payment_permissions {
-                    permissions.authorize_x402(&pay_challenge, &resource_url)?;
-                }
-                let built_payment = scope.with_approval(peer.as_ref(), |auth| {
-                    pay_core::client::x402::build_payment_for_attempt(
-                        &pay_challenge,
-                        store,
-                        network_override.as_deref(),
-                        account_override.as_deref(),
-                        Some(url),
-                        auth,
-                        Some(&attempt),
-                    )
-                })?;
-                let mut headers = extra_headers.to_vec();
-                headers.extend(
-                    built_payment
-                        .headers
-                        .into_iter()
-                        .map(|(name, value)| (name.to_string(), value)),
-                );
-                interpret_retry(paid_fetch(&headers)?)
-            } else if let Some(RunOutcome::PaymentRejected { reason, .. }) = retry {
-                Err(pay_core::Error::PaymentRejected(reason))
-            } else {
-                // Sign-in didn't grant access and the 402 offered no payment
-                // option to fall back to — typically the wallet has no credits
-                // yet. Don't claim a payment was made/rejected here.
-                Err(pay_core::Error::Mpp(
-                    "Server returned 402 again after sign-in — the wallet has no usable credits \
-                     and the endpoint offered no payment option"
-                        .to_string(),
-                ))
-            }
-        }
         RunOutcome::SessionChallenge {
             challenge,
             resource_url,
@@ -1774,9 +1761,10 @@ fn do_paid_fetch(
             interpret_retry(retry)
         }
         RunOutcome::PaymentRejected { reason, .. } => Err(pay_core::Error::PaymentRejected(reason)),
-        RunOutcome::UnknownPaymentRequired { .. } => Err(pay_core::Error::Mpp(
-            "402 Payment Required but no recognized protocol".to_string(),
-        )),
+        // Sign-in was resolved above; its fallback is always a payment.
+        RunOutcome::X402SignInChallenge { .. } | RunOutcome::UnknownPaymentRequired { .. } => Err(
+            pay_core::Error::Mpp("402 Payment Required but no recognized protocol".to_string()),
+        ),
         RunOutcome::Completed {
             exit_code,
             body,
@@ -2347,6 +2335,136 @@ mod tests {
             &scope,
         );
         assert!(result.is_err());
+    }
+
+    /// A shop whose 402 offers a sign-in on `sign_in_chain` that never grants
+    /// access, and an `upto` payment. Serves until it is paid, and returns what
+    /// each request carried.
+    fn shop_without_credits(listener: std::net::TcpListener, sign_in_chain: &str) -> Vec<String> {
+        use base64::Engine;
+        use std::io::{BufRead, BufReader, Write};
+
+        let host = listener.local_addr().unwrap().to_string();
+        let offer = serde_json::json!({
+            "x402Version": 2,
+            "accepts": [{
+                "scheme": "upto",
+                "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+                "amount": "10000",
+                "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+                "payTo": "6cvgmdrsVxyiuPzqMCSBnS7fAmA5Mk2VG4BcfVhC8jdC",
+                "maxTimeoutSeconds": 300,
+                "extra": {
+                    "feePayer": "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin",
+                    "receiverAuthorizer": "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin",
+                    "withdrawDelay": 900,
+                    "recentBlockhash": "9sHcv6xwn9YkB8nxTUGKDwPwNnmqVp5oAXxU8Fdkm4J6",
+                    "recentSlot": "1"
+                }
+            }],
+            "extensions": { "sign-in-with-x": {
+                "info": {
+                    "domain": host,
+                    "uri": format!("http://{host}"),
+                    "version": "1",
+                    "nonce": "nonce12345",
+                    "issuedAt": "2026-04-27T00:00:00Z"
+                },
+                "supportedChains": [{
+                    "chainId": sign_in_chain,
+                    "type": "ed25519",
+                    "signatureScheme": "siws"
+                }]
+            }}
+        });
+        let base64 = base64::engine::general_purpose::STANDARD;
+        let offer = base64.encode(offer.to_string());
+
+        let mut seen = Vec::new();
+        loop {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut carried = "nothing".to_string();
+            for line in BufReader::new(&stream).lines() {
+                let line = line.unwrap();
+                let Some((name, value)) = line.split_once(": ") else {
+                    if line.is_empty() {
+                        break;
+                    }
+                    continue;
+                };
+                if name.eq_ignore_ascii_case("sign-in-with-x") {
+                    carried = "sign-in".to_string();
+                } else if name.eq_ignore_ascii_case("payment-signature") {
+                    let payment: serde_json::Value =
+                        serde_json::from_slice(&base64.decode(value).unwrap()).unwrap();
+                    carried = payment["accepted"]["scheme"].as_str().unwrap().to_string();
+                }
+            }
+            let paid = !matches!(carried.as_str(), "nothing" | "sign-in");
+            seen.push(carried);
+            let response = if paid {
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npaid".to_string()
+            } else {
+                format!(
+                    "HTTP/1.1 402 Payment Required\r\nPAYMENT-REQUIRED: {offer}\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            };
+            stream.write_all(response.as_bytes()).unwrap();
+            if paid {
+                return seen;
+            }
+        }
+    }
+
+    /// Buy from [`shop_without_credits`]. Returns the page, and what each
+    /// request carried.
+    fn buy_from_shop_without_credits(sign_in_chain: &'static str) -> (Vec<u8>, Vec<String>) {
+        pay_core::test_rpc::install_blockhash_rpc();
+        let accounts = pay_core::accounts::MemoryAccountsStore::new();
+        pay_core::accounts::load_or_create_ephemeral_for_network("devnet", &accounts).unwrap();
+        let scope = crate::context::CallScope {
+            accounts: Arc::new(accounts),
+            network_override: None,
+            account_override: None,
+            rpc_url_override: None,
+            approval: Arc::new(crate::context::LocalApproval),
+            payment_permissions: None,
+            local_files: Some(crate::context::LocalFiles::on_user_machine()),
+            outbound_policy: pay_core::client::fetch::OutboundPolicy::Unrestricted,
+            curl_reach: crate::context::CurlReach::AnyUrl,
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/page", listener.local_addr().unwrap());
+        let shop = std::thread::spawn(move || shop_without_credits(listener, sign_in_chain));
+
+        let page = do_paid_fetch(
+            "GET",
+            &url,
+            &[],
+            None,
+            RedirectPolicy::Follow,
+            None,
+            &SessionCache::default(),
+            &scope,
+        )
+        .unwrap();
+        (page.body, shop.join().unwrap())
+    }
+
+    #[test]
+    fn do_paid_fetch_pays_the_advertised_scheme_when_sign_in_does_not_grant_access() {
+        let (page, requests) =
+            buy_from_shop_without_credits("solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1");
+        assert_eq!(page, b"paid");
+        assert_eq!(requests, ["nothing", "sign-in", "upto"]);
+    }
+
+    #[test]
+    fn do_paid_fetch_pays_when_the_sign_in_is_for_another_chain() {
+        let (page, requests) = buy_from_shop_without_credits("eip155:8453");
+        assert_eq!(page, b"paid");
+        assert_eq!(requests, ["nothing", "upto"]);
     }
 
     #[test]

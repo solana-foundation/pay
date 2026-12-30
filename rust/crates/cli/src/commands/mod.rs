@@ -424,12 +424,11 @@ fn handle_outcome(
 
     // Let the paying account's backend veto an offer it cannot sign (a Ledger
     // and an operator-signed session) before we commit to it.
-    let signer_support = outcome.configured_signer_support(
+    let outcome = outcome.for_configured_signer(
         &interactive_accounts_store(),
         network_override,
         account_override,
     )?;
-    let outcome = outcome.for_signer_support(signer_support);
 
     match outcome {
         RunOutcome::MppChallenge {
@@ -841,27 +840,74 @@ fn handle_outcome(
 
         RunOutcome::X402SignInChallenge {
             challenge,
+            payment_fallback,
             advertised_challenges,
             resource_url,
-            ..
         } => {
             print_verbose_challenges(&advertised_challenges, verbose, is_json);
             if auto_pay {
                 if verbose && !is_json {
                     eprintln!("{}", "402 Sign-In Required (x402)".dimmed());
                 }
-                return pay_x402_siwx_and_retry(
+                let retry_headers = fetch_headers.clone();
+                // Nothing was paid so far, so the payment keeps the same cap.
+                let pay_instead = |payment| {
+                    if verbose && !is_json {
+                        eprintln!(
+                            "{}",
+                            "Sign-in did not grant access, paying instead...".dimmed()
+                        );
+                    }
+                    handle_outcome(
+                        payment,
+                        tool,
+                        auto_pay,
+                        output_fmt,
+                        payment_cap,
+                        fetch_headers,
+                        network_override,
+                        account_override,
+                        sandbox,
+                        verbose,
+                    )
+                };
+                let signed_in = sign_in(
                     &challenge,
                     &resource_url,
                     PaymentRetryContext {
                         tool,
                         output_fmt,
-                        fetch_headers,
+                        fetch_headers: None,
                         network_override,
                         account_override,
                         verbose,
                     },
                 );
+                let headers = match signed_in {
+                    Ok(headers) => headers,
+                    // Whoever declines the sign-in prompt is not asked to pay.
+                    Err(error @ pay_core::Error::PaymentRejected(_)) => return Err(error),
+                    Err(error) => match payment_fallback {
+                        Some(payment) => {
+                            tracing::info!(%error, "Could not sign in; paying instead");
+                            return pay_instead(*payment);
+                        }
+                        None => return Err(error),
+                    },
+                };
+                // Typically the wallet has no credits yet.
+                let retry_outcome =
+                    retry_with_headers(tool, &resource_url, &headers, retry_headers)?;
+                return match retry_outcome.payment_after_sign_in(&resource_url, payment_fallback) {
+                    Ok(payment) => pay_instead(payment),
+                    Err(answer) => handle_retry_outcome(
+                        *answer,
+                        is_json,
+                        verbose,
+                        network_override,
+                        ReceiptProvenance::NonPaymentRetry,
+                    ),
+                };
             }
 
             if is_json {
@@ -1865,11 +1911,12 @@ fn format_token_amount(amount: u64, decimals: u8) -> String {
     format!("{whole}.{fraction}")
 }
 
-fn pay_x402_siwx_and_retry(
+/// Sign in and return the headers that carry it.
+fn sign_in(
     challenge: &x402::SiwxAuthChallenge,
     resource_url: &str,
     ctx: PaymentRetryContext<'_, '_>,
-) -> pay_core::Result<()> {
+) -> pay_core::Result<Vec<(&'static str, String)>> {
     let is_json = no_dna::should_json(ctx.output_fmt);
     validate_tool_request_before_signing(ctx.tool)?;
 
@@ -1894,21 +1941,7 @@ fn pay_x402_siwx_and_retry(
         eprintln!("{}", "Sign-in signed, retrying...\n".dimmed());
     }
 
-    let receipt_network = ctx.network_override.map(str::to_string);
-    let verbose = ctx.verbose;
-    let retry_outcome = retry_with_headers(
-        ctx.tool,
-        resource_url,
-        &built_payment.headers,
-        ctx.fetch_headers,
-    )?;
-    handle_retry_outcome(
-        retry_outcome,
-        is_json,
-        verbose,
-        receipt_network.as_deref(),
-        ReceiptProvenance::NonPaymentRetry,
-    )
+    Ok(built_payment.headers)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2153,8 +2186,12 @@ fn handle_retry_outcome(
         RunOutcome::PaymentRejected {
             reason, retryable, ..
         } => {
+            let title = match provenance {
+                ReceiptProvenance::NonPaymentRetry => "Sign-in rejected by verifier",
+                _ => "Payment rejected by verifier",
+            };
             if is_json {
-                output::error_json(&format!("Payment rejected by verifier: {reason}"));
+                output::error_json(&format!("{title}: {reason}"));
             } else {
                 let body = if retryable {
                     format!("{reason}\n(retryable — try again)")
@@ -2163,20 +2200,21 @@ fn handle_retry_outcome(
                 };
                 crate::components::print_notice(
                     crate::components::NoticeLevel::Error,
-                    "Payment rejected by verifier",
+                    title,
                     &body,
                 );
             }
             std::process::exit(1);
         }
         _ => {
+            let message = match provenance {
+                ReceiptProvenance::NonPaymentRetry => "Server returned 402 again after sign-in",
+                _ => "Server returned 402 again after payment",
+            };
             if is_json {
-                output::error_json("Server returned 402 again after payment");
+                output::error_json(message);
             } else {
-                eprintln!(
-                    "{}",
-                    "Error: Server returned 402 again after payment.".dimmed()
-                );
+                eprintln!("{}", format!("Error: {message}.").dimmed());
             }
             std::process::exit(1);
         }

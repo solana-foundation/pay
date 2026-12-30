@@ -334,7 +334,7 @@ fn select_account(
 ///
 /// Lets a caller pick a payment offer the account can actually sign before
 /// committing to it; see
-/// [`crate::runner::RunOutcome::configured_signer_support`].
+/// [`crate::runner::RunOutcome::for_configured_signer`].
 pub fn backend_for_network(
     network: &str,
     store: &dyn AccountsStore,
