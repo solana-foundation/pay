@@ -5,7 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const https = require('https');
 const { createHash } = require('crypto');
-const { execSync } = require('child_process');
+const { execFileSync, execSync } = require('child_process');
 const { getPlatform } = require('./platform.cjs');
 
 const pkg = require('./package.json');
@@ -59,11 +59,7 @@ function main() {
     }
 
     // Extract
-    if (meta.artifact.endsWith('.tar.gz')) {
-        execSync(`tar xzf "${artifactPath}" -C "${BIN_DIR}"`, { stdio: 'inherit' });
-    } else if (meta.artifact.endsWith('.zip')) {
-        execSync(`unzip -o "${artifactPath}" -d "${BIN_DIR}"`, { stdio: 'inherit' });
-    }
+    extractArchive(artifactPath, BIN_DIR);
 
     // Set executable permission on Unix
     if (process.platform !== 'win32') {
@@ -122,9 +118,66 @@ function sha256File(filePath) {
     return createHash('sha256').update(data).digest('hex');
 }
 
-try {
-    main();
-} catch (err) {
-    console.error(`Failed to install pay binary: ${err.message}`);
-    process.exit(1);
+/**
+ * Extract a downloaded release archive into `destDir`.
+ *
+ * On Windows, `.zip` archives are extracted with built-in `tar -xf` (bsdtar,
+ * shipped with Windows 10/11), falling back to PowerShell `Expand-Archive`
+ * when `tar` is unavailable or does not support `.zip` (e.g. GNU tar on PATH).
+ *
+ * @param {string} artifactPath
+ * @param {string} destDir
+ * @param {{
+ *   platform?: NodeJS.Platform;
+ *   execFile?: typeof execFileSync;
+ *   env?: NodeJS.ProcessEnv;
+ * }} [options]
+ */
+function extractArchive(artifactPath, destDir, options = {}) {
+    const platform = options.platform ?? process.platform;
+    const execFile = options.execFile ?? execFileSync;
+    const env = options.env ?? process.env;
+
+    if (artifactPath.endsWith('.tar.gz')) {
+        execFile('tar', ['xzf', artifactPath, '-C', destDir], { stdio: 'inherit' });
+    } else if (artifactPath.endsWith('.zip')) {
+        if (platform === 'win32') {
+            try {
+                execFile('tar', ['-xf', artifactPath, '-C', destDir], { stdio: 'inherit' });
+            } catch {
+                execFile(
+                    'powershell',
+                    [
+                        '-NoProfile',
+                        '-NonInteractive',
+                        '-Command',
+                        'Expand-Archive -LiteralPath $env:SOLANA_PAY_ARCHIVE -DestinationPath $env:SOLANA_PAY_DEST -Force',
+                    ],
+                    {
+                        stdio: 'inherit',
+                        env: {
+                            ...env,
+                            SOLANA_PAY_ARCHIVE: artifactPath,
+                            SOLANA_PAY_DEST: destDir,
+                        },
+                    },
+                );
+            }
+        } else {
+            execFile('unzip', ['-o', artifactPath, '-d', destDir], { stdio: 'inherit' });
+        }
+    } else {
+        throw new Error(`Unsupported archive format: ${artifactPath}`);
+    }
 }
+
+if (require.main === module) {
+    try {
+        main();
+    } catch (err) {
+        console.error(`Failed to install pay binary: ${err.message}`);
+        process.exit(1);
+    }
+}
+
+module.exports = { extractArchive };
