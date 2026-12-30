@@ -1,7 +1,7 @@
 import { address } from '@solana/kit';
 import { describe, expect, it } from 'vitest';
 
-import { encodeURL, EncodeURLError } from '../src/index.js';
+import { encodeURL, EncodeURLError, parseURL } from '../src/index.js';
 
 describe('encodeURL', () => {
     describe('TransferRequestURL', () => {
@@ -156,6 +156,18 @@ describe('encodeURL', () => {
     });
 
     describe('TransactionRequestURL', () => {
+        it.each(['orders/abc%2Fdef', 'orders/C%23', 'orders/abc%2Fdef?lang=en', 'orders/123'])(
+            'preserves the transaction request link for %s',
+            path => {
+                const link = new URL(`https://example.com/${path}`);
+                const url = encodeURL({ link, label: 'Shop' });
+
+                const parsed = parseURL(String(url));
+                expect(parsed).toHaveProperty('link.href', link.href);
+                expect(parsed.label).toBe('Shop');
+            },
+        );
+
         it('encodes a URL', () => {
             const link = 'https://example.com';
             const label = 'label';

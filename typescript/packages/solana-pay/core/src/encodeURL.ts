@@ -54,10 +54,9 @@ export function encodeURL(fields: TransactionRequestURLFields | TransferRequestU
 }
 
 function encodeTransactionRequestURL({ link, label, message }: TransactionRequestURLFields): URL {
-    // Remove trailing slashes
-    const pathname = link.search
-        ? encodeURIComponent(String(link).replace(/\/\?/, '?'))
-        : String(link).replace(/\/$/, '');
+    // Wallets decode the link once. Protect existing path escapes such as %2F from that pass.
+    const href = link.search ? link.href.replace(/\/\?/, '?') : link.href.replace(/\/$/, '');
+    const pathname = link.search || link.pathname.includes('%') ? encodeURIComponent(href) : href;
     const url = new URL(SOLANA_PROTOCOL + pathname);
 
     if (label) {
