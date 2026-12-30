@@ -812,9 +812,28 @@ impl RunOutcome {
     /// 402 offered nothing else, the refusal becomes a `PaymentRejected`
     /// with the reason. Every other variant passes through unchanged.
     pub fn for_signer(self, backend: &dyn crate::backend::SigningBackend) -> RunOutcome {
-        self.for_raw_message_support(RawMessageSupport::from_backend(backend))
+        let support = RawMessageSupport::from_backend(backend);
+        // The offer after a session can be a sign-in, which needs the same.
+        self.for_raw_message_support(support)
+            .for_raw_message_support(support)
     }
 
+    /// [`for_signer`](Self::for_signer) with the signer configured for each
+    /// offer. The offer after a session can name another network, where
+    /// another account signs, so its signer is looked up again.
+    pub fn for_configured_signer(
+        self,
+        store: &dyn crate::accounts::AccountsStore,
+        network_override: Option<&str>,
+        account_override: Option<&str>,
+    ) -> Result<RunOutcome> {
+        let support = self.configured_signer_support(store, network_override, account_override)?;
+        let offer = self.for_signer_support(support);
+        let support = offer.configured_signer_support(store, network_override, account_override)?;
+        Ok(offer.for_signer_support(support))
+    }
+
+    /// One step: the next offer is returned without a check of its own.
     fn for_raw_message_support(self, support: RawMessageSupport) -> RunOutcome {
         match self {
             RunOutcome::SessionChallenge {
@@ -835,7 +854,7 @@ impl RunOutcome {
                             resource = %resource_url,
                             "Skipping MPP session the signer cannot open; taking the next offer"
                         );
-                        offer.for_raw_message_support(support)
+                        *offer
                     }
                     None => rejected_for_signer(refusal, advertised_challenges, resource_url),
                 },
@@ -915,7 +934,7 @@ impl RunOutcome {
     /// The named or default signer is read from `accounts.yml` without
     /// prompting. `None` means this outcome needs no capability check or a
     /// throwaway software wallet will be created at payment time.
-    pub fn configured_signer_support(
+    fn configured_signer_support(
         &self,
         store: &dyn crate::accounts::AccountsStore,
         network_override: Option<&str>,
@@ -962,7 +981,7 @@ impl RunOutcome {
 
     /// Apply a capability previously returned by
     /// [`configured_signer_support`](Self::configured_signer_support).
-    pub fn for_signer_support(self, signs_raw_messages: Option<bool>) -> RunOutcome {
+    fn for_signer_support(self, signs_raw_messages: Option<bool>) -> RunOutcome {
         match signs_raw_messages {
             Some(capability) => {
                 self.for_raw_message_support(RawMessageSupport::from_capability(capability))
@@ -5066,10 +5085,9 @@ HTTP request sent, awaiting response...
         // at payment time and signs anything, so the session stands.
         let store = crate::accounts::MemoryAccountsStore::new();
         let outcome = classify_402(&session_and_charge_402("operator"), None, "https://e.com/r");
-        let support = outcome
-            .configured_signer_support(&store, Some("localnet"), None)
+        let outcome = outcome
+            .for_configured_signer(&store, Some("localnet"), None)
             .unwrap();
-        let outcome = outcome.for_signer_support(support);
         assert!(
             matches!(outcome, RunOutcome::SessionChallenge { .. }),
             "{outcome:?}"
@@ -5082,7 +5100,7 @@ HTTP request sent, awaiting response...
         // pre-check reports the same thing rather than guessing a wallet.
         let store = crate::accounts::MemoryAccountsStore::new();
         let outcome = classify_402(&session_and_charge_402("operator"), None, "https://e.com/r");
-        let Err(err) = outcome.configured_signer_support(&store, None, None) else {
+        let Err(err) = outcome.for_configured_signer(&store, None, None) else {
             panic!("mainnet without an account is an error");
         };
         assert!(
@@ -5110,11 +5128,58 @@ HTTP request sent, awaiting response...
     fn configured_signer_takes_the_payment_when_no_account_can_sign_in() {
         let store = crate::accounts::MemoryAccountsStore::new();
         let outcome = classify_402(&siwx_with_payment_402(), None, "https://e.com/r");
-        let support = outcome
-            .configured_signer_support(&store, None, None)
-            .unwrap();
-        let paid = outcome.for_signer_support(support);
+        let paid = outcome.for_configured_signer(&store, None, None).unwrap();
         assert!(matches!(paid, RunOutcome::X402Challenge { .. }), "{paid:?}");
+    }
+
+    #[test]
+    fn configured_signer_is_read_again_for_the_sign_in_beside_a_session() {
+        // The session needs the mainnet wallet, which signs transactions only.
+        // The sign-in is on devnet, where another wallet may hold credits.
+        let account = |backend, provider: Option<&str>| crate::accounts::Account {
+            backend,
+            provider: provider.map(str::to_string),
+            active: true,
+            auth_required: None,
+            pubkey: None,
+            vault: None,
+            account: None,
+            path: None,
+            secret_key_b58: None,
+            created_at: None,
+            subscriptions: Default::default(),
+        };
+        let hosted = account(crate::accounts::BackendKind::Remote, Some("delegated"));
+        let software = account(crate::accounts::BackendKind::Ephemeral, None);
+        let mut headers = session_and_charge_402("operator");
+        headers.truncate(1);
+        headers.extend(siwx_with_payment_402_on(
+            "exact",
+            pay_kit::x402::exact::SOLANA_DEVNET,
+        ));
+
+        for (devnet_wallet, signs_in) in [(software, true), (hosted.clone(), false)] {
+            let mut file = crate::accounts::AccountsFile::default();
+            file.upsert("mainnet", "hosted", hosted.clone());
+            file.upsert("devnet", "default", devnet_wallet);
+            let store = crate::accounts::MemoryAccountsStore::with_file(file);
+            let outcome = classify_402(&headers, None, "https://e.com/r");
+            assert!(
+                matches!(outcome, RunOutcome::SessionChallenge { .. }),
+                "{outcome:?}"
+            );
+            let outcome = outcome.for_configured_signer(&store, None, None).unwrap();
+            assert_eq!(
+                matches!(outcome, RunOutcome::X402SignInChallenge { .. }),
+                signs_in,
+                "{outcome:?}"
+            );
+            assert_eq!(
+                matches!(outcome, RunOutcome::X402Challenge { .. }),
+                !signs_in,
+                "{outcome:?}"
+            );
+        }
     }
 
     #[cfg(feature = "ledger")]
@@ -5140,10 +5205,7 @@ HTTP request sent, awaiting response...
         );
         let store = crate::accounts::MemoryAccountsStore::with_file(file);
         let outcome = classify_402(&session_and_charge_402("operator"), None, "https://e.com/r");
-        let support = outcome
-            .configured_signer_support(&store, None, None)
-            .unwrap();
-        let outcome = outcome.for_signer_support(support);
+        let outcome = outcome.for_configured_signer(&store, None, None).unwrap();
         assert!(matches!(outcome, RunOutcome::MppChallenge { .. }));
     }
 
@@ -5153,13 +5215,17 @@ HTTP request sent, awaiting response...
     }
 
     fn siwx_with_payment_scheme_402(scheme: &str) -> Vec<(String, String)> {
+        siwx_with_payment_402_on(scheme, pay_kit::x402::exact::SOLANA_MAINNET)
+    }
+
+    fn siwx_with_payment_402_on(scheme: &str, network: &str) -> Vec<(String, String)> {
         use base64::Engine;
         let payment_required = serde_json::json!({
             pay_kit::x402::X402_VERSION_FIELD: pay_kit::x402::X402_VERSION_V2,
             "resource": { "url": "https://e.com/r", "description": "API access" },
             "accepts": [{
                 "scheme": scheme,
-                "network": pay_kit::x402::exact::SOLANA_MAINNET,
+                "network": network,
                 "amount": "1000",
                 "asset": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
                 "payTo": "Cs2zdfUNonRdRGsiZUQQLdTxzxVvJZmgiX2mpLYKuEqP",
@@ -5181,7 +5247,7 @@ HTTP request sent, awaiting response...
                         "issuedAt": "2026-04-27T00:00:00Z"
                     },
                     "supportedChains": [{
-                        "chainId": pay_kit::x402::exact::SOLANA_MAINNET,
+                        "chainId": network,
                         "type": "ed25519",
                         "signatureScheme": "siws"
                     }]
