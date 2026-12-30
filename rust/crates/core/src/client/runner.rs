@@ -107,12 +107,14 @@ pub enum RunOutcome {
     /// The server returned 402 with an x402 `sign-in-with-x` challenge.
     ///
     /// When the same 402 also offered a payment option, `payment_fallback`
-    /// carries it: the client prefers signing in (to spend existing credits)
-    /// but can fall back to paying if sign-in doesn't grant access (e.g. the
-    /// wallet hasn't paid / has no credits yet).
+    /// carries it as the outcome a client that ignores sign-in would see (an
+    /// exact, `upto` or `batch-settlement` challenge). The client prefers
+    /// signing in (to spend existing credits) but can fall back to paying if
+    /// sign-in doesn't grant access (e.g. the wallet hasn't paid / has no
+    /// credits yet).
     X402SignInChallenge {
         challenge: Box<x402::SiwxAuthChallenge>,
-        payment_fallback: Option<Box<x402::Challenge>>,
+        payment_fallback: Option<Box<RunOutcome>>,
         advertised_challenges: DecodedPaymentChallenges,
         resource_url: String,
     },
@@ -782,9 +784,19 @@ impl RunOutcome {
             RunOutcome::X402BatchChallenge { challenge, .. } => {
                 x402::scheme_network(&challenge.requirements.network, network_override)
             }
-            RunOutcome::X402SignInChallenge { challenge, .. } => {
-                x402::sign_in_chain(challenge, network_override)?.1
-            }
+            RunOutcome::X402SignInChallenge {
+                challenge,
+                payment_fallback,
+                ..
+            } => match (
+                x402::sign_in_chain(challenge, network_override),
+                payment_fallback,
+            ) {
+                (Ok((_, network)), _) => network,
+                // No chain to sign in on: the payment beside it is taken.
+                (Err(_), Some(payment)) => return payment.payment_network(network_override),
+                (Err(error), None) => return Err(error),
+            },
             _ => return Ok(None),
         };
         Ok(Some(network))
@@ -823,7 +835,7 @@ impl RunOutcome {
                             resource = %resource_url,
                             "Skipping MPP session the signer cannot open; taking the next offer"
                         );
-                        *offer
+                        offer.for_raw_message_support(support)
                     }
                     None => rejected_for_signer(refusal, advertised_challenges, resource_url),
                 },
@@ -846,16 +858,55 @@ impl RunOutcome {
                             resource = %resource_url,
                             "Skipping x402 sign-in the signer cannot produce; paying instead"
                         );
-                        RunOutcome::X402Challenge {
-                            challenge: payment,
-                            advertised_challenges,
-                            resource_url,
-                        }
+                        *payment
                     }
                     None => rejected_for_signer(refusal, advertised_challenges, resource_url),
                 },
             },
             other => other,
+        }
+    }
+
+    /// The payment to make when signing in did not grant access; `Err` gives
+    /// back an answer that calls for none.
+    ///
+    /// `self` is the answer to the request that carried the sign-in, and
+    /// `fallback` the payment offered beside it. An x402 payment `self` offers
+    /// for the same resource is the server's current one, so it wins.
+    pub fn payment_after_sign_in(
+        self,
+        signed_in_at: &str,
+        fallback: Option<Box<RunOutcome>>,
+    ) -> std::result::Result<RunOutcome, Box<RunOutcome>> {
+        let same_resource = match &self {
+            RunOutcome::X402Challenge { resource_url, .. }
+            | RunOutcome::X402UptoChallenge { resource_url, .. }
+            | RunOutcome::X402BatchChallenge { resource_url, .. }
+            | RunOutcome::X402SignInChallenge { resource_url, .. } => resource_url == signed_in_at,
+            _ => false,
+        };
+        match (self, fallback) {
+            (completed @ RunOutcome::Completed { .. }, _) => Err(Box::new(completed)),
+            (
+                RunOutcome::X402SignInChallenge {
+                    payment_fallback: Some(payment),
+                    ..
+                },
+                _,
+            ) if same_resource => Ok(*payment),
+            (
+                payment @ (RunOutcome::X402Challenge { .. }
+                | RunOutcome::X402UptoChallenge { .. }
+                | RunOutcome::X402BatchChallenge { .. }),
+                _,
+            ) if same_resource => Ok(payment),
+            (refused, Some(payment)) => {
+                if let RunOutcome::PaymentRejected { reason, .. } = &refused {
+                    info!(%reason, "Sign-in rejected; paying instead");
+                }
+                Ok(*payment)
+            }
+            (refused, None) => Err(Box::new(refused)),
         }
     }
 
@@ -889,7 +940,24 @@ impl RunOutcome {
             }
             _ => return Ok(None),
         };
-        crate::signer::raw_message_support_for_network(&network, store, account_override)
+        match (
+            crate::signer::raw_message_support_for_network(&network, store, account_override),
+            self,
+        ) {
+            // A wallet without an account for the sign-in cannot sign in. It
+            // may still have one for the payment offered beside it.
+            (
+                Err(error),
+                RunOutcome::X402SignInChallenge {
+                    payment_fallback: Some(_),
+                    ..
+                },
+            ) => {
+                info!(%error, "No account to sign in with; paying instead");
+                Ok(Some(false))
+            }
+            (support, _) => support,
+        }
     }
 
     /// Apply a capability previously returned by
@@ -1097,6 +1165,46 @@ enum SessionOffers {
     Ignored,
 }
 
+/// The payment a 402 offers over x402, by the scheme the server advertised.
+///
+/// `upto` and `batch-settlement` go first. `exact` is the lenient parse of the
+/// same 402: an offer of only one of those also reads as `exact`, which the
+/// server never offered and the exact builder refuses to sign.
+fn x402_payment_offer(
+    headers: &[(String, String)],
+    body: Option<&str>,
+    exact: Option<&x402::Challenge>,
+    advertised_challenges: &DecodedPaymentChallenges,
+    resource_url: &str,
+) -> Option<RunOutcome> {
+    let advertised_challenges = advertised_challenges.clone();
+    let resource_url = resource_url.to_string();
+    if let Some(upto) = x402::parse_upto(headers, body) {
+        debug!(resource = %resource_url, "Detected x402 upto challenge (Solana)");
+        return Some(RunOutcome::X402UptoChallenge {
+            challenge: Box::new(upto),
+            advertised_challenges,
+            resource_url,
+        });
+    }
+    if let Some(batch) = x402::parse_batch(headers, body) {
+        debug!(resource = %resource_url, "Detected x402 batch-settlement challenge (Solana)");
+        return Some(RunOutcome::X402BatchChallenge {
+            challenge: Box::new(batch),
+            advertised_challenges,
+            resource_url,
+        });
+    }
+    exact.map(|challenge| {
+        info!(resource = %resource_url, "Detected x402 challenge (Solana)");
+        RunOutcome::X402Challenge {
+            challenge: Box::new(challenge.clone()),
+            advertised_challenges,
+            resource_url,
+        }
+    })
+}
+
 fn classify_402_inner(
     headers: &[(String, String)],
     body: Option<&str>,
@@ -1239,6 +1347,14 @@ fn classify_402_inner(
     // Fall back to x402 if it has a Solana path. Skip when the user
     // pinned MPP via `--mpp`.
     if preference != ProtocolPreference::OnlyMpp {
+        let x402_payment = x402_payment_offer(
+            headers,
+            body,
+            x402_challenge.as_ref(),
+            &advertised_challenges,
+            resource_url,
+        );
+
         // Prefer `sign-in-with-x` when the server offers it: a wallet that
         // already holds credits (or has previously paid) should authenticate
         // and spend those rather than pay again. If the same 402 also
@@ -1251,50 +1367,14 @@ fn classify_402_inner(
             );
             return RunOutcome::X402SignInChallenge {
                 challenge: Box::new(siwx),
-                payment_fallback: x402_challenge.map(Box::new),
+                payment_fallback: x402_payment.map(Box::new),
                 advertised_challenges,
                 resource_url: resource_url.to_string(),
             };
         }
 
-        // x402 `upto` (usage-metered) — checked before exact: an upto-only
-        // challenge also parses leniently as exact, so prefer the upto reading
-        // when the server advertises the `upto` scheme.
-        if let Some(upto) = x402::parse_upto(headers, body) {
-            debug!(
-                resource = resource_url,
-                "Detected x402 upto challenge (Solana)"
-            );
-            return RunOutcome::X402UptoChallenge {
-                challenge: Box::new(upto),
-                advertised_challenges,
-                resource_url: resource_url.to_string(),
-            };
-        }
-
-        // x402 `batch-settlement` — like `upto`, checked before exact: a
-        // batch-only challenge also parses leniently as exact, and paying it
-        // with an exact transfer would be rejected by a server that never
-        // advertised that scheme.
-        if let Some(batch) = x402::parse_batch(headers, body) {
-            debug!(
-                resource = resource_url,
-                "Detected x402 batch-settlement challenge (Solana)"
-            );
-            return RunOutcome::X402BatchChallenge {
-                challenge: Box::new(batch),
-                advertised_challenges,
-                resource_url: resource_url.to_string(),
-            };
-        }
-
-        if let Some(challenge) = x402_challenge {
-            info!(resource = resource_url, "Detected x402 challenge (Solana)");
-            return RunOutcome::X402Challenge {
-                challenge: Box::new(challenge),
-                advertised_challenges,
-                resource_url: resource_url.to_string(),
-            };
+        if let Some(payment) = x402_payment {
+            return payment;
         }
     }
 
@@ -4908,6 +4988,70 @@ HTTP request sent, awaiting response...
     }
 
     #[test]
+    fn sign_in_falls_back_to_the_scheme_the_server_advertised() {
+        use crate::backend::testing::TransactionsOnly;
+        // `upto` and `batch-settlement` also parse as `exact`, which the
+        // server never offered.
+        for scheme in ["exact", "upto", "batch-settlement"] {
+            let is_offered = |outcome: &RunOutcome| match outcome {
+                RunOutcome::X402Challenge { .. } => scheme == "exact",
+                RunOutcome::X402UptoChallenge { .. } => scheme == "upto",
+                RunOutcome::X402BatchChallenge { .. } => scheme == "batch-settlement",
+                _ => false,
+            };
+            let headers = siwx_with_payment_scheme_402(scheme);
+            let outcome = classify_402(&headers, None, "https://e.com/r");
+            let RunOutcome::X402SignInChallenge {
+                payment_fallback: Some(fallback),
+                ..
+            } = &outcome
+            else {
+                panic!("{scheme}: {outcome:?}");
+            };
+            assert!(is_offered(fallback), "{scheme}: {fallback:?}");
+            let paid = outcome.for_signer(&TransactionsOnly);
+            assert!(is_offered(&paid), "{scheme}: {paid:?}");
+        }
+    }
+
+    #[test]
+    fn for_signer_pays_when_it_can_neither_open_the_session_nor_sign_in() {
+        use crate::backend::testing::TransactionsOnly;
+        let mut headers = session_and_charge_402("operator");
+        headers.truncate(1);
+        headers.extend(siwx_with_payment_402());
+        let paid = classify_402(&headers, None, "https://e.com/r").for_signer(&TransactionsOnly);
+        assert!(matches!(paid, RunOutcome::X402Challenge { .. }), "{paid:?}");
+    }
+
+    #[test]
+    fn payment_after_sign_in_ignores_an_offer_from_another_resource() {
+        let offered = |url: &str, scheme: &str| {
+            let RunOutcome::X402SignInChallenge {
+                payment_fallback: Some(payment),
+                ..
+            } = classify_402(&siwx_with_payment_scheme_402(scheme), None, url)
+            else {
+                panic!("sign-in with a payment");
+            };
+            payment
+        };
+        let pays_upto = |url: &str| {
+            let payment = offered(url, "upto")
+                .payment_after_sign_in("https://e.com/r", Some(offered("https://e.com/r", "exact")))
+                .unwrap();
+            matches!(payment, RunOutcome::X402UptoChallenge { .. })
+        };
+        assert!(pays_upto("https://e.com/r"));
+        assert!(!pays_upto("https://e.com/other"));
+        assert!(
+            offered("https://e.com/other", "upto")
+                .payment_after_sign_in("https://e.com/r", None)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn for_signer_leaves_other_outcomes_alone() {
         use crate::backend::testing::TransactionsOnly;
         let outcome = classify_402(&dual_protocol_402(), None, "https://e.com/r");
@@ -4948,6 +5092,31 @@ HTTP request sent, awaiting response...
         );
     }
 
+    #[test]
+    fn payment_network_is_the_payments_when_no_chain_can_be_signed_in_on() {
+        // The offer signs in and pays on mainnet; the caller forces devnet.
+        let outcome = classify_402(&siwx_with_payment_402(), None, "https://e.com/r");
+        assert_eq!(
+            outcome.payment_network(None).unwrap().as_deref(),
+            Some("mainnet")
+        );
+        assert_eq!(
+            outcome.payment_network(Some("devnet")).unwrap().as_deref(),
+            Some("devnet")
+        );
+    }
+
+    #[test]
+    fn configured_signer_takes_the_payment_when_no_account_can_sign_in() {
+        let store = crate::accounts::MemoryAccountsStore::new();
+        let outcome = classify_402(&siwx_with_payment_402(), None, "https://e.com/r");
+        let support = outcome
+            .configured_signer_support(&store, None, None)
+            .unwrap();
+        let paid = outcome.for_signer_support(support);
+        assert!(matches!(paid, RunOutcome::X402Challenge { .. }), "{paid:?}");
+    }
+
     #[cfg(feature = "ledger")]
     #[test]
     fn configured_signer_lets_a_ledger_account_pay_the_charge() {
@@ -4980,18 +5149,27 @@ HTTP request sent, awaiting response...
 
     /// An x402 402 offering sign-in-with-x beside an exact payment.
     fn siwx_with_payment_402() -> Vec<(String, String)> {
+        siwx_with_payment_scheme_402("exact")
+    }
+
+    fn siwx_with_payment_scheme_402(scheme: &str) -> Vec<(String, String)> {
         use base64::Engine;
         let payment_required = serde_json::json!({
             pay_kit::x402::X402_VERSION_FIELD: pay_kit::x402::X402_VERSION_V2,
             "resource": { "url": "https://e.com/r", "description": "API access" },
             "accepts": [{
-                "scheme": "exact",
+                "scheme": scheme,
                 "network": pay_kit::x402::exact::SOLANA_MAINNET,
                 "amount": "1000",
                 "asset": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
                 "payTo": "Cs2zdfUNonRdRGsiZUQQLdTxzxVvJZmgiX2mpLYKuEqP",
                 "maxTimeoutSeconds": 60,
-                "extra": { "feePayer": "BcdwLA62UPEAvRn7AWauMUXKtYMXxdLzTPaSQg5tNaFc" }
+                "extra": {
+                    "feePayer": "BcdwLA62UPEAvRn7AWauMUXKtYMXxdLzTPaSQg5tNaFc",
+                    "receiverAuthorizer": "BcdwLA62UPEAvRn7AWauMUXKtYMXxdLzTPaSQg5tNaFc",
+                    "withdrawDelay": 3600,
+                    "tokenProgram": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+                }
             }],
             "extensions": {
                 "sign-in-with-x": {
@@ -5325,8 +5503,11 @@ HTTP request sent, awaiting response...
                 ..
             } => {
                 assert_eq!(challenge.extension().nonce, "nonce-123");
-                let pay = payment_fallback.expect("payment option preserved as fallback");
-                assert_eq!(pay.requirements.amount, "10000");
+                let pay = *payment_fallback.expect("payment option preserved as fallback");
+                let RunOutcome::X402Challenge { challenge, .. } = pay else {
+                    panic!("expected the exact offer, got {pay:?}");
+                };
+                assert_eq!(challenge.requirements.amount, "10000");
             }
             other => panic!("expected X402SignInChallenge, got {other:?}"),
         }
