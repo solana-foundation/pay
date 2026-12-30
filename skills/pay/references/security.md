@@ -15,8 +15,13 @@ for network fees because server-side fee payers handle fees and setup costs.
   custodial credentials.
 - Wallet keys are stored by `pay` in the operating system's secure credential
   store, such as macOS Keychain.
+- With a remote signing backend such as Openfort, the wallet key never reaches
+  the machine. `pay` stores only revocable API credentials.
 - Real payment transactions require local user authorization through the wallet
-  unlock flow, such as Touch ID on macOS.
+  unlock flow, such as Touch ID on macOS. A user can turn this off per network
+  with `auth_required: false` in `accounts.yml`.
+- Remote signing backends also enforce the policy configured in the provider
+  project, such as allowed programs, mints, or per-transaction limits.
 - Agents can request a paid call, but they cannot bypass the user's local
   signing approval.
 - Paid API calls spend supported stablecoins. Do not ask users to top up SOL for
